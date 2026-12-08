@@ -311,3 +311,131 @@ test('导出的时间范围过滤生效（不能静默忽略 from/to）', () => 
   assert.ok(narrow.length <= 2, `范围过滤应生效，实际 ${narrow.length} 行`)
   closeUsageDb(db)
 })
+// ── 双口径配额（v2）────────────────────────────────────────
+
+test('迁移：v1 老库升级后回填 tokens，且留备份', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-mig-'))
+  const file = path.join(dir, 'usage.db')
+
+  // 手工造 v1 库（没有 token 列）
+  const { DatabaseSync } = await import('node:sqlite')
+  const raw = new DatabaseSync(file)
+  raw.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE tenant (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+      enabled INTEGER NOT NULL DEFAULT 1, daily_credit REAL, monthly_credit REAL,
+      allowed_models TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER);
+    CREATE TABLE usage (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, rid TEXT NOT NULL,
+      tenant_id TEXT NOT NULL, client TEXT NOT NULL DEFAULT 'unknown', model TEXT NOT NULL,
+      account TEXT NOT NULL, stream INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER NOT NULL,
+      ms INTEGER NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0, cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+      credit REAL NOT NULL DEFAULT 0, error_kind TEXT);
+    CREATE TABLE tenant_day (tenant_id TEXT NOT NULL, day TEXT NOT NULL,
+      credit REAL NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (tenant_id, day));
+    INSERT INTO meta VALUES ('schema_version','1');
+  `)
+  const now = Date.now()
+  const ins = raw.prepare(`INSERT INTO usage
+    (ts,rid,tenant_id,client,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,credit)
+    VALUES (?,?,?,?,?,?,1,1,200,100,?,?,?)`)
+  for (let i = 0; i < 10; i += 1) ins.run(now, `r${i}`, 'old', 'c', 'm', 'a', 1000, 500, 0)
+  raw.close()
+
+  const db = openUsageDb(file)
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '2')
+  assert.ok(fs.existsSync(`${file}.bak-v1`), '升级前应留备份')
+  // 10 条 × (1000+500) = 15000
+  assert.equal(getTenantSpend(db, 'old').todayTokens, 15000, '必须回填历史 tokens')
+  closeUsageDb(db)
+})
+
+test('迁移幂等：对已是 v2 的库再开一次不出错', () => {
+  const { db, file } = freshDb()
+  closeUsageDb(db)
+  const again = openUsageDb(file)
+  assert.equal(again.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '2')
+  closeUsageDb(again)
+})
+
+test('token 配额能拦住免费模型（credit 恒 0 也不漏）', () => {
+  // 线上实测：191 条记录里 184 条 credit=0 但消耗大量 token。
+  // 只按 credit 记账的话，这类用量完全不受约束。
+  const { db } = freshDb()
+  const created = createTenant(db, { id: 'free', dailyTokens: 5000 })
+  assert.equal(checkQuota(db, created.tenant, Date.now()).ok, true)
+
+  for (let i = 0; i < 5; i += 1) {
+    recordUsage(db, {
+      rid: `f${i}`, tenantId: 'free', model: 'hy4flash-free', account: 'a',
+      ok: true, status: 200, ms: 100, promptTokens: 1000, completionTokens: 500, credit: 0,
+    })
+  }
+  const result = checkQuota(db, created.tenant, Date.now())
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'token_quota_exceeded', '超 token 应单独报这个 code')
+  assert.equal(result.metric, 'tokens')
+  assert.equal(result.used, 7500)
+  assert.equal(result.limit, 5000)
+  assert.ok(result.resetAt > Date.now(), '必须给重置时刻')
+  closeUsageDb(db)
+})
+
+test('只设 credit 时 token 不限；只设 tokens 时 credit 不限', () => {
+  const { db } = freshDb()
+  const creditOnly = createTenant(db, { id: 'coin', dailyCredit: 1 })
+  assert.equal(creditOnly.tenant.dailyTokens, null)
+  recordUsage(db, {
+    rid: 'c1', tenantId: 'coin', model: 'm', account: 'a',
+    ok: true, status: 200, ms: 1, promptTokens: 9_000_000, completionTokens: 1, credit: 0.1,
+  })
+  assert.equal(checkQuota(db, creditOnly.tenant, Date.now()).ok, true, 'token 不应生效')
+
+  const tokenOnly = createTenant(db, { id: 'tok', dailyTokens: 100 })
+  assert.equal(tokenOnly.tenant.dailyCredit, null)
+  recordUsage(db, {
+    rid: 't1', tenantId: 'tok', model: 'm', account: 'a',
+    ok: true, status: 200, ms: 1, promptTokens: 200, completionTokens: 0, credit: 999,
+  })
+  assert.equal(checkQuota(db, tokenOnly.tenant, Date.now()).code, 'token_quota_exceeded')
+  closeUsageDb(db)
+})
+
+test('两项都超时优先报 credit（钱比量重要）', () => {
+  const { db } = freshDb()
+  const created = createTenant(db, { id: 'both', dailyCredit: 1, dailyTokens: 100 })
+  recordUsage(db, {
+    rid: 'b1', tenantId: 'both', model: 'm', account: 'a',
+    ok: true, status: 200, ms: 1, promptTokens: 500, completionTokens: 0, credit: 5,
+  })
+  const result = checkQuota(db, created.tenant, Date.now())
+  assert.equal(result.code, 'quota_exceeded', 'credit 应优先')
+  assert.equal(result.metric, 'credit')
+  closeUsageDb(db)
+})
+
+test('token 口径 = prompt + completion，不含缓存命中', () => {
+  const { db } = freshDb()
+  createTenant(db, { id: 'metro' })
+  recordUsage(db, {
+    rid: 'r1', tenantId: 'metro', model: 'm', account: 'a',
+    ok: true, status: 200, ms: 1,
+    promptTokens: 100, completionTokens: 50, cacheHitTokens: 9999, credit: 1,
+  })
+  // 缓存命中的 token 已含在 prompt_tokens 里，再加会重复计
+  assert.equal(getTenantSpend(db, 'metro').todayTokens, 150, '不应把 cache_hit 再加一遍')
+  closeUsageDb(db)
+})
+
+test('非法配额被拒绝，不静默存 NaN', () => {
+  const { db } = freshDb()
+  const created = createTenant(db, { id: 'v' })
+  assert.throws(() => updateTenant(db, 'v', { dailyCredit: -5 }), /非负数/)
+  assert.throws(() => updateTenant(db, 'v', { dailyTokens: 'abc' }), /非负数/)
+  // 合法值仍可设
+  assert.equal(updateTenant(db, 'v', { dailyTokens: 1000 }).dailyTokens, 1000)
+  // null 表示不限
+  assert.equal(updateTenant(db, 'v', { dailyTokens: null }).dailyTokens, null)
+  closeUsageDb(db)
+})

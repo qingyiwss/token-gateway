@@ -32,6 +32,9 @@ function toPublic(row) {
     enabled: Number(row.enabled) === 1,
     dailyCredit: row.daily_credit === null ? null : Number(row.daily_credit),
     monthlyCredit: row.monthly_credit === null ? null : Number(row.monthly_credit),
+    // token 配额（v2 新增）。老库升级后这两列可能不存在于旧行，用可选链兜底。
+    dailyTokens: row.daily_tokens === null || row.daily_tokens === undefined ? null : Number(row.daily_tokens),
+    monthlyTokens: row.monthly_tokens === null || row.monthly_tokens === undefined ? null : Number(row.monthly_tokens),
     allowedModels: parseAllowedModels(row.allowed_models),
     createdAt: Number(row.created_at),
     lastUsedAt: row.last_used_at === null ? null : Number(row.last_used_at),
@@ -60,7 +63,12 @@ export function getTenant(db, id) {
 /**
  * 创建租户。返回的 `key` 是**明文，只此一次**——之后只能轮换不能查回。
  */
-export function createTenant(db, { id, name, dailyCredit = null, monthlyCredit = null, allowedModels = null }) {
+export function createTenant(db, {
+  id, name,
+  dailyCredit = null, monthlyCredit = null,
+  dailyTokens = null, monthlyTokens = null,
+  allowedModels = null,
+}) {
   const tenantId = String(id ?? '').trim()
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(tenantId)) {
     throw new TenantError('租户 id 只能用小写字母、数字、下划线和连字符，1–64 位', { code: 'invalid_id' })
@@ -71,18 +79,32 @@ export function createTenant(db, { id, name, dailyCredit = null, monthlyCredit =
 
   const key = generateKey()
   db.prepare(`
-    INSERT INTO tenant (id, name, key_hash, enabled, daily_credit, monthly_credit, allowed_models, created_at)
-    VALUES (?,?,?,1,?,?,?,?)
+    INSERT INTO tenant
+      (id, name, key_hash, enabled, daily_credit, monthly_credit,
+       daily_tokens, monthly_tokens, allowed_models, created_at)
+    VALUES (?,?,?,1,?,?,?,?,?,?)
   `).run(
     tenantId,
     String(name ?? tenantId),
     hashKey(key),
-    dailyCredit === null ? null : Number(dailyCredit),
-    monthlyCredit === null ? null : Number(monthlyCredit),
+    nullableNumber(dailyCredit),
+    nullableNumber(monthlyCredit),
+    nullableNumber(dailyTokens),
+    nullableNumber(monthlyTokens),
     Array.isArray(allowedModels) && allowedModels.length > 0 ? JSON.stringify(allowedModels.map(String)) : null,
     Date.now(),
   )
   return { tenant: getTenant(db, tenantId), key }
+}
+
+/** `null`/`undefined`/空串 → null（不限）；否则转数字。非法值直接报错，别静默存 NaN。 */
+function nullableNumber(value) {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  if (!Number.isFinite(num) || num < 0) {
+    throw new TenantError(`配额必须是非负数：收到 ${JSON.stringify(value)}`, { code: 'invalid_quota' })
+  }
+  return num
 }
 
 /** 轮换 key。返回新明文一次。 */
@@ -108,14 +130,10 @@ export function updateTenant(db, id, patch = {}) {
   const sets = []
   const params = []
   if (patch.name !== undefined) { sets.push('name = ?'); params.push(String(patch.name)) }
-  if (patch.dailyCredit !== undefined) {
-    sets.push('daily_credit = ?')
-    params.push(patch.dailyCredit === null ? null : Number(patch.dailyCredit))
-  }
-  if (patch.monthlyCredit !== undefined) {
-    sets.push('monthly_credit = ?')
-    params.push(patch.monthlyCredit === null ? null : Number(patch.monthlyCredit))
-  }
+  if (patch.dailyCredit !== undefined) { sets.push('daily_credit = ?'); params.push(nullableNumber(patch.dailyCredit)) }
+  if (patch.monthlyCredit !== undefined) { sets.push('monthly_credit = ?'); params.push(nullableNumber(patch.monthlyCredit)) }
+  if (patch.dailyTokens !== undefined) { sets.push('daily_tokens = ?'); params.push(nullableNumber(patch.dailyTokens)) }
+  if (patch.monthlyTokens !== undefined) { sets.push('monthly_tokens = ?'); params.push(nullableNumber(patch.monthlyTokens)) }
   if (patch.allowedModels !== undefined) {
     sets.push('allowed_models = ?')
     params.push(
@@ -189,12 +207,17 @@ export function checkModelAllowed(tenant, model) {
 }
 
 /**
- * 配额检查。
+ * 配额检查（双口径：credit 与 tokens）。
  *
- * 顺序很重要：**先白名单，后配额**（见 spec R1.6）。越权请求不该消耗额度，
- * 也不该让租户误以为额度被用了。
+ * 顺序：停用 → credit → tokens。credit 优先是因为「钱比量重要」：
+ * 两项都超时先让用户知道花钱超了。
+ *
+ * tokens 口径是 prompt+completion，不含缓存命中（详见 usage.js recordUsage）。
  *
  * 返回 `{ ok, code, resetAt, used, limit }`，不抛异常——调用方拿到结果自己决定。
+ * 状态码映射（用户选择：tokens 超限用 402，语义比 429 更准）：
+ *   credit 超限 → 429 quota_exceeded
+ *   tokens 超限 → 402 token_quota_exceeded
  */
 export function checkQuota(db, tenant, now = Date.now()) {
   if (tenant === null) {
@@ -206,10 +229,12 @@ export function checkQuota(db, tenant, now = Date.now()) {
 
   const spend = getTenantSpend(db, tenant.id, now)
 
+  // ── credit 口径 ──
   if (tenant.dailyCredit !== null && spend.todayCredit >= tenant.dailyCredit) {
     return {
       ok: false,
       code: 'quota_exceeded',
+      metric: 'credit',
       scope: 'daily',
       used: spend.todayCredit,
       limit: tenant.dailyCredit,
@@ -220,16 +245,52 @@ export function checkQuota(db, tenant, now = Date.now()) {
     return {
       ok: false,
       code: 'quota_exceeded',
+      metric: 'credit',
       scope: 'monthly',
       used: spend.monthCredit,
       limit: tenant.monthlyCredit,
       resetAt: nextMonthStartMs(now),
     }
   }
+
+  // ── tokens 口径 ──
+  if (tenant.dailyTokens !== null && spend.todayTokens >= tenant.dailyTokens) {
+    return {
+      ok: false,
+      code: 'token_quota_exceeded',
+      metric: 'tokens',
+      scope: 'daily',
+      used: spend.todayTokens,
+      limit: tenant.dailyTokens,
+      resetAt: nextDayStartMs(now),
+    }
+  }
+  if (tenant.monthlyTokens !== null && spend.monthTokens >= tenant.monthlyTokens) {
+    return {
+      ok: false,
+      code: 'token_quota_exceeded',
+      metric: 'tokens',
+      scope: 'monthly',
+      used: spend.monthTokens,
+      limit: tenant.monthlyTokens,
+      resetAt: nextMonthStartMs(now),
+    }
+  }
+
   return {
     ok: true,
-    used: { today: spend.todayCredit, month: spend.monthCredit },
-    limit: { daily: tenant.dailyCredit, monthly: tenant.monthlyCredit },
+    used: {
+      todayCredit: spend.todayCredit,
+      monthCredit: spend.monthCredit,
+      todayTokens: spend.todayTokens,
+      monthTokens: spend.monthTokens,
+    },
+    limit: {
+      dailyCredit: tenant.dailyCredit,
+      monthlyCredit: tenant.monthlyCredit,
+      dailyTokens: tenant.dailyTokens,
+      monthlyTokens: tenant.monthlyTokens,
+    },
   }
 }
 

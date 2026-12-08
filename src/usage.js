@@ -143,7 +143,71 @@ export function openUsageDb(file) {
     db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '1')").run()
   }
 
+  // v2：配额支持 token 口径。老库需要加列 + 重算聚合表。
+  if (current < 2) {
+    migrateToV2(db, file)
+  }
+
   return db
+}
+
+/**
+ * v1 → v2：加 token 配额列，重算 tenant_day 的 tokens。
+ *
+ * 为什么重算而不是留 0：`usage` 表本来就有完整的 prompt/completion tokens，
+ * 只是聚合表缺这一列。留 0 会让历史租户的 token 用量永远显示为 0，
+ * 配额判断也跟着错。重算成本极低（线上 191 条，毫秒级）。
+ *
+ * 失败必须整体回滚 —— tenant_day 是配额判断的唯一数据源，改坏等于配额全错。
+ */
+function migrateToV2(db, file) {
+  // 先备份：改聚合表风险高，留一份 v1 状态方便人工兜底。
+  const backup = `${file}.bak-v1`
+  try {
+    if (fs.existsSync(file) && !fs.existsSync(backup)) {
+      fs.copyFileSync(file, backup)
+    }
+  } catch {
+    /* 备份失败不阻断迁移，但下面的事务仍保证原子性 */
+  }
+
+  const hasColumn = (table, column) => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some(row => String(row.name) === column)
+  }
+
+  db.exec('BEGIN')
+  try {
+    if (!hasColumn('tenant', 'daily_tokens')) {
+      db.exec('ALTER TABLE tenant ADD COLUMN daily_tokens INTEGER')
+    }
+    if (!hasColumn('tenant', 'monthly_tokens')) {
+      db.exec('ALTER TABLE tenant ADD COLUMN monthly_tokens INTEGER')
+    }
+    if (!hasColumn('tenant_day', 'tokens')) {
+      db.exec('ALTER TABLE tenant_day ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0')
+    }
+
+    // 重算聚合表。时区必须用 +8 hours，与 shanghaiDay() 保持一致，
+    // 否则回填出来的「日」与运行时的「日」错位 8 小时。
+    db.exec(`
+      DELETE FROM tenant_day;
+      INSERT INTO tenant_day (tenant_id, day, credit, tokens, requests)
+      SELECT tenant_id,
+             date(ts/1000, 'unixepoch', '+8 hours'),
+             SUM(credit),
+             SUM(prompt_tokens + completion_tokens),
+             COUNT(*)
+      FROM usage
+      GROUP BY 1, 2;
+    `)
+
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    throw new Error(`用量库升级到 v2 失败（已回滚）：${error?.message ?? error}`)
+  }
 }
 
 /**
@@ -217,17 +281,27 @@ export function recordUsage(db, row) {
       errorKind === null ? null : String(errorKind),
     )
 
-    // 只有真正产生 credit 的请求才累加，避免「被拒的请求也吃掉配额」。
-    if (ok || (Number(credit) || 0) > 0) {
+    // 计入配额的量。
+    // - requestCount 无论成败都加（便于发现「越权尝试」这类信号）
+    // - credit / tokens 只在真正产生消耗时加，避免被拒的请求吃掉额度
+    //
+    // tokens 口径 = prompt + completion，**不含 cache_hit_tokens**：
+    // 缓存命中的 token 已经算在 prompt_tokens 里，再加一次会重复计。
+    const billableTokens = (Number(promptTokens) || 0) + (Number(completionTokens) || 0)
+    const billableCredit = Number(credit) || 0
+    const consumed = ok || billableCredit > 0
+
+    if (consumed) {
       db.prepare(`
-        INSERT INTO tenant_day (tenant_id, day, credit, requests) VALUES (?,?,?,1)
+        INSERT INTO tenant_day (tenant_id, day, credit, tokens, requests) VALUES (?,?,?,?,1)
         ON CONFLICT(tenant_id, day) DO UPDATE SET
           credit = credit + excluded.credit,
+          tokens = tokens + excluded.tokens,
           requests = requests + 1
-      `).run(String(tenantId), day, Number(credit) || 0)
+      `).run(String(tenantId), day, billableCredit, billableTokens)
     } else {
       db.prepare(`
-        INSERT INTO tenant_day (tenant_id, day, credit, requests) VALUES (?,?,0,1)
+        INSERT INTO tenant_day (tenant_id, day, credit, tokens, requests) VALUES (?,?,0,0,1)
         ON CONFLICT(tenant_id, day) DO UPDATE SET requests = requests + 1
       `).run(String(tenantId), day)
     }
@@ -240,7 +314,7 @@ export function recordUsage(db, row) {
 }
 
 /**
- * 查某租户当日/当月的已用 credit。
+ * 查某租户当日/当月的已用量（credit 与 tokens 双口径）。
  *
  * 走 tenant_day 预聚合，单行查询——这是每请求都会调用的路径，
  * 不能让它扫明细表。
@@ -250,17 +324,19 @@ export function getTenantSpend(db, tenantId, now = Date.now()) {
   const month = shanghaiMonth(new Date(now))
 
   const todayRow = db
-    .prepare('SELECT credit, requests FROM tenant_day WHERE tenant_id = ? AND day = ?')
+    .prepare('SELECT credit, tokens, requests FROM tenant_day WHERE tenant_id = ? AND day = ?')
     .get(tenantId, day)
   const monthRow = db
-    .prepare('SELECT SUM(credit) c, SUM(requests) r FROM tenant_day WHERE tenant_id = ? AND day LIKE ?')
+    .prepare('SELECT SUM(credit) c, SUM(tokens) t, SUM(requests) r FROM tenant_day WHERE tenant_id = ? AND day LIKE ?')
     .get(tenantId, `${month}-%`)
 
   return {
     day,
     todayCredit: Number(todayRow?.credit ?? 0),
+    todayTokens: Number(todayRow?.tokens ?? 0),
     todayRequests: Number(todayRow?.requests ?? 0),
     monthCredit: Number(monthRow?.c ?? 0),
+    monthTokens: Number(monthRow?.t ?? 0),
     monthRequests: Number(monthRow?.r ?? 0),
   }
 }

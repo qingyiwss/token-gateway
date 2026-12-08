@@ -201,9 +201,15 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
 
     const quota = checkQuota(usageDb, tenant)
     if (!quota.ok) {
-      track({ ok: false, status: quota.code === 'tenant_disabled' ? 403 : 429, errorKind: quota.code })
-      // 停用是权限问题（403），配额是限流问题（429）——语义不同，
-      // 混用会让调用方误以为「等一会儿就好」。
+      // 三种拒绝的语义与状态码各不同：
+      //   停用        → 403（权限）
+      //   credit 超限 → 429（额度用尽，等重置）
+      //   tokens 超限 → 402（额度用尽，但「量」而非「钱」；用户选择用 402 区分）
+      const status = quota.code === 'tenant_disabled' ? 403
+        : quota.code === 'token_quota_exceeded' ? 402
+        : 429
+      track({ ok: false, status, errorKind: quota.code })
+
       if (quota.code === 'tenant_disabled') {
         json(res, 403, {
           error: {
@@ -214,15 +220,23 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
         })
         return
       }
+
       const resetAt = quota.resetAt === null ? null : new Date(quota.resetAt).toISOString()
-      json(res, 429, {
+      const scopeText = quota.scope === 'monthly' ? '月' : '日'
+      const metricText = quota.metric === 'tokens' ? 'token' : 'credit'
+      const usedText = quota.metric === 'tokens'
+        ? String(Math.round(Number(quota.used)))
+        : Number(quota.used).toFixed(2)
+      json(res, status, {
         error: {
           message:
-            `租户 ${tenant.id} 的${quota.scope === 'monthly' ? '月' : '日'}配额已用尽` +
-            `（已用 ${Number(quota.used).toFixed(2)} / 上限 ${quota.limit}）` +
+            `租户 ${tenant.id} 的${scopeText}${metricText}配额已用尽` +
+            `（已用 ${usedText} / 上限 ${quota.limit}）` +
             (resetAt === null ? '' : `，${resetAt} 重置`),
-          type: 'quota_exceeded',
-          code: 'quota_exceeded',
+          type: quota.code,
+          code: quota.code,
+          metric: quota.metric,
+          scope: quota.scope,
           ...(resetAt === null ? {} : { reset_at: resetAt }),
         },
       })
