@@ -7,6 +7,30 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-08
+
+管理台补齐租户管理与用量分析；修复三个实测发现的问题。
+
+The console now covers tenants and usage; three measured defects fixed.
+
+### Added / 新增
+
+- 管理台「租户」页：创建、启停、改配额、改模型白名单、轮换 key、删除 · Tenant console: create, enable/disable, quotas, model allowlist, key rotation, delete
+- 管理台「用量」页：按今天/7 天/30 天/全部筛选，按天/模型/租户/账号分组，成功率与 P95 延迟，最近 20 条明细 · Usage console with range filter, five grouping dimensions, success rate, p95 latency and recent calls
+- 轮换后的 key 以模态框展示且必须手动关闭 —— 只显示一次，用 toast 会让人错过 · Rotated keys appear in a modal that must be dismissed, since they are unrecoverable
+
+### Fixed / 修复
+
+- 淘汰检查曾在**每个请求**上跑一次 COUNT(*)，500 万行实测 58.8ms 同步阻塞事件循环 · Pruning no longer runs on every request; the 58.8ms full-table COUNT is now checked once per 500 writes
+- 删除租户未清理其用量，用同一 id 重建会继承旧额度（实测：重建后立刻显示已用 0.8/1）· Deleting a tenant now clears its usage, so recreating it does not inherit old spend
+- CSV 导出曾静默截断 500 行，对账会丢数据 · CSV export pages through the full set and reports x-export-truncated when capped
+- listRecent 未应用 rom/	o 过滤 · listRecent honours the time range
+
+### Changed / 变更
+
+- 删除租户的确认文案明确说明调用记录会一并删除 · The delete confirmation states that call history goes with it
+
+---
 ## [1.1.0] - 2026-12-08
 
 多租户与调用计量。每个调用方一把独立 key，可独立配额、独立模型白名单；
