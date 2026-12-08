@@ -13,13 +13,21 @@ import { fileURLToPath } from 'node:url'
 import { keyEquals } from './config.js'
 import { chat, beginLogin, pollLogin, isFreeRate, UpstreamError, expiresAtMs, isRefreshable } from './upstream.js'
 import { toAccountEntry, newAccountId } from './store.js'
+import {
+  recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, pruneUsage,
+  DEFAULT_MAX_ROWS,
+} from './usage.js'
+import {
+  resolveByKey, checkModelAllowed, checkQuota, listTenants, createTenant, getTenant,
+  rotateKey, setTenantEnabled, updateTenant, deleteTenant, TenantError,
+} from './tenant.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
 const LOGIN_TTL_MS = 5 * 60 * 1000
 
-export function createServer({ config, pool, store, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -59,8 +67,13 @@ export function createServer({ config, pool, store, log = () => {} }) {
 
     // ── 对外 OpenAI 兼容 ─────────────────────────────────────
     if (routePath === '/v1/models') {
-      if (!requireAccess(req, res)) return
-      const models = await listModels()
+      const tenant = requireTenant(req, res)
+      if (tenant === null) return
+      const all = await listModels()
+      // 租户白名单外的不列出来——否则调用方会选一个必然 403 的模型。
+      const models = tenant.allowedModels === null
+        ? all
+        : all.filter(model => tenant.allowedModels.includes(model.id))
       json(res, 200, {
         object: 'list',
         data: models.map(model => ({
@@ -91,7 +104,8 @@ export function createServer({ config, pool, store, log = () => {} }) {
     }
 
     if (routePath === '/v1/chat/completions') {
-      if (!requireAccess(req, res)) return
+      const tenant = requireTenant(req, res)
+      if (tenant === null) return
       if (!runtime.enabled) {
         openAiError(res, 503, 'service_unavailable', '网关已被管理员停用')
         return
@@ -101,7 +115,7 @@ export function createServer({ config, pool, store, log = () => {} }) {
         openAiError(res, 400, 'invalid_request_error', '请求体不是合法 JSON')
         return
       }
-      await handleChat(req, res, body)
+      await handleChat(req, res, body, tenant)
       return
     }
 
@@ -130,10 +144,88 @@ export function createServer({ config, pool, store, log = () => {} }) {
   // 换模型不是——那会让调用方以为自己在用 A，实际在用 B，并破坏其可复现性。
   // 某个模型全池限流时，正确行为是返回 429 + 解禁时间，不是换一个能跑的。
 
-  async function handleChat(req, res, body) {
+  async function handleChat(req, res, body, tenant) {
     const model = typeof body.model === 'string' ? body.model.trim() : ''
+    const clientName = String(req.headers['x-client-name'] ?? '').slice(0, 64) || 'unknown'
+    const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const startedAt = Date.now()
+
+    // 响应头带上请求 ID，便于调用方拿它来查这一条的明细。
+    if (!res.headersSent) res.setHeader('x-request-id', requestId)
+
+    // 记一次用量。所有出口（成功/各类拒绝）都走这里，避免漏记。
+    const track = (fields) => {
+      try {
+        recordUsage(usageDb, {
+          ts: Date.now(),
+          rid: requestId,
+          tenantId: tenant.id,
+          client: clientName,
+          model: model || '(none)',
+          account: fields.account ?? '-',
+          stream: body?.stream === true,
+          ok: fields.ok === true,
+          status: fields.status ?? 0,
+          ms: Date.now() - startedAt,
+          promptTokens: fields.promptTokens ?? 0,
+          completionTokens: fields.completionTokens ?? 0,
+          cacheHitTokens: fields.cacheHitTokens ?? 0,
+          credit: fields.credit ?? 0,
+          errorKind: fields.errorKind ?? null,
+        })
+        pruneUsage(usageDb, DEFAULT_MAX_ROWS)
+      } catch (error) {
+        // 记账失败不能影响已经成功的响应。
+        log(`[usage] 记录失败：${error?.message ?? error}`)
+      }
+    }
+
     if (model === '') {
+      track({ ok: false, status: 400, errorKind: 'invalid_request' })
       openAiError(res, 400, 'invalid_request_error', '缺少 model 字段')
+      return
+    }
+
+    // ── 准入顺序：白名单 → 配额（spec R1.6）────────────────────
+    // 越权请求不该消耗额度，也不该让租户误以为额度被用了。
+    if (!checkModelAllowed(tenant, model)) {
+      track({ ok: false, status: 403, errorKind: 'model_not_allowed' })
+      openAiError(
+        res,
+        403,
+        'model_not_allowed',
+        `租户 ${tenant.id} 无权使用模型 ${model}`,
+      )
+      return
+    }
+
+    const quota = checkQuota(usageDb, tenant)
+    if (!quota.ok) {
+      track({ ok: false, status: quota.code === 'tenant_disabled' ? 403 : 429, errorKind: quota.code })
+      // 停用是权限问题（403），配额是限流问题（429）——语义不同，
+      // 混用会让调用方误以为「等一会儿就好」。
+      if (quota.code === 'tenant_disabled') {
+        json(res, 403, {
+          error: {
+            message: `租户 ${tenant.id} 已被停用`,
+            type: 'tenant_disabled',
+            code: 'tenant_disabled',
+          },
+        })
+        return
+      }
+      const resetAt = quota.resetAt === null ? null : new Date(quota.resetAt).toISOString()
+      json(res, 429, {
+        error: {
+          message:
+            `租户 ${tenant.id} 的${quota.scope === 'monthly' ? '月' : '日'}配额已用尽` +
+            `（已用 ${Number(quota.used).toFixed(2)} / 上限 ${quota.limit}）` +
+            (resetAt === null ? '' : `，${resetAt} 重置`),
+          type: 'quota_exceeded',
+          code: 'quota_exceeded',
+          ...(resetAt === null ? {} : { reset_at: resetAt }),
+        },
+      })
       return
     }
 
@@ -149,6 +241,7 @@ export function createServer({ config, pool, store, log = () => {} }) {
     // 目录拉取失败（比如没有可用账号）时放行，否则会把「没账号」误报成「模型非法」。
     const known = await listModels().catch(() => [])
     if (known.length > 0 && !known.some(entry => entry.id === model)) {
+      track({ ok: false, status: 404, errorKind: 'model_not_found' })
       openAiError(
         res,
         404,
@@ -171,11 +264,21 @@ export function createServer({ config, pool, store, log = () => {} }) {
         // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
         // 502，下游据此重试 → 再烧一次额度；而且 relay 从未执行，上游响应体
         // 既不消费也不取消，连接悬空。
-        await relay(response, res, wantsStream, model)
+        const outcome = await relay(response, res, wantsStream, model)
         await pool
           .reportSuccess(picked.account.id, model)
           .catch(error => log(`[chat] 记成功失败（不影响本次响应）：${error?.message ?? error}`))
         log(`[chat] model=${model} account=${picked.account.nickname} stream=${wantsStream}`)
+        track({
+          ok: outcome.ok === true,
+          status: 200,
+          account: picked.account.nickname,
+          promptTokens: outcome.promptTokens ?? 0,
+          completionTokens: outcome.completionTokens ?? 0,
+          cacheHitTokens: outcome.cacheHitTokens ?? 0,
+          credit: outcome.credit ?? 0,
+          errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+        })
         return
       } catch (error) {
         lastError = error
@@ -200,10 +303,12 @@ export function createServer({ config, pool, store, log = () => {} }) {
     // 走到这里说明一个成功的都没有。优先给「全限流」这个最有解释力的答案。
     const limited = await pool.allLimitedFor(model)
     if (limited !== null && limited.empty) {
+      track({ ok: false, status: 503, errorKind: 'no_account' })
       openAiError(res, 503, 'no_account', '没有任何启用中的账号，请到管理台添加或启用账号')
       return
     }
     if (limited !== null) {
+      track({ ok: false, status: 429, errorKind: 'rate_limited' })
       rateLimited(res, model, limited)
       return
     }
@@ -212,15 +317,18 @@ export function createServer({ config, pool, store, log = () => {} }) {
     // 这种情况仍按 429 + rate_limit_error 回，并尽量给出解禁时间——调用方
     // 需要知道「等一会儿再来」而不是「服务坏了」。
     if (lastError instanceof UpstreamError && lastError.kind === 'rate_limited') {
+      track({ ok: false, status: 429, errorKind: 'rate_limited' })
       rateLimited(res, model, await pool.limitedSummary(model))
       return
     }
 
     const status = lastError instanceof UpstreamError && lastError.status === 429 ? 429 : 502
+    const errorKind = lastError?.kind === 'template_blocked' ? 'template_blocked' : 'upstream_error'
+    track({ ok: false, status, errorKind })
     openAiError(
       res,
       status,
-      lastError?.kind === 'template_blocked' ? 'template_blocked' : 'upstream_error',
+      errorKind,
       lastError?.message ?? '上游没有返回可用响应',
     )
   }
@@ -262,6 +370,10 @@ export function createServer({ config, pool, store, log = () => {} }) {
       const decoder = new TextDecoder()
       let sawDone = false
       let failed = null
+      // 流式是逐块透传，但用量统计仍要拿到——边转边从帧里摘 usage。
+      // 上游在最后一帧给 usage（含 credit），提早返回就统计不到。
+      let frameBuffer = ''
+      const captured = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, credit: 0 }
       try {
         for (;;) {
           const { done, value } = await reader.read()
@@ -272,6 +384,23 @@ export function createServer({ config, pool, store, log = () => {} }) {
           // 帧内错误必须让下游看见，不能当成正常内容流过去。
           const inband = detectInbandError(text)
           if (inband !== null && failed === null) failed = inband
+
+          // 摘 usage（不改变转发的字节）
+          frameBuffer += text
+          const lines = frameBuffer.split('\n')
+          frameBuffer = lines.pop() ?? ''
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue
+            const payload = line.slice(6).trim()
+            if (payload === '' || payload === '[DONE]') continue
+            try {
+              const chunk = JSON.parse(payload)
+              if (chunk.usage) absorbUsage(captured, chunk.usage)
+            } catch {
+              /* 非 JSON 帧忽略 */
+            }
+          }
+
           if (!res.writableEnded) res.write(text)
         }
       } catch (error) {
@@ -291,7 +420,11 @@ export function createServer({ config, pool, store, log = () => {} }) {
           res.end()
         }
       }
-      return
+      return {
+        ok: failed === null || sawDone,
+        ...captured,
+        errorKind: failed === null || sawDone ? null : 'stream_interrupted',
+      }
     }
 
     // 非流式：把上游 SSE 折叠成单个响应。
@@ -369,6 +502,10 @@ export function createServer({ config, pool, store, log = () => {} }) {
       choices: [{ index: 0, message, finish_reason: finishReason ?? 'stop' }],
       usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     })
+
+    const captured = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, credit: 0 }
+    if (usage !== null) absorbUsage(captured, usage)
+    return { ok: true, ...captured }
   }
 
   // ── 管理接口 ───────────────────────────────────────────────
@@ -559,6 +696,152 @@ export function createServer({ config, pool, store, log = () => {} }) {
       return
     }
 
+    // ── 租户 ────────────────────────────────────────────────
+    if (sub === '/tenants' && method === 'GET') {
+      json(res, 200, { tenants: listTenants(usageDb) })
+      return
+    }
+
+    if (sub === '/tenants' && method === 'POST') {
+      const body = await readJson(req)
+      if (body === null) {
+        json(res, 400, { error: '请求体不是合法 JSON' })
+        return
+      }
+      try {
+        // 返回的 key 是明文，**只有这一次**。之后只能轮换不能查回。
+        const created = createTenant(usageDb, body)
+        log(`[tenant] 已创建租户 ${created.tenant.id}`)
+        json(res, 201, { tenant: created.tenant, key: created.key })
+      } catch (error) {
+        json(res, error instanceof TenantError ? error.status : 500, {
+          error: String(error?.message ?? error),
+          code: error instanceof TenantError ? error.code : 'server_error',
+        })
+      }
+      return
+    }
+
+    const tenantKeyMatch = /^\/tenants\/([^/]+)\/rotate-key$/.exec(sub)
+    if (tenantKeyMatch !== null && method === 'POST') {
+      try {
+        const rotated = rotateKey(usageDb, decodeURIComponent(tenantKeyMatch[1]))
+        log(`[tenant] 已轮换租户 ${tenantKeyMatch[1]} 的 key`)
+        json(res, 200, { tenant: rotated.tenant, key: rotated.key })
+      } catch (error) {
+        json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+      }
+      return
+    }
+
+    const tenantEnableMatch = /^\/tenants\/([^/]+)\/enabled$/.exec(sub)
+    if (tenantEnableMatch !== null && method === 'POST') {
+      const body = await readJson(req)
+      try {
+        const tenant = setTenantEnabled(usageDb, decodeURIComponent(tenantEnableMatch[1]), body?.enabled === true)
+        json(res, 200, { ok: true, tenant })
+      } catch (error) {
+        json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+      }
+      return
+    }
+
+    const tenantMatch = /^\/tenants\/([^/]+)$/.exec(sub)
+    if (tenantMatch !== null) {
+      const id = decodeURIComponent(tenantMatch[1])
+      if (method === 'GET') {
+        const tenant = getTenant(usageDb, id)
+        json(res, tenant === null ? 404 : 200, tenant === null ? { error: '租户不存在' } : { tenant })
+        return
+      }
+      if (method === 'PATCH') {
+        const body = await readJson(req)
+        try {
+          json(res, 200, { tenant: updateTenant(usageDb, id, body ?? {}) })
+        } catch (error) {
+          json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+        }
+        return
+      }
+      if (method === 'DELETE') {
+        try {
+          deleteTenant(usageDb, id)
+          json(res, 200, { ok: true })
+        } catch (error) {
+          json(res, error instanceof TenantError ? error.status : 500, {
+            error: String(error?.message ?? error),
+            code: error instanceof TenantError ? error.code : 'server_error',
+          })
+        }
+        return
+      }
+    }
+
+    // ── 用量 ────────────────────────────────────────────────
+    if (sub === '/usage' && method === 'GET') {
+      const filter = {
+        tenantId: url.searchParams.get('tenant') ?? undefined,
+        model: url.searchParams.get('model') ?? undefined,
+        account: url.searchParams.get('account') ?? undefined,
+        client: url.searchParams.get('client') ?? undefined,
+        from: url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined,
+        to: url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined,
+        groupBy: url.searchParams.get('groupBy') ?? undefined,
+        failOnly: url.searchParams.get('failOnly') === '1',
+      }
+      const result = queryUsage(usageDb, filter)
+      json(res, 200, {
+        ...result,
+        latency: latencyPercentiles(usageDb, filter),
+        storage: usageStats(usageDb),
+      })
+      return
+    }
+
+    if (sub === '/usage/recent' && method === 'GET') {
+      const rows = listRecent(usageDb, {
+        limit: Number(url.searchParams.get('limit') ?? 50),
+        beforeId: url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null,
+        filter: {
+          tenantId: url.searchParams.get('tenant') ?? undefined,
+          model: url.searchParams.get('model') ?? undefined,
+          failOnly: url.searchParams.get('failOnly') === '1',
+        },
+      })
+      json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
+      return
+    }
+
+    if (sub === '/usage/export' && method === 'GET') {
+      const filter = {
+        tenantId: url.searchParams.get('tenant') ?? undefined,
+        model: url.searchParams.get('model') ?? undefined,
+        from: url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined,
+        to: url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined,
+      }
+      const rows = listRecent(usageDb, { limit: 500, filter })
+      const header = 'ts,rid,tenant,client,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind'
+      const csv = [header]
+      for (const row of rows) {
+        csv.push([
+          new Date(row.ts).toISOString(), row.rid, row.tenantId, row.client, row.model, row.account,
+          row.stream ? 1 : 0, row.ok ? 1 : 0, row.status, row.ms,
+          row.promptTokens, row.completionTokens, row.cacheHitTokens, row.credit,
+          row.errorKind ?? '',
+        ].map(value => {
+          const text = String(value)
+          return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+        }).join(','))
+      }
+      res.writeHead(200, {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': 'attachment; filename="usage.csv"',
+        ...corsHeaders(),
+      })
+      res.end(`${csv.join('\n')}\n`)
+      return
+    }
+
     json(res, 404, { error: `未知管理接口：${method} ${sub}` })
   }
 
@@ -587,16 +870,23 @@ export function createServer({ config, pool, store, log = () => {} }) {
 
   // ── 工具 ──────────────────────────────────────────────────
 
-  function requireAccess(req, res) {
+  /**
+   * 用请求带来的 key 解析租户。
+   *
+   * 返回 tenant 对象或 null。null 时已经回好 401 —— 此时**不记 usage**，
+   * 因为还不知道请求属于谁（spec §4）。
+   */
+  function requireTenant(req, res) {
     const presented = bearerOf(req)
-    // 用启动时注入的副本做同步校验；`primeKeys` 是唯一写入点。
-    if (!keyEquals(presented, loadedAccessKey)) {
+    const tenant = resolveByKey(usageDb, presented)
+    if (tenant === null) {
       openAiError(res, 401, 'invalid_request_error', '缺少或错误的 API key')
-      return false
+      return null
     }
-    return true
+    return tenant
   }
 
+  /** 管理接口的 key 校验保持原样：它与租户体系无关。 */
   function requireAdmin(req, res) {
     const expected = loadedAdminKey
     const presented = bearerOf(req) || String(req.headers['x-admin-key'] ?? '')
@@ -607,15 +897,18 @@ export function createServer({ config, pool, store, log = () => {} }) {
     return true
   }
 
-  // 这两个在 index.js 启动时注入，供同步校验读取。
-  let loadedAccessKey = ''
+  // 管理密钥在 index.js 启动时注入，供同步校验读取。
   let loadedAdminKey = ''
 
   return {
     server,
-    /** 启动前把配置好的 key 注入，供同步 auth 使用。 */
+    /**
+     * 启动前注入管理密钥。
+     *
+     * 调用密钥不再注入 —— 租户 key 存在 usage.db 里、按请求实时解析，
+     * 这样轮换 key 无需重启服务。
+     */
     primeKeys(settings) {
-      loadedAccessKey = settings.accessKey
       loadedAdminKey = settings.adminKey
     },
     async listen() {
@@ -706,6 +999,21 @@ function abortSignalOf(req, res) {
     if (!res.writableFinished) controller.abort()
   })
   return controller.signal
+}
+
+/**
+ * 把上游的 usage 对象累加进统计桶。
+ *
+ * 上游字段名不完全统一：`prompt_tokens` / `completion_tokens` 是 OpenAI 口径，
+ * 缓存命中叫 `prompt_cache_hit_tokens`，计费叫 `credit`。
+ * 用累加而非覆盖 —— 流式的 usage 可能分帧到达。
+ */
+function absorbUsage(bucket, usage) {
+  if (usage === null || typeof usage !== 'object') return
+  bucket.promptTokens += Number(usage.prompt_tokens ?? 0) || 0
+  bucket.completionTokens += Number(usage.completion_tokens ?? 0) || 0
+  bucket.cacheHitTokens += Number(usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0) || 0
+  bucket.credit += Number(usage.credit ?? 0) || 0
 }
 
 /** 从一坨 SSE 文本里找 in-band 错误帧。 */

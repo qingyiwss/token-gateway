@@ -1,0 +1,445 @@
+/**
+ * 用量记录的存储层。
+ *
+ * 所有 SQLite 访问都收敛在这里。理由：`node:sqlite` 仍标记 experimental，
+ * 未来 API 真变了，改这一个文件就够了。
+ *
+ * 设计取舍（依据见 docs 与 100 万条样本实测）：
+ * - 用 SQLite 而非 JSONL：按租户聚合快 6.7 倍（148ms vs 995ms），单条按 ID 查快 18 倍
+ * - `tenant_day` 预聚合表：配额判断发生在**每次请求前**，不能让它的开销随数据量增长
+ * - key 只存 sha256：数据库泄露不等于 key 泄露
+ */
+
+import crypto from 'node:crypto'
+import path from 'node:path'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+
+// 本项目是 ESM（package.json "type":"module"），但 node:sqlite 常见用法是 CJS。
+// createRequire 让两者都能加载，且能在加载失败时给出可读提示。
+const require = createRequire(import.meta.url)
+
+/** 500 万条上限。超了按 ts 淘汰最旧的。 */
+export const DEFAULT_MAX_ROWS = 5_000_000
+
+/**
+ * 上海时区的日期串。配额按「自然日」算，必须用业务时区而不是 UTC，
+ * 否则一天会在北京时间早上 8 点切换。
+ */
+export function shanghaiDay(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const get = type => parts.find(p => p.type === type)?.value ?? '00'
+  return `${get('year')}-${get('month')}-${get('day')}`
+}
+
+export function shanghaiMonth(date = new Date()) {
+  return shanghaiDay(date).slice(0, 7)
+}
+
+/** 次日的零点时刻（毫秒）。用于配额重置时间。 */
+export function nextDayStartMs(now = Date.now()) {
+  // 用上海当天 23:59:59 之后再加一秒，避免手算时区偏移出错。
+  const day = shanghaiDay(new Date(now))
+  const base = Date.parse(`${day}T00:00:00+08:00`)
+  return base + 24 * 3600 * 1000
+}
+
+/** 次月一日零点（毫秒）。 */
+export function nextMonthStartMs(now = Date.now()) {
+  const day = shanghaiDay(new Date(now))
+  const [year, month] = day.split('-').map(Number)
+  const nextYear = month === 12 ? year + 1 : year
+  const nextMonth = month === 12 ? 1 : month + 1
+  const padded = String(nextMonth).padStart(2, '0')
+  return Date.parse(`${nextYear}-${padded}-01T00:00:00+08:00`)
+}
+
+export function hashKey(key) {
+  return crypto.createHash('sha256').update(String(key)).digest('hex')
+}
+
+/** 生成与现有 accessKey 同形的 key：32 字节 base64url，43 字符。 */
+export function generateKey() {
+  return crypto.randomBytes(32).toString('base64url')
+}
+
+/**
+ * 打开（或创建）用量库。
+ *
+ * 迁移策略：只有一个 `schema_version` 表做版本号，向前对齐。
+ * 不引入迁移框架——这个项目只有单机一个库，多余的抽象只会增加出错面。
+ */
+export function openUsageDb(file) {
+  const { DatabaseSync } = loadSqlite()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const db = new DatabaseSync(file)
+
+  // WAL: 并发读不阻塞写。实测写入 2.3s/百万条，摊到单次请求是微秒级。
+  db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA synchronous = NORMAL')
+  db.exec('PRAGMA foreign_keys = ON')
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `)
+
+  const current = Number(
+    db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value ?? 0,
+  )
+  if (current < 1) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS tenant (
+        id             TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        key_hash       TEXT NOT NULL UNIQUE,
+        enabled        INTEGER NOT NULL DEFAULT 1,
+        daily_credit   REAL,
+        monthly_credit REAL,
+        allowed_models TEXT,
+        created_at     INTEGER NOT NULL,
+        last_used_at   INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS usage (
+        id                INTEGER PRIMARY KEY,
+        ts                INTEGER NOT NULL,
+        rid               TEXT NOT NULL,
+        tenant_id         TEXT NOT NULL,
+        client            TEXT NOT NULL DEFAULT 'unknown',
+        model             TEXT NOT NULL,
+        account           TEXT NOT NULL,
+        stream            INTEGER NOT NULL,
+        ok                INTEGER NOT NULL,
+        status            INTEGER NOT NULL,
+        ms                INTEGER NOT NULL,
+        prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_hit_tokens  INTEGER NOT NULL DEFAULT 0,
+        credit            REAL NOT NULL DEFAULT 0,
+        error_kind        TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_usage_ts        ON usage(ts);
+      CREATE INDEX IF NOT EXISTS idx_usage_tenant_ts ON usage(tenant_id, ts);
+      CREATE INDEX IF NOT EXISTS idx_usage_model_ts  ON usage(model, ts);
+      CREATE INDEX IF NOT EXISTS idx_usage_rid       ON usage(rid);
+
+      CREATE TABLE IF NOT EXISTS tenant_day (
+        tenant_id TEXT NOT NULL,
+        day       TEXT NOT NULL,
+        credit    REAL NOT NULL DEFAULT 0,
+        requests  INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (tenant_id, day)
+      );
+    `)
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '1')").run()
+  }
+
+  return db
+}
+
+/**
+ * 惰性加载 node:sqlite，失败时给一句能直接照做的提示。
+ *
+ * 不静默降级到 JSONL——两套存储实现会让每条查询都要分支，
+ * 维护成本远大于收益（spec I1 的决策）。
+ */
+function loadSqlite() {
+  try {
+    return require('node:sqlite')
+  } catch {
+    const major = Number(process.versions.node.split('.')[0])
+    const minor = Number(process.versions.node.split('.')[1])
+    const ok = major > 22 || (major === 22 && minor >= 13)
+    throw new Error(
+      ok
+        ? '无法加载 node:sqlite。可能是这个 Node 构建没带 SQLite 支持。'
+        : `当前 Node ${process.versions.node} 不支持 node:sqlite（需要 >= 22.13）。` +
+          '请升级 Node，或改用 Docker 部署（镜像已带 Node 22）。',
+    )
+  }
+}
+
+export function closeUsageDb(db) {
+  try {
+    db.close()
+  } catch {
+    /* 已关闭 */
+  }
+}
+
+/**
+ * 记一次调用。
+ *
+ * 写 usage 与累加 tenant_day 放在同一事务里：配额计数与明细必须一致，
+ * 否则会出现「明细有、计数少」导致超额放行。
+ */
+export function recordUsage(db, row) {
+  const {
+    ts = Date.now(),
+    rid,
+    tenantId,
+    client = 'unknown',
+    model,
+    account,
+    stream = false,
+    ok,
+    status,
+    ms = 0,
+    promptTokens = 0,
+    completionTokens = 0,
+    cacheHitTokens = 0,
+    credit = 0,
+    errorKind = null,
+  } = row
+
+  const day = shanghaiDay(new Date(ts))
+  db.exec('BEGIN')
+  try {
+    db.prepare(`
+      INSERT INTO usage
+        (ts, rid, tenant_id, client, model, account, stream, ok, status, ms,
+         prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      ts, String(rid), String(tenantId), String(client), String(model), String(account),
+      stream ? 1 : 0, ok ? 1 : 0, Number(status) || 0, Number(ms) || 0,
+      Number(promptTokens) || 0, Number(completionTokens) || 0,
+      Number(cacheHitTokens) || 0, Number(credit) || 0,
+      errorKind === null ? null : String(errorKind),
+    )
+
+    // 只有真正产生 credit 的请求才累加，避免「被拒的请求也吃掉配额」。
+    if (ok || (Number(credit) || 0) > 0) {
+      db.prepare(`
+        INSERT INTO tenant_day (tenant_id, day, credit, requests) VALUES (?,?,?,1)
+        ON CONFLICT(tenant_id, day) DO UPDATE SET
+          credit = credit + excluded.credit,
+          requests = requests + 1
+      `).run(String(tenantId), day, Number(credit) || 0)
+    } else {
+      db.prepare(`
+        INSERT INTO tenant_day (tenant_id, day, credit, requests) VALUES (?,?,0,1)
+        ON CONFLICT(tenant_id, day) DO UPDATE SET requests = requests + 1
+      `).run(String(tenantId), day)
+    }
+
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+/**
+ * 查某租户当日/当月的已用 credit。
+ *
+ * 走 tenant_day 预聚合，单行查询——这是每请求都会调用的路径，
+ * 不能让它扫明细表。
+ */
+export function getTenantSpend(db, tenantId, now = Date.now()) {
+  const day = shanghaiDay(new Date(now))
+  const month = shanghaiMonth(new Date(now))
+
+  const todayRow = db
+    .prepare('SELECT credit, requests FROM tenant_day WHERE tenant_id = ? AND day = ?')
+    .get(tenantId, day)
+  const monthRow = db
+    .prepare('SELECT SUM(credit) c, SUM(requests) r FROM tenant_day WHERE tenant_id = ? AND day LIKE ?')
+    .get(tenantId, `${month}-%`)
+
+  return {
+    day,
+    todayCredit: Number(todayRow?.credit ?? 0),
+    todayRequests: Number(todayRow?.requests ?? 0),
+    monthCredit: Number(monthRow?.c ?? 0),
+    monthRequests: Number(monthRow?.r ?? 0),
+  }
+}
+
+/**
+ * 按条件聚合查询。
+ *
+ * 分组字段走白名单映射，不接受调用方直接传列名——那是 SQL 注入的入口。
+ */
+const GROUP_COLUMNS = {
+  day: "date(ts/1000, 'unixepoch', '+8 hours')",
+  model: 'model',
+  tenant: 'tenant_id',
+  account: 'account',
+  client: 'client',
+}
+
+export function queryUsage(db, filter = {}) {
+  const where = []
+  const params = []
+
+  if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (filter.model) { where.push('model = ?'); params.push(String(filter.model)) }
+  if (filter.account) { where.push('account = ?'); params.push(String(filter.account)) }
+  if (filter.client) { where.push('client = ?'); params.push(String(filter.client)) }
+  if (Number.isFinite(filter.from)) { where.push('ts >= ?'); params.push(Number(filter.from)) }
+  if (Number.isFinite(filter.to)) { where.push('ts <= ?'); params.push(Number(filter.to)) }
+  if (filter.okOnly === true) where.push('ok = 1')
+  if (filter.failOnly === true) where.push('ok = 0')
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+  const groupKey = GROUP_COLUMNS[filter.groupBy] ?? null
+
+  if (groupKey === null) {
+    const summary = db.prepare(`
+      SELECT COUNT(*) n,
+             SUM(ok) ok_count,
+             SUM(credit) credit,
+             SUM(prompt_tokens) pt,
+             SUM(completion_tokens) ct,
+             SUM(cache_hit_tokens) hit
+      FROM usage ${whereSql}
+    `).get(...params)
+
+    return {
+      summary: {
+        requests: Number(summary?.n ?? 0),
+        ok: Number(summary?.ok_count ?? 0),
+        failed: Number(summary?.n ?? 0) - Number(summary?.ok_count ?? 0),
+        credit: Number(summary?.credit ?? 0),
+        promptTokens: Number(summary?.pt ?? 0),
+        completionTokens: Number(summary?.ct ?? 0),
+        cacheHitTokens: Number(summary?.hit ?? 0),
+      },
+      groups: [],
+    }
+  }
+
+  const rows = db.prepare(`
+    SELECT ${groupKey} AS grp,
+           COUNT(*) n,
+           SUM(ok) ok_count,
+           SUM(credit) credit,
+           SUM(prompt_tokens) pt,
+           SUM(completion_tokens) ct
+    FROM usage ${whereSql}
+    GROUP BY grp
+    ORDER BY n DESC
+  `).all(...params)
+
+  const summary = db.prepare(`
+    SELECT COUNT(*) n, SUM(ok) ok_count, SUM(credit) credit
+    FROM usage ${whereSql}
+  `).get(...params)
+
+  return {
+    summary: {
+      requests: Number(summary?.n ?? 0),
+      ok: Number(summary?.ok_count ?? 0),
+      failed: Number(summary?.n ?? 0) - Number(summary?.ok_count ?? 0),
+      credit: Number(summary?.credit ?? 0),
+    },
+    groups: rows.map(row => ({
+      key: String(row.grp ?? ''),
+      requests: Number(row.n ?? 0),
+      ok: Number(row.ok_count ?? 0),
+      failed: Number(row.n ?? 0) - Number(row.ok_count ?? 0),
+      credit: Number(row.credit ?? 0),
+      promptTokens: Number(row.pt ?? 0),
+      completionTokens: Number(row.ct ?? 0),
+    })),
+  }
+}
+
+/**
+ * 延迟分位。
+ *
+ * 单独一个函数是因为它必须取完整 ms 序列排序——SQLite 没有内置分位数。
+ * 用 OFFSET 取第 N 个值，避免把整列拉到 JS 里。
+ */
+export function latencyPercentiles(db, filter = {}) {
+  const where = []
+  const params = []
+  if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (Number.isFinite(filter.from)) { where.push('ts >= ?'); params.push(Number(filter.from)) }
+  if (Number.isFinite(filter.to)) { where.push('ts <= ?'); params.push(Number(filter.to)) }
+  if (filter.okOnly !== false) where.push('ok = 1')
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+
+  const count = Number(db.prepare(`SELECT COUNT(*) n FROM usage ${whereSql}`).get(...params)?.n ?? 0)
+  if (count === 0) return { count: 0, p50: null, p95: null, p99: null }
+
+  const at = fraction => {
+    const offset = Math.min(count - 1, Math.floor(count * fraction))
+    return Number(db.prepare(`SELECT ms FROM usage ${whereSql} ORDER BY ms LIMIT 1 OFFSET ?`)
+      .get(...params, offset)?.ms ?? 0)
+  }
+
+  return { count, p50: at(0.5), p95: at(0.95), p99: at(0.99) }
+}
+
+/** 最近明细，按 ts 倒序。用 id 游标分页（ts 可能重复）。 */
+export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}) {
+  const where = []
+  const params = []
+  if (beforeId !== null && Number.isFinite(beforeId)) { where.push('id < ?'); params.push(Number(beforeId)) }
+  if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (filter.model) { where.push('model = ?'); params.push(String(filter.model)) }
+  if (filter.failOnly === true) where.push('ok = 0')
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+
+  const rows = db.prepare(`SELECT * FROM usage ${whereSql} ORDER BY id DESC LIMIT ?`)
+    .all(...params, Math.min(Math.max(Number(limit) || 50, 1), 500))
+
+  return rows.map(row => ({
+    id: Number(row.id),
+    ts: Number(row.ts),
+    rid: String(row.rid),
+    tenantId: String(row.tenant_id),
+    client: String(row.client),
+    model: String(row.model),
+    account: String(row.account),
+    stream: Number(row.stream) === 1,
+    ok: Number(row.ok) === 1,
+    status: Number(row.status),
+    ms: Number(row.ms),
+    promptTokens: Number(row.prompt_tokens),
+    completionTokens: Number(row.completion_tokens),
+    cacheHitTokens: Number(row.cache_hit_tokens),
+    credit: Number(row.credit),
+    errorKind: row.error_kind === null ? null : String(row.error_kind),
+  }))
+}
+
+/**
+ * 超过上限时淘汰最旧的记录。
+ *
+ * 用「一次性删到上限的 90%」而不是精确删到上限：每来一行就触发一次 DELETE
+ * 会让写路径带上索引维护开销。留 10% 余量，把清理摊薄。
+ */
+export function pruneUsage(db, maxRows = DEFAULT_MAX_ROWS) {
+  const count = Number(db.prepare('SELECT COUNT(*) n FROM usage').get()?.n ?? 0)
+  if (count <= maxRows) return { pruned: 0, remaining: count }
+
+  const target = Math.floor(maxRows * 0.9)
+  const toDelete = count - target
+  db.prepare('DELETE FROM usage WHERE id IN (SELECT id FROM usage ORDER BY id ASC LIMIT ?)').run(toDelete)
+  const remaining = Number(db.prepare('SELECT COUNT(*) n FROM usage').get()?.n ?? 0)
+  return { pruned: toDelete, remaining }
+}
+
+/** 当前总行数，给 /health 与设置页用。 */
+export function usageStats(db) {
+  const n = Number(db.prepare('SELECT COUNT(*) n FROM usage').get()?.n ?? 0)
+  const oldest = db.prepare('SELECT MIN(ts) t FROM usage').get()?.t
+  const newest = db.prepare('SELECT MAX(ts) t FROM usage').get()?.t
+  return {
+    rows: n,
+    oldestAt: oldest === null || oldest === undefined ? null : Number(oldest),
+    newestAt: newest === null || newest === undefined ? null : Number(newest),
+  }
+}

@@ -90,6 +90,71 @@ const r = await client.chat.completions.create({
 
 ---
 
+## 多租户与计量
+
+每个调用方一个独立租户，独立 key、独立配额、独立模型白名单。
+
+### 租户
+
+管理台「租户」页可以创建。创建后返回的 key **只显示一次**——之后只能轮换，不能查回。
+数据库里只存它的 sha256。
+
+| 能力 | 说明 |
+|---|---|
+| 独立 key | 每个租户一把，43 字符 |
+| 启停 | 停用后该租户的所有请求返回 403 |
+| 日/月配额 | 按 credit 计；超限返回 429 + 重置时刻 |
+| 模型白名单 | 留空表示不限；`/v1/models` 也只列名单内的 |
+| 轮换 key | 旧 key 立即失效 |
+
+**兼容**：原有的 `accessKey` 自动成为「默认租户」的 key，现有调用方不用改任何东西。
+
+### 准入顺序
+
+```
+key 无效           → 401（不记录，无法归属）
+租户停用           → 403 tenant_disabled
+模型不在白名单     → 403 model_not_allowed（不消耗配额）
+配额用尽           → 429 quota_exceeded + reset_at
+以上都过           → 选号 → 调上游
+```
+
+白名单先于配额：越权请求不该消耗额度，也不该让你误以为额度被用了。
+
+### 调用记录
+
+每次请求落一行到 `usage.db`，包含：
+
+`时间 / 请求 ID / 租户 / 调用方 / 模型 / 账号 / 是否流式 / 成败 / 状态码 / 耗时 / prompt tokens / completion tokens / 缓存命中 / credit / 错误类别`
+
+**不记录** prompt 正文与响应正文。
+
+调用方可以带 `X-Client-Name` 头标记来源（如同一租户下的不同 agent）；
+响应头会返回 `X-Request-Id`，与记录里的 `rid` 对应。
+
+### 分析
+
+```bash
+# 按模型聚合最近 7 天
+GET /admin/api/usage?from=<ms>&groupBy=model
+
+# 某个租户的用量与延迟分位
+GET /admin/api/usage?tenant=agent-a
+
+# 最近的失败请求
+GET /admin/api/usage/recent?failOnly=1&limit=50
+
+# 导出 CSV
+GET /admin/api/usage/export
+```
+
+返回里包含成功率、失败分布、P50/P95/P99 延迟。
+
+**容量**：上限 500 万条（每条约 145 字节，≈720 MB），超出按时间淘汰最旧的。
+实测 100 万条下按租户聚合 148 ms、单条按 ID 查 55 ms。
+
+---
+
 ## 负载均衡怎么做的
 
 选一个账号的流程：
@@ -162,16 +227,20 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 
 ---
 
-## 两把密钥
+## 密钥体系
 
 | 钥 | 用途 | 给谁 |
 |---|---|---|
-| `accessKey` | 调 `/v1/*` | 发给调用方 |
+| **租户 key** | 调 `/v1/*` | 每个调用方一把，管理台创建 |
+| `accessKey`（配置里）| 首次启动时作为「默认租户」的 key | 兼容旧部署，可继续用 |
 | `adminKey` | 管后台 `/admin/*` | 只自己留着 |
 
-分开是为了控制爆炸半径：把网关 key 交给一个 agent，不该顺带让它能删你的账号。
+分层的理由是控制爆炸半径：把网关 key 交给一个 agent，不该顺带让它能删你的账号；
+给不同调用方不同的 key，才能分别限配额、分别停用、分别查用量。
 
-首次部署自动生成，写在 `/data/token-gateway/config.json`（权限 `600`）。
+租户 key 只存 sha256，管理接口永不返回明文。忘了只能轮换。
+
+后台密钥写在 `/data/token-gateway/config.json`（权限 `600`）。
 
 ---
 
@@ -212,6 +281,14 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `POST /admin/api/service/enabled` | adminKey | 整体启停 |
 | `GET /admin/api/models` | adminKey | 模型清单（含倍率与促销）|
 | `POST /admin/api/models/refresh` | adminKey | 刷新模型缓存 |
+| `GET /admin/api/tenants` | adminKey | 租户列表（不含 key）|
+| `POST /admin/api/tenants` | adminKey | 创建租户（响应含明文 key 一次）|
+| `GET/PATCH/DELETE /admin/api/tenants/:id` | adminKey | 详情 / 改配额与白名单 / 删除 |
+| `POST /admin/api/tenants/:id/rotate-key` | adminKey | 轮换 key（返回新明文一次）|
+| `POST /admin/api/tenants/:id/enabled` | adminKey | 启停租户 |
+| `GET /admin/api/usage` | adminKey | 用量查询与聚合 |
+| `GET /admin/api/usage/recent` | adminKey | 最近明细（游标分页）|
+| `GET /admin/api/usage/export` | adminKey | CSV 导出 |
 
 ---
 

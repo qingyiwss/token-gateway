@@ -1,5 +1,8 @@
-# 多阶段构建：不需要在镜像里保留 devDependencies（本项目其实零运行时依赖）
-FROM node:20-alpine
+# 多阶段构建：不需要在镜像里保留 devDependencies（本项目零运行时依赖）
+#
+# Node 22 起 `node:sqlite` 稳定可用（22.13+ 免 flag），用量统计依赖它。
+# 不能用 Node 20 —— 那个版本完全没有 node:sqlite。
+FROM node:22-alpine
 
 # 非 root 运行。
 # ⚠️ uid/gid 固定为 10001，宿主机挂载数据目录时需要与之匹配：
@@ -15,7 +18,7 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src
 
-# 数据目录（账号池 / 配置 / 日志），由 compose 挂卷覆盖
+# 数据目录（账号池 / 配置 / 日志 / usage.db），由 compose 挂卷覆盖
 RUN mkdir -p /app/data && chown -R gateway:gateway /app
 
 USER gateway

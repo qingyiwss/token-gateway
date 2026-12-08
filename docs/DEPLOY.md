@@ -2,7 +2,7 @@
 
 从一台空机器到可以调用的 HTTPS 网关。
 
-程序本身**不依赖任何特定平台**——Node 20+ 就能跑，不需要数据库、不需要编译。
+程序本身**不依赖任何特定平台**——Node 22.13+ 就能跑，不需要数据库、不需要编译。
 下面给四条路径，按你的环境选一条。
 
 | 路径 | 适用 | 难度 |
@@ -14,7 +14,7 @@
 
 三条通用要求：
 
-1. **Node 20+**（或用 Docker，镜像里已带）
+1. **Node 22.13+**（或用 Docker，镜像里已带）
 2. **数据目录要独立于代码**——账号池与日志会持续增长
 3. **对外必须走 HTTPS**——它是个 API 网关，明文传输密钥不可接受
 
@@ -64,15 +64,15 @@ cat data/config.json
 适合直接装在 VPS / 物理机上。
 
 ```bash
-# 1. 装 Node 20（若已有可跳过）
+# 1. 装 Node 22（若已有可跳过；node:sqlite 需要 22.13+）
 #    Debian/Ubuntu:
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs
 #    RHEL/Rocky/Alma:
-#      curl -fsSL https://rpm.nodesource.com/setup_20.x | bash - && dnf install -y nodejs
+#      curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - && dnf install -y nodejs
 #    Arch: pacman -S nodejs npm
 #    Alpine（无 systemd，改用 Docker）
 
-node -v   # 确认 >= 20
+node -v   # 确认 >= 22.13
 
 # 2. 放代码
 git clone https://github.com/qingyiwss/token-gateway.git /opt/token-gateway

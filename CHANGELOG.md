@@ -7,7 +7,47 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - 2026-12-08
+## [1.1.0] - 2026-12-08
+
+多租户与调用计量。每个调用方一把独立 key，可独立配额、独立模型白名单；
+每次请求落一条可分析的记录。
+
+Multi-tenancy and usage accounting. Each caller gets its own key with independent
+quotas and model allowlists, and every request leaves an analysable record.
+
+### Breaking Changes / 不兼容变更
+
+- **Node 要求从 `>=20` 提到 `>=22.13`** · Node requirement raised from `>=20` to `>=22.13`
+
+  用量统计依赖 `node:sqlite`，这个模块在 Node 20 不存在、22.13 之前需要 flag。
+  Docker 镜像已改为 `node:22-alpine`。
+  Usage accounting relies on `node:sqlite`, which does not exist in Node 20 and
+  needed a flag before 22.13. The Docker image now uses `node:22-alpine`.
+
+  **迁移**：不用 Docker 的话把 Node 升到 22.13+；用 Docker 的话重新构建即可。
+  **Migration**: upgrade Node to 22.13+, or rebuild the Docker image.
+
+### Added / 新增
+
+- 多租户：每个租户独立 key、独立启停、独立日/月 credit 配额 · Multi-tenancy with per-tenant keys, enable/disable and daily/monthly credit quotas
+- 模型白名单：可限制租户只能用哪些模型，`/v1/models` 也只列名单内的 · Per-tenant model allowlist; `/v1/models` only lists allowed models
+- 调用记录：时间、请求 ID、租户、调用方、模型、账号、耗时、token、credit、错误类别 · Per-request records with timing, tokens, credit and error kind
+- 用量查询 API：按租户/模型/账号/时间过滤，按天/模型/租户/账号分组聚合 · Usage query API with filtering and grouping
+- 延迟分位（P50/P95/P99），只统计成功请求 · Latency percentiles over successful requests
+- CSV 导出明细 · CSV export
+- 可选 `X-Client-Name` 头，区分同一租户内的不同调用来源 · Optional `X-Client-Name` header
+- 响应头 `X-Request-Id`，与记录里的 `rid` 对应，便于对账 · `X-Request-Id` response header matching the recorded `rid`
+- 500 万条上限，超出按时间淘汰最旧的 · 5M row cap with oldest-first pruning
+
+### Changed / 变更
+
+- `accessKey` 改为「默认租户」的 key，旧调用方无需改动 · `accessKey` becomes the default tenant's key; existing callers keep working
+
+### Security / 安全
+
+- 租户 key 只存 sha256，不存明文；管理接口永不返回 key · Tenant keys are stored as sha256 only; admin responses never return them
+- 轮换 key 后旧 key 立即失效 · Rotating a key invalidates the old one immediately
+
 
 首个稳定版本。`/v1/*` 的接口形态在此版本冻结。
 

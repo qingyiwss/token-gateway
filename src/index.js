@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 入口：加载配置 → 打开账号池 → 起 HTTP 服务 → 起续期巡检。
+ * 入口：加载配置 → 打开账号池与用量库 → 起 HTTP 服务 → 起续期巡检。
  */
 
 import fs from 'node:fs'
@@ -11,6 +11,8 @@ import { Config } from './config.js'
 import { Store } from './store.js'
 import { Pool } from './pool.js'
 import { createServer } from './server.js'
+import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
+import { ensureDefaultTenant } from './tenant.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -88,13 +90,24 @@ async function main() {
   const store = new Store(path.join(dataDir, 'accounts.json'))
   const pool = new Pool({ store, log })
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, log })
+  // 用量库。与账号池同目录，便于一起备份。
+  const usageDb = openUsageDb(path.join(dataDir, 'usage.db'))
+
+  // 首次启动时用现有的 accessKey 建默认租户——已接入的调用方一行都不用改。
+  const seeded = ensureDefaultTenant(usageDb, settings.accessKey)
+  if (seeded.created) {
+    log('[tenant] 已用现有 accessKey 创建默认租户（旧 key 继续可用）')
+  }
+
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, log })
   primeKeys(settings)
   const address = await listen()
 
+  const stats = usageStats(usageDb)
   log(`Token Gateway 已启动 http://${address.address}:${address.port}`)
   log(`管理台 http://${address.address}:${address.port}/admin （需要 adminKey）`)
-  log(`对外接口 <base>/v1/chat/completions （需要 accessKey）`)
+  log(`对外接口 <base>/v1/chat/completions （需要租户 key）`)
+  log(`用量库 ${path.join(dataDir, 'usage.db')}，现有 ${stats.rows} 条记录`)
 
   // 续期巡检：每 10 分钟挑**最临期**的账号提前续掉，避免请求路径上才发现要续。
   // 只续一个，是为了不让一次巡检把多个账号的 refresh_token 一起消耗掉
@@ -122,6 +135,8 @@ async function main() {
       server.close(resolve)
       server.closeAllConnections?.()
     })
+    // 先关服务再关库：避免在途请求写已关闭的连接。
+    closeUsageDb(usageDb)
     process.exit(0)
   }
   process.on('SIGTERM', () => void shutdown('SIGTERM'))

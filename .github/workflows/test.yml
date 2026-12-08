@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # package.json 声明 >=20。测最低支持版本与当前 LTS，
-        # 避免写了只有新版才有的 API 却声称支持 20。
-        node: ['20', '22']
+        # package.json 声明 >=22.13。必须测**确切的** 22.13 而不是笼统的 '22'：
+        # '22' 会解析到 22.x 的最新版，测不出「22.12 上 node:sqlite 要 flag」这件事。
+        node: ['22.13.0', '24']
 
     steps:
       - uses: actions/checkout@v7
