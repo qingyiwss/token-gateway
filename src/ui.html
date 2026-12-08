@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CodeBuddy 网关管理台</title>
+<title>Token Gateway 管理台</title>
 <style>
   :root {
     --bg: #0f1115;
@@ -78,7 +78,7 @@
 <body>
 
 <header>
-  <h1>CodeBuddy 网关</h1>
+  <h1>Token Gateway</h1>
   <span id="svcState" class="tag off">未连接</span>
   <span class="spacer"></span>
   <button id="btnStop">停用服务</button>
@@ -105,7 +105,7 @@
     <section id="loginSection" class="hidden section-login" style="display:none">
       <h2>登录新账号</h2>
       <p class="muted" style="margin-top:0">
-        点开下面的链接登录（密码与验证码在腾讯官方页面填写，本服务接触不到）。登录完成后这里会自动收下账号。
+        点开下面的链接登录（密码与验证码在企鹅官方页面填写，本服务接触不到）。登录完成后这里会自动收下账号。
       </p>
       <div class="login-box">
         <div class="row">
@@ -331,7 +331,7 @@ $('btnLogin').onclick = async () => {
     const payload = await api('/login/start', { method: 'POST' })
     $('loginSection').style.display = ''
     $('loginLink').href = payload.authUrl
-    $('loginLink').textContent = '打开腾讯登录页 →'
+    $('loginLink').textContent = '打开企鹅登录页 →'
     window.open(payload.authUrl, '_blank', 'noopener')
     startPolling(payload.state, payload.expiresInMs)
     toast('已打开登录页，登录完成后自动收下账号', 'ok')

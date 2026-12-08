@@ -25,8 +25,8 @@
 不挑发行版、不挑云厂商，升级只换镜像。
 
 ```bash
-git clone https://github.com/qingyiwss/codebuddy-gateway.git
-cd codebuddy-gateway
+git clone https://github.com/qingyiwss/token-gateway.git
+cd token-gateway
 
 # 数据落在 ./data（宿主机目录，便于备份）
 # ⚠️ 必须先建目录并把属主设为 10001（镜像内的非 root 用户），
@@ -51,7 +51,7 @@ cat data/config.json
 但**那样没有 HTTPS，等于明文传密钥**，除非前面还有 TLS 终止层。
 
 **换数据目录**：改 `docker-compose.yml` 的 `volumes` 左侧路径，例如
-`- /data/codebuddy-gateway:/app/data`。
+`- /data/token-gateway:/app/data`。
 
 **关于容器内的监听地址**：`CBG_HOST` 必须是 `0.0.0.0`（Dockerfile 已设好）。
 容器内监听 `127.0.0.1` 会导致宿主机端口映射连不上——这是 docker-proxy 的行为，
@@ -75,11 +75,11 @@ curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y 
 node -v   # 确认 >= 20
 
 # 2. 放代码
-git clone https://github.com/qingyiwss/codebuddy-gateway.git /opt/codebuddy-gateway
-#    或手工上传解压到 /opt/codebuddy-gateway
+git clone https://github.com/qingyiwss/token-gateway.git /opt/token-gateway
+#    或手工上传解压到 /opt/token-gateway
 
 # 3. 安装
-bash /opt/codebuddy-gateway/scripts/install.sh
+bash /opt/token-gateway/scripts/install.sh
 ```
 
 脚本会：建数据目录（700）→ 检查是否与 `/` 同盘（同盘警告）→ 迁移旧数据 →
@@ -101,8 +101,8 @@ bash install.sh /opt/my-path /data/my-path
 macOS、Windows Git Bash / WSL、CI、临时验证。
 
 ```bash
-git clone https://github.com/qingyiwss/codebuddy-gateway.git
-cd codebuddy-gateway
+git clone https://github.com/qingyiwss/token-gateway.git
+cd token-gateway
 
 # 一条命令（默认数据目录 ./data，监听 127.0.0.1:8327）
 bash scripts/run.sh
@@ -131,7 +131,7 @@ $env:CBG_DATA_DIR=".\data"; node src\index.js
 
 | 平台类型 | 要点 |
 |---|---|
-| 阿里云 / 腾讯云 容器服务 | 用本仓库 `Dockerfile`；数据挂 NAS 或云盘到 `/app/data` |
+| 阿里云 / 华为云 容器服务 | 用本仓库 `Dockerfile`；数据挂 NAS 或云盘到 `/app/data` |
 | Railway / Render / Fly.io | 用 `Dockerfile`；挂持久卷；**免费层通常无持久盘，重启会丢账号池** |
 | Kubernetes | ConfigMap 放环境变量，PVC 挂 `/app/data`；注意 `readinessProbe` 打 `/health` |
 | NAS（群晖等）| 用 Docker Compose，数据目录指向群晖共享文件夹 |
@@ -160,7 +160,7 @@ apt-get update && apt-get install -y caddy
 # 用仓库模板，换成你的域名
 mkdir -p /etc/caddy/Caddyfile.d
 sed 's/gateway\.example\.com/你的域名/' \
-  ./scripts/Caddyfile.example > /etc/caddy/Caddyfile.d/codebuddy-gateway.caddy
+  ./scripts/Caddyfile.example > /etc/caddy/Caddyfile.d/token-gateway.caddy
 
 # 确认主 Caddyfile 有 import 这一行（没有就加）
 grep -q 'import /etc/caddy/Caddyfile.d/\*.caddy' /etc/caddy/Caddyfile \
@@ -168,7 +168,7 @@ grep -q 'import /etc/caddy/Caddyfile.d/\*.caddy' /etc/caddy/Caddyfile \
 
 # 日志目录权限（漏了会 reload 失败）
 mkdir -p /var/log/caddy
-touch /var/log/caddy/codebuddy-gateway-access.log
+touch /var/log/caddy/token-gateway-access.log
 chown -R caddy:caddy /var/log/caddy
 
 caddy validate --config /etc/caddy/Caddyfile
@@ -213,8 +213,8 @@ location / {
 
 浏览器打开 `https://你的域名/admin`，输入 `adminKey`。
 
-点 **「登录新账号」** → 腾讯官方登录页 → 你完成登录 → 账号自动入库。
-**密码与验证码只在腾讯页面填写，本服务接触不到。**
+点 **「登录新账号」** → 企鹅官方登录页 → 你完成登录 → 账号自动入库。
+**密码与验证码只在企鹅页面填写，本服务接触不到。**
 
 也可以用 API 批量导入：
 
@@ -260,9 +260,9 @@ docker compose pull && docker compose up -d   # 升级
 ### systemd
 
 ```bash
-systemctl status codebuddy-gateway
-systemctl restart codebuddy-gateway
-journalctl -u codebuddy-gateway -f
+systemctl status token-gateway
+systemctl restart token-gateway
+journalctl -u token-gateway -f
 ```
 
 ### 备份
@@ -288,11 +288,11 @@ cp data/config.json       ~/cbg-config-$(date +%F).json    # 密钥
 | 证书申请失败 | DNS 未生效 或 80/443 被占 | `dig +short 域名`；`ss -lntp \| grep -E ':80\|:443'` |
 | `caddy validate` permission denied | 日志目录未授权 | `chown -R caddy:caddy /var/log/caddy` |
 | 流式变成一次性 | 反代缓冲了 SSE | Caddy 加 `flush_interval -1`；nginx 加 `proxy_buffering off` |
-| 数据写到系统盘 | 数据目录没指定 | `systemctl show codebuddy-gateway -p Environment` 看 `CBG_DATA_DIR` |
+| 数据写到系统盘 | 数据目录没指定 | `systemctl show token-gateway -p Environment` 看 `CBG_DATA_DIR` |
 | 重启后账号没了 | 没挂持久卷 | 容器必须挂载 `CBG_DATA_DIR` 到持久存储 |
 | 所有模型都 429 | 账号对该模型撞日额度 | 换模型；等 `reset_at`；或加账号 |
 | 管理台「续期」失败 | refresh_token 失效 | 重新点「登录新账号」 |
-| 上游 `400 / code 11128` | system 提示词被腾讯网关拦截 | 见 README「已知约束」第 1 条 |
+| 上游 `400 / code 11128` | system 提示词被企鹅网关拦截 | 见 README「已知约束」第 1 条 |
 
 ---
 

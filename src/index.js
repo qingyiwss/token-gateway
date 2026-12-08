@@ -92,7 +92,7 @@ async function main() {
   primeKeys(settings)
   const address = await listen()
 
-  log(`CodeBuddy 网关已启动 http://${address.address}:${address.port}`)
+  log(`Token Gateway 已启动 http://${address.address}:${address.port}`)
   log(`管理台 http://${address.address}:${address.port}/admin （需要 adminKey）`)
   log(`对外接口 <base>/v1/chat/completions （需要 accessKey）`)
 

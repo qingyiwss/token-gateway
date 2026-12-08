@@ -1,4 +1,4 @@
-# CodeBuddy Gateway — Docker Compose
+# Token Gateway — Docker Compose
 #
 # 用法：
 #   mkdir -p data && sudo chown -R 10001:10001 data   # 见下方说明
@@ -11,8 +11,8 @@
 services:
   gateway:
     build: .
-    image: codebuddy-gateway:latest
-    container_name: codebuddy-gateway
+    image: token-gateway:latest
+    container_name: token-gateway
     restart: unless-stopped
 
     # 以镜像内的非 root 用户运行。指定 uid/gid 让挂载目录的属主可预期。
@@ -28,7 +28,7 @@ services:
 
     volumes:
       # 账号池、配置、日志。**这个目录要备份**
-      # 左侧换成你想要的路径，例如 /data/codebuddy-gateway
+      # 左侧换成你想要的路径，例如 /data/token-gateway
       - ./data:/app/data
 
     environment:

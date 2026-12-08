@@ -67,7 +67,7 @@ export function createServer({ config, pool, store, log = () => {} }) {
           id: model.id,
           object: 'model',
           created: 0,
-          owned_by: 'codebuddy',
+          owned_by: 'token-gateway',
           name: model.name,
           context_window: model.contextWindow,
           max_output_tokens: model.maxOutputTokens,
@@ -508,7 +508,7 @@ export function createServer({ config, pool, store, log = () => {} }) {
           return
         }
         const entry = toAccountEntry(credential, { nickname: credential.nickname })
-        // 与导入路径同一去重规则：重新登录一个已有的腾讯账号应更新原条目。
+        // 与导入路径同一去重规则：重新登录一个已有的上游账号应更新原条目。
         const identity = identityOf(credential)
         const existing = await pool.findByIdentity(identity)
         let accountId

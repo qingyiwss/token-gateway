@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# CodeBuddy Gateway — 安装到 Linux 服务器（systemd 环境）
+# Token Gateway — 安装到 Linux 服务器（systemd 环境）
 #
 # 用法：
 #   bash install.sh [代码目录] [数据目录]
 #
-# 默认：代码 /opt/codebuddy-gateway，数据 /data/codebuddy-gateway
+# 默认：代码 /opt/token-gateway，数据 /data/token-gateway
 #
 # 这个脚本只处理「有 systemd 的 Linux」这一种情况。其它情况：
 #   - 没有 systemd（Alpine、容器内、WSL1）→ 用 Dockerfile，或用 scripts/run.sh
@@ -14,9 +14,9 @@
 # 幂等：重复跑只更新 unit 与重启服务，不动已有账号池与配置。
 set -uo pipefail
 
-APP_DIR="${1:-/opt/codebuddy-gateway}"
-DATA_DIR="${2:-/data/codebuddy-gateway}"
-SERVICE_NAME="codebuddy-gateway"
+APP_DIR="${1:-/opt/token-gateway}"
+DATA_DIR="${2:-/data/token-gateway}"
+SERVICE_NAME="token-gateway"
 
 die() { echo "错误：$*" >&2; exit 1; }
 warn() { echo "⚠️  $*" >&2; }
@@ -71,7 +71,7 @@ fi
 echo "==> 写入 systemd unit"
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<UNIT
 [Unit]
-Description=CodeBuddy Gateway (OpenAI-compatible reverse proxy)
+Description=Token Gateway (OpenAI-compatible reverse proxy)
 After=network-online.target
 Wants=network-online.target
 

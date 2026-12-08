@@ -33,7 +33,7 @@ export CBG_DATA_DIR CBG_HOST CBG_PORT
 
 mkdir -p "$CBG_DATA_DIR"
 
-echo "启动 CodeBuddy Gateway"
+echo "启动 Token Gateway"
 echo "  数据目录: $CBG_DATA_DIR"
 echo "  监听:     http://$CBG_HOST:$CBG_PORT"
 echo "  管理台:   http://$CBG_HOST:$CBG_PORT/admin"

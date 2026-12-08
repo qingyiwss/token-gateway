@@ -1,8 +1,8 @@
 /**
- * 腾讯 CodeBuddy 上游协议层。
+ * 上游协议层。
  *
  * 这里的每个常量、每个请求头都来自对 `pack.js` 的阅读与真实账号实测
- * （见 docs/specs/001-codebuddy-gateway/spec.md §2）。改这里之前先读那份 spec，
+ * 改这里之前先读 README 的「已知约束」。
  * 尤其是 NEUTRAL_SYSTEM 那段——它不是风格问题，是能否越过 APISIX 渠道检测的问题。
  */
 
@@ -26,14 +26,14 @@ const CODE_TOKEN_NOT_READY = 11217
 const CODE_ACCOUNT_NOT_READY = 12151
 
 /**
- * 腾讯 APISIX 网关对请求体做 system 模板检测：命中 DSH 的 system 提示词原文
+ * 上游网关对请求体做 system 模板检测：命中 DSH 的 system 提示词原文
  * 就返回 400 / code 11128 "Illegal API invocation from an unapproved channel"。
  *
  * 插件侧用离线二分实锤过这件事（不是关键词黑名单，也不是语义检测，疑似模板结构匹配）。
  * 对策是把 system 整段换成中性文案；history / runtime context / tools 原样保留。
  * 代价是 DSH 原生 system 的行为约束不再下发，由这段补回等价语义。
  *
- * 若腾讯更新检测模板，这里会重新失效（症状：400 + 11128），需要重新定位。
+ * 若上游更新检测模板，这里会重新失效（症状：400 + 11128），需要重新定位。
  */
 export const NEUTRAL_SYSTEM = `You are a coding assistant working inside the user's local project folder.
 You can read, create and edit files, run PowerShell commands, search file contents by pattern, and fetch web pages when current information is needed.
@@ -50,7 +50,7 @@ Working rules:
 /**
  * 对话请求的完整头集合。
  *
- * CodeBuddy IDE 基于 Electron/Chromium，腾讯据此判定「请求来自批准渠道」。
+ * 上游客户端基于 Electron/Chromium，网关据此判定「请求来自批准渠道」。
  * 缺 Origin/Referer/Sec-Fetch 系列会直接被拒，所以这些不是可选装饰。
  */
 export function chatHeaders(credential) {

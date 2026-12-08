@@ -1,12 +1,12 @@
-# CodeBuddy Gateway
+# Token Gateway
 
-把 [CodeBuddy](https://www.codebuddy.cn)（腾讯）的账号池，包装成一个 **OpenAI 兼容的反向代理**。
+把多个账号的池子，包装成一个 **OpenAI 兼容的反向代理**。
 
 一个进程，多个账号，对外只暴露标准 `/v1/chat/completions`。任何支持 OpenAI 协议的
 客户端、agent 框架、SDK 都能直接接进来，不需要知道背后有几个账号、哪个被限流了。
 
 ```
-你的 agent / 应用  →  gateway.example.com/v1  →  这个网关  →  CodeBuddy 账号池
+你的 agent / 应用  →  gateway.example.com/v1  →  这个网关  →  上游账号池
    （OpenAI 协议）                            （选号/换号/限流记忆）   （多个账号轮换）
 ```
 
@@ -24,7 +24,7 @@ B 模型还能用；换个账号，A 模型又能用。
 - **限流记忆**——上游返回「将于 X 时刻重置」，就精确记住到 X，期间跳过该账号的该模型
 - **自动换号重试**——单个请求内遇到限流/鉴权/5xx 自动切下一个账号，调用方无感
 - **自动续期**——token 临期前用 `refresh_token` 静默续期
-- **Web 管理台**——账号增删启停、浏览器内扫码登录、看模型倍率与促销
+- **Web 管理台**——账号增删启停、浏览器内登录、看模型倍率与促销
 
 ---
 
@@ -32,8 +32,8 @@ B 模型还能用；换个账号，A 模型又能用。
 
 ```bash
 # 1. 部署（详见 docs/DEPLOY.md）
-git clone https://github.com/qingyiwss/codebuddy-gateway.git /opt/codebuddy-gateway
-bash /opt/codebuddy-gateway/scripts/install.sh
+git clone https://github.com/qingyiwss/token-gateway.git /opt/token-gateway
+bash /opt/token-gateway/scripts/install.sh
 # → 打印 accessKey 与 adminKey，存好
 
 # 2. 配 HTTPS 反代（Caddy，模板见 scripts/Caddyfile.example）
@@ -111,10 +111,10 @@ const r = await client.chat.completions.create({
 ### 限流是「账号 × 模型」二维的
 
 ```js
-limits: { "deepseek-v4.1-flash": 1796700539000 }   // 该账号对该模型的解禁时刻
+limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁时刻
 ```
 
-账号 A 对 `deepseek-v4.1-flash` 限流，**不影响**它跑其它模型。
+账号 A 对某个模型限流，**不影响**它跑其它模型。
 
 ### 失败怎么处理
 
@@ -148,8 +148,8 @@ limits: { "deepseek-v4.1-flash": 1796700539000 }   // 该账号对该模型的�
 能做的事：看账号列表与状态、单账号启停/删除、**登录新账号**、**手动续期**、
 重置失败状态、看模型倍率与促销、整体启停服务。
 
-**登录流程**：点「登录新账号」→ 弹出腾讯官方登录页 → 你在那里完成登录 →
-本服务轮询拿到 token 后自动入库。**密码与验证码只在腾讯页面填写，本服务接触不到。**
+**登录流程**：点「登录新账号」→ 弹出企鹅官方登录页 → 你在那里完成登录 →
+本服务轮询拿到 token 后自动入库。**密码与验证码只在官方页面填写，本服务接触不到。**
 
 每个账号行的按钮按状态出现：
 
@@ -171,7 +171,7 @@ limits: { "deepseek-v4.1-flash": 1796700539000 }   // 该账号对该模型的�
 
 分开是为了控制爆炸半径：把网关 key 交给一个 agent，不该顺带让它能删你的账号。
 
-首次部署自动生成，写在 `/data/codebuddy-gateway/config.json`（权限 `600`）。
+首次部署自动生成，写在 `/data/token-gateway/config.json`（权限 `600`）。
 
 ---
 
@@ -219,7 +219,7 @@ limits: { "deepseek-v4.1-flash": 1796700539000 }   // 该账号对该模型的�
 
 **1. system 提示词会被替换**
 
-腾讯的网关对请求体做 system 模板检测。所以本服务会把 system 整段换成中性文案
+上游网关对请求体做 system 模板检测。所以本服务会把 system 整段换成中性文案
 （`NEUTRAL_SYSTEM`），history / tools 原样保留。这意味着**调用方自己写的 system
 提示词不会下发给该上游**。上游若改检测规则，这里可能重新失效（症状：`400 / code 11128`）。
 

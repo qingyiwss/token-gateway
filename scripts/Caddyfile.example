@@ -1,8 +1,8 @@
-# CodeBuddy Gateway — Caddy 站点配置
+# Token Gateway — Caddy 站点配置
 #
 # 用法：
 #   1. 把 gateway.example.com 换成你自己的域名（DNS A 记录指向本机）
-#   2. cp Caddyfile.example /etc/caddy/Caddyfile.d/codebuddy-gateway.caddy
+#   2. cp Caddyfile.example /etc/caddy/Caddyfile.d/token-gateway.caddy
 #      或在 /etc/caddy/Caddyfile 里 import 本文件
 #   3. caddy validate --config /etc/caddy/Caddyfile
 #   4. systemctl reload caddy
@@ -36,7 +36,7 @@ gateway.example.com {
 	}
 
 	log {
-		output file /var/log/caddy/codebuddy-gateway-access.log {
+		output file /var/log/caddy/token-gateway-access.log {
 			roll_size 20mb
 			roll_keep 3
 		}
