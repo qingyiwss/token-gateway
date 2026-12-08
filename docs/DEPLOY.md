@@ -1,0 +1,306 @@
+# 部署指南
+
+从一台空机器到可以调用的 HTTPS 网关。
+
+程序本身**不依赖任何特定平台**——Node 20+ 就能跑，不需要数据库、不需要编译。
+下面给四条路径，按你的环境选一条。
+
+| 路径 | 适用 | 难度 |
+|---|---|---|
+| [A. Docker](#a-docker推荐跨平台) | 任何支持 Docker 的机器（**推荐**）| ★ |
+| [B. systemd](#b-systemdlinux-服务器) | 有 systemd 的 Linux | ★★ |
+| [C. 裸跑](#c-裸跑任意环境) | macOS / Windows / WSL / 临时调试 | ★ |
+| [D. 平台托管](#d-平台托管) | 云厂商容器服务 | ★★ |
+
+三条通用要求：
+
+1. **Node 20+**（或用 Docker，镜像里已带）
+2. **数据目录要独立于代码**——账号池与日志会持续增长
+3. **对外必须走 HTTPS**——它是个 API 网关，明文传输密钥不可接受
+
+---
+
+## A. Docker（推荐，跨平台）
+
+不挑发行版、不挑云厂商，升级只换镜像。
+
+```bash
+git clone https://github.com/qingyiwss/codebuddy-gateway.git
+cd codebuddy-gateway
+
+# 数据落在 ./data（宿主机目录，便于备份）
+# ⚠️ 必须先建目录并把属主设为 10001（镜像内的非 root 用户），
+#    否则启动报 EACCES: permission denied, open '/app/data/config.json.*.tmp'
+mkdir -p data
+sudo chown -R 10001:10001 data
+
+docker compose up -d
+
+# 看日志
+docker compose logs -f
+
+# 取密钥
+cat data/config.json
+```
+
+自带 `restart: unless-stopped`、健康检查、日志轮转、`read_only` 文件系统、
+非 root 运行。
+
+**端口**：默认绑 `127.0.0.1:8327`（只本机可达），对外由反向代理上 HTTPS。
+若你已经在云上用了负载均衡 / 安全组，也可以改成 `8327:8327` 直接暴露——
+但**那样没有 HTTPS，等于明文传密钥**，除非前面还有 TLS 终止层。
+
+**换数据目录**：改 `docker-compose.yml` 的 `volumes` 左侧路径，例如
+`- /data/codebuddy-gateway:/app/data`。
+
+**关于容器内的监听地址**：`CBG_HOST` 必须是 `0.0.0.0`（Dockerfile 已设好）。
+容器内监听 `127.0.0.1` 会导致宿主机端口映射连不上——这是 docker-proxy 的行为，
+不是程序问题。对外暴露范围由 `ports` 控制。
+
+---
+
+## B. systemd（Linux 服务器）
+
+适合直接装在 VPS / 物理机上。
+
+```bash
+# 1. 装 Node 20（若已有可跳过）
+#    Debian/Ubuntu:
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs
+#    RHEL/Rocky/Alma:
+#      curl -fsSL https://rpm.nodesource.com/setup_20.x | bash - && dnf install -y nodejs
+#    Arch: pacman -S nodejs npm
+#    Alpine（无 systemd，改用 Docker）
+
+node -v   # 确认 >= 20
+
+# 2. 放代码
+git clone https://github.com/qingyiwss/codebuddy-gateway.git /opt/codebuddy-gateway
+#    或手工上传解压到 /opt/codebuddy-gateway
+
+# 3. 安装
+bash /opt/codebuddy-gateway/scripts/install.sh
+```
+
+脚本会：建数据目录（700）→ 检查是否与 `/` 同盘（同盘警告）→ 迁移旧数据 →
+写 systemd unit → 启动并打印两把密钥。
+
+自定义路径：
+
+```bash
+bash install.sh /opt/my-path /data/my-path
+```
+
+**没有 systemd 的 Linux**（Alpine、OpenRC、s6、容器内）：脚本会明确告知并退出，
+改用 Docker 或 `scripts/run.sh` 自己托管。
+
+---
+
+## C. 裸跑（任意环境）
+
+macOS、Windows Git Bash / WSL、CI、临时验证。
+
+```bash
+git clone https://github.com/qingyiwss/codebuddy-gateway.git
+cd codebuddy-gateway
+
+# 一条命令（默认数据目录 ./data，监听 127.0.0.1:8327）
+bash scripts/run.sh
+
+# 或直接
+CBG_DATA_DIR=./data node src/index.js
+```
+
+Windows 下也可以直接：
+
+```powershell
+$env:CBG_DATA_DIR=".\data"; node src\index.js
+```
+
+这种方式**没有开机自启和崩溃重启**，只适合调试。要长期跑请用 A 或 B。
+
+---
+
+## D. 平台托管
+
+任何能跑容器或给 Node 运行时的平台都可以，只要满足三件事：
+
+1. 设置环境变量 `CBG_DATA_DIR` 指向持久卷
+2. 设置 `CBG_HOST=0.0.0.0`（平台需要从外部探测端口）
+3. 在平台层做 HTTPS
+
+| 平台类型 | 要点 |
+|---|---|
+| 阿里云 / 腾讯云 容器服务 | 用本仓库 `Dockerfile`；数据挂 NAS 或云盘到 `/app/data` |
+| Railway / Render / Fly.io | 用 `Dockerfile`；挂持久卷；**免费层通常无持久盘，重启会丢账号池** |
+| Kubernetes | ConfigMap 放环境变量，PVC 挂 `/app/data`；注意 `readinessProbe` 打 `/health` |
+| NAS（群晖等）| 用 Docker Compose，数据目录指向群晖共享文件夹 |
+| 树莓派 / 软路由 | 直接 Node 或 Docker，配置同上 |
+
+⚠️ **无持久存储的平台不要用**：账号池在内存之外只存一份 JSON，
+容器重启即丢，等于每次都要重新登录所有账号。
+
+---
+
+## HTTPS 反向代理（A/B/C 都需要）
+
+网关只监听回环，对外由反向代理终止 TLS。
+
+### Caddy（推荐，自动证书）
+
+```bash
+# Debian/Ubuntu
+apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  | tee /etc/apt/sources.list.d/caddy-stable.list
+apt-get update && apt-get install -y caddy
+
+# 用仓库模板，换成你的域名
+mkdir -p /etc/caddy/Caddyfile.d
+sed 's/gateway\.example\.com/你的域名/' \
+  ./scripts/Caddyfile.example > /etc/caddy/Caddyfile.d/codebuddy-gateway.caddy
+
+# 确认主 Caddyfile 有 import 这一行（没有就加）
+grep -q 'import /etc/caddy/Caddyfile.d/\*.caddy' /etc/caddy/Caddyfile \
+  || echo 'import /etc/caddy/Caddyfile.d/*.caddy' >> /etc/caddy/Caddyfile
+
+# 日志目录权限（漏了会 reload 失败）
+mkdir -p /var/log/caddy
+touch /var/log/caddy/codebuddy-gateway-access.log
+chown -R caddy:caddy /var/log/caddy
+
+caddy validate --config /etc/caddy/Caddyfile
+systemctl reload caddy
+```
+
+> **`flush_interval -1` 不能删。** 没有它 Caddy 会缓冲 SSE，
+> 流式变成「全部生成完再一次吐出」——对 agent 场景是致命的。
+
+### nginx（已有 nginx 时）
+
+```nginx
+# ⚠️ SSE 必须关缓冲，且 read timeout 要长
+location /v1/chat/completions {
+    proxy_pass http://127.0.0.1:8327;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 600s;
+    proxy_http_version 1.1;
+    proxy_set_header Connection '';
+    chunked_transfer_encoding on;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:8327;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+证书用 certbot 或你已有的方案。重点仍是 `proxy_buffering off`。
+
+### 其它代理
+
+任何支持「流式透传 + 不缓冲」的反向代理都行。
+判断标准：请求 `/v1/chat/completions` 且 `stream: true` 时，
+内容应该**逐块到达**而不是最后一次性到。
+
+---
+
+## 加账号
+
+浏览器打开 `https://你的域名/admin`，输入 `adminKey`。
+
+点 **「登录新账号」** → 腾讯官方登录页 → 你完成登录 → 账号自动入库。
+**密码与验证码只在腾讯页面填写，本服务接触不到。**
+
+也可以用 API 批量导入：
+
+```bash
+curl -X POST https://你的域名/admin/api/accounts/import \
+  -H "x-admin-key: <adminKey>" -H "content-type: application/json" \
+  -d '{"accounts":[{"credential":{"access_token":"...","refresh_token":"...","expires_at":"..."}}]}'
+```
+
+---
+
+## 验证
+
+```bash
+DOMAIN=https://你的域名
+KEY=<accessKey>
+
+curl -s $DOMAIN/health
+curl -s $DOMAIN/v1/models -H "Authorization: Bearer $KEY"
+
+curl $DOMAIN/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+
+# 流式：应逐行到达，不是一次性
+curl -N $DOMAIN/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"数到五"}]}'
+```
+
+---
+
+## 运维
+
+### Docker
+
+```bash
+docker compose logs -f
+docker compose restart
+docker compose pull && docker compose up -d   # 升级
+```
+
+### systemd
+
+```bash
+systemctl status codebuddy-gateway
+systemctl restart codebuddy-gateway
+journalctl -u codebuddy-gateway -f
+```
+
+### 备份
+
+只需要两个文件：
+
+```bash
+cp data/accounts.json     ~/cbg-accounts-$(date +%F).json
+cp data/config.json       ~/cbg-config-$(date +%F).json    # 密钥
+```
+
+`gateway.log` 不必备份。
+
+---
+
+## 排障
+
+| 症状 | 原因 | 处置 |
+|---|---|---|
+| 502 / connection refused | 网关没起 或 端口不符 | `docker compose ps` / `systemctl status`；`ss -lntp \| grep 8327` |
+| 启动即报 `EACCES ... config.json.*.tmp` | 挂载目录属主不是 10001 | `sudo chown -R 10001:10001 ./data` |
+| Docker 起来了但宿主连不上 | 容器内监听了 127.0.0.1 | 设 `CBG_HOST=0.0.0.0`（见 A 节）|
+| 证书申请失败 | DNS 未生效 或 80/443 被占 | `dig +short 域名`；`ss -lntp \| grep -E ':80\|:443'` |
+| `caddy validate` permission denied | 日志目录未授权 | `chown -R caddy:caddy /var/log/caddy` |
+| 流式变成一次性 | 反代缓冲了 SSE | Caddy 加 `flush_interval -1`；nginx 加 `proxy_buffering off` |
+| 数据写到系统盘 | 数据目录没指定 | `systemctl show codebuddy-gateway -p Environment` 看 `CBG_DATA_DIR` |
+| 重启后账号没了 | 没挂持久卷 | 容器必须挂载 `CBG_DATA_DIR` 到持久存储 |
+| 所有模型都 429 | 账号对该模型撞日额度 | 换模型；等 `reset_at`；或加账号 |
+| 管理台「续期」失败 | refresh_token 失效 | 重新点「登录新账号」 |
+| 上游 `400 / code 11128` | system 提示词被腾讯网关拦截 | 见 README「已知约束」第 1 条 |
+
+---
+
+## 安全要点
+
+- **不要**把 `CBG_HOST` 改成 `0.0.0.0` 后直接暴露公网（Docker 场景除外，
+  那里由 `ports` 绑回环控制）
+- `accessKey` 发给调用方，`adminKey` 只自己留着
+- `config.json` / `accounts.json` 权限 `600`，root 属主
+- 日志不记 prompt 正文与凭据，只记「哪个账号、哪个模型、成功与否」
+- 容器镜像以非 root（uid 10001）运行，`read_only` 文件系统

@@ -1,0 +1,15 @@
+# 构建上下文里不需要的东西——别让它们进镜像层
+.git
+.gitignore
+docs
+data
+test
+.tmp*
+*.log
+*.md
+!README.md
+LICENSE
+docker-compose.yml
+.gitignore
+node_modules
+.DS_Store

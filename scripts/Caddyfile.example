@@ -1,0 +1,44 @@
+# CodeBuddy Gateway — Caddy 站点配置
+#
+# 用法：
+#   1. 把 gateway.example.com 换成你自己的域名（DNS A 记录指向本机）
+#   2. cp Caddyfile.example /etc/caddy/Caddyfile.d/codebuddy-gateway.caddy
+#      或在 /etc/caddy/Caddyfile 里 import 本文件
+#   3. caddy validate --config /etc/caddy/Caddyfile
+#   4. systemctl reload caddy
+#
+# 前提：网关只监听回环（127.0.0.1:8327），对外一律走这里。
+
+gateway.example.com {
+	encode gzip zstd
+
+	# ── SSE 必须关缓冲 ────────────────────────────────────────────
+	# 不加 flush_interval -1，Caddy 会把流式 chunk 攒起来再一次性发出，
+	# 调用方看到的是「等很久 → 全部内容突然出现」而不是逐字流式。
+	# 对 agent 场景这是致命的：超时判定、增量渲染全都会失效。
+	@sse path /v1/chat/completions
+	handle @sse {
+		reverse_proxy 127.0.0.1:8327 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8327
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# 不暴露 Caddy 版本
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/codebuddy-gateway-access.log {
+			roll_size 20mb
+			roll_keep 3
+		}
+	}
+}

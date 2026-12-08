@@ -1,0 +1,62 @@
+# CodeBuddy Gateway — Docker Compose
+#
+# 用法：
+#   mkdir -p data && sudo chown -R 10001:10001 data   # 见下方说明
+#   docker compose up -d
+#   docker compose logs -f
+#
+# 数据持久化在 ./data（宿主机目录），首次启动自动生成两把密钥：
+#   cat data/config.json
+
+services:
+  gateway:
+    build: .
+    image: codebuddy-gateway:latest
+    container_name: codebuddy-gateway
+    restart: unless-stopped
+
+    # 以镜像内的非 root 用户运行。指定 uid/gid 让挂载目录的属主可预期。
+    # ⚠️ 宿主机上的 ./data 必须归这个 uid 所有，否则启动报 EACCES：
+    #      sudo chown -R 10001:10001 ./data
+    user: "10001:10001"
+
+    # ⚠️ 绑定到宿主机回环，不对外直接暴露。
+    # 对外由 Caddy / nginx / 云负载均衡 反代，并在那里上 HTTPS。
+    # 想直接暴露（不推荐，无 HTTPS）：改成 "8327:8327"
+    ports:
+      - "127.0.0.1:8327:8327"
+
+    volumes:
+      # 账号池、配置、日志。**这个目录要备份**
+      # 左侧换成你想要的路径，例如 /data/codebuddy-gateway
+      - ./data:/app/data
+
+    environment:
+      # 容器内必须 0.0.0.0（见 Dockerfile 注释）；对外暴露范围由 ports 控制
+      CBG_HOST: "0.0.0.0"
+      CBG_PORT: "8327"
+      CBG_DATA_DIR: "/app/data"
+      CBG_LOG_FILE: "/app/data/gateway.log"
+      # 不设密钥就让程序自动生成并写入 /app/data/config.json。
+      # 若想显式指定（例如从 CI secret 注入），取消下面两行注释：
+      # CBG_ACCESS_KEY: "${CBG_ACCESS_KEY}"
+      # CBG_ADMIN_KEY: "${CBG_ADMIN_KEY}"
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8327/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp

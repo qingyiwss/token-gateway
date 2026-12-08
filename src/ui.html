@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeBuddy 网关管理台</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e6e9ef;
+    --muted: #8b93a7;
+    --accent: #4c8dff;
+    --ok: #2fbf71;
+    --warn: #e8a33d;
+    --bad: #e05a5a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .spacer { flex: 1; }
+  main { padding: 20px; max-width: 1180px; margin: 0 auto; display: grid; gap: 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  section h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; color: var(--muted); letter-spacing: .03em; }
+  button {
+    font: inherit; cursor: pointer; border-radius: 7px; padding: 7px 13px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=password], input[type=text] {
+    font: inherit; padding: 8px 11px; border-radius: 7px; width: 100%;
+    border: 1px solid var(--line); background: #0c0e13; color: var(--text);
+  }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: none; }
+  code, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 20px; font-size: 11.5px; border: 1px solid; }
+  .tag.ok { color: var(--ok); border-color: #1d4a33; background: #12261c; }
+  .tag.off { color: var(--muted); border-color: var(--line); background: #14171d; }
+  .tag.warn { color: var(--warn); border-color: #4a3a1d; background: #241c10; }
+  .tag.bad { color: var(--bad); border-color: #4a1d1d; background: #241012; }
+  .muted { color: var(--muted); }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .kpi div { background: var(--panel-2); border-radius: 8px; padding: 12px; }
+  .kpi b { display: block; font-size: 22px; font-weight: 600; }
+  .kpi span { color: var(--muted); font-size: 12px; }
+  .login-box { border: 1px dashed var(--line); border-radius: 8px; padding: 14px; margin-top: 12px; }
+  .login-box.hidden { display: none; }
+  a { color: var(--accent); }
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; max-width: 420px;
+    background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    padding: 11px 14px; border-radius: 8px; box-shadow: 0 8px 24px #0008;
+    opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.bad { border-left-color: var(--bad); }
+  .toast.ok { border-left-color: var(--ok); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>CodeBuddy 网关</h1>
+  <span id="svcState" class="tag off">未连接</span>
+  <span class="spacer"></span>
+  <button id="btnStop">停用服务</button>
+  <button class="primary" id="btnLogin">登录新账号</button>
+  <button id="btnRefresh">刷新</button>
+</header>
+
+<main>
+  <section id="authGate">
+    <h2>管理密钥</h2>
+    <p class="muted" style="margin-top:0">输入 <code>adminKey</code> 才能管理账号。它保存在浏览器本地，不会外发。</p>
+    <div class="row">
+      <div style="flex:1;min-width:260px"><input type="password" id="adminKey" placeholder="admin key" autocomplete="off"></div>
+      <button class="primary" id="btnAuth">进入</button>
+    </div>
+  </section>
+
+  <div id="panel" style="display:none; display:contents;">
+    <section>
+      <h2>概览</h2>
+      <div class="kpi" id="kpi"></div>
+    </section>
+
+    <section id="loginSection" class="hidden section-login" style="display:none">
+      <h2>登录新账号</h2>
+      <p class="muted" style="margin-top:0">
+        点开下面的链接登录（密码与验证码在腾讯官方页面填写，本服务接触不到）。登录完成后这里会自动收下账号。
+      </p>
+      <div class="login-box">
+        <div class="row">
+          <a id="loginLink" href="#" target="_blank" rel="noopener">打开登录页 →</a>
+          <span class="spacer"></span>
+          <span id="loginStatus" class="muted">等待中…</span>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>账号</h2>
+      <div id="accounts"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section>
+      <h2>可用模型</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button id="btnModels">重新拉取</button>
+        <span class="muted" id="modelsHint"></span>
+      </div>
+      <div id="models"><div class="empty">尚未加载</div></div>
+    </section>
+
+    <section>
+      <h2>接入方式</h2>
+      <p class="muted" style="margin-top:0">把 Base URL 指向本服务，Key 用 access key。</p>
+      <table>
+        <tr><th style="width:120px">Base URL</th><td class="mono" id="baseUrl"></td></tr>
+        <tr><th>API Key</th><td class="mono" id="accessKeyCell">（在服务器上查看 config.json）</td></tr>
+        <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap"></pre></td></tr>
+      </table>
+    </section>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id)
+const state = { adminKey: '', accounts: [], pollTimer: null, serviceEnabled: true }
+
+function toast(message, kind) {
+  const el = $('toast')
+  el.textContent = message
+  el.className = 'toast show' + (kind ? ' ' + kind : '')
+  clearTimeout(el._timer)
+  el._timer = setTimeout(() => { el.className = 'toast' }, 4200)
+}
+
+async function api(path, options = {}) {
+  const response = await fetch('/admin/api' + path, {
+    ...options,
+    headers: {
+      'content-type': 'application/json',
+      'x-admin-key': state.adminKey,
+      ...(options.headers || {}),
+    },
+  })
+  const text = await response.text()
+  let payload = null
+  try { payload = text ? JSON.parse(text) : null } catch { payload = { error: text } }
+  if (!response.ok) throw new Error(payload?.error ?? payload?.message ?? ('HTTP ' + response.status))
+  return payload
+}
+
+// ── 鉴权 ──────────────────────────────────────────────
+async function enter(key) {
+  state.adminKey = key
+  try {
+    await loadAccounts()
+    localStorage.setItem('cbg.adminKey', key)
+    $('authGate').style.display = 'none'
+    $('panel').style.display = 'contents'
+    render()
+    await loadModels()
+  } catch (error) {
+    localStorage.removeItem('cbg.adminKey')
+    toast('密钥不正确：' + error.message, 'bad')
+  }
+}
+
+$('btnAuth').onclick = () => enter($('adminKey').value.trim())
+$('adminKey').onkeydown = event => { if (event.key === 'Enter') enter($('adminKey').value.trim()) }
+
+// ── 数据 ──────────────────────────────────────────────
+async function loadAccounts() {
+  const payload = await api('/accounts')
+  state.accounts = payload.accounts || []
+  renderAccounts()
+  renderKpi()
+}
+
+function renderKpi() {
+  const list = state.accounts
+  const enabled = list.filter(a => a.enabled).length
+  const relogin = list.filter(a => a.needsRelogin).length
+  const limited = list.filter(a => (a.activeLimits || []).length > 0).length
+  $('kpi').innerHTML = `
+    <div><b>${list.length}</b><span>账号总数</span></div>
+    <div><b>${enabled}</b><span>启用中</span></div>
+    <div><b>${limited}</b><span>限流中</span></div>
+    <div><b>${relogin}</b><span>需重新登录</span></div>`
+}
+
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined) return '—'
+  const abs = Math.abs(ms)
+  const days = Math.floor(abs / 86400000)
+  const hours = Math.floor((abs % 86400000) / 3600000)
+  const mins = Math.floor((abs % 3600000) / 60000)
+  const text = days > 0 ? days + '天' + hours + '小时' : hours > 0 ? hours + '小时' + mins + '分' : mins + '分钟'
+  return ms < 0 ? '已过期 ' + text : text + '后'
+}
+
+function renderAccounts() {
+  const host = $('accounts')
+  if (state.accounts.length === 0) {
+    host.innerHTML = '<div class="empty">还没有账号。点右上角「登录新账号」添加。</div>'
+    return
+  }
+  const rows = state.accounts.map(account => {
+    const tags = []
+    if (!account.enabled) tags.push('<span class="tag off">已停用</span>')
+    else if (account.needsRelogin) tags.push('<span class="tag bad">需重新登录</span>')
+    else if (account.expired) tags.push('<span class="tag bad">已过期</span>')
+    else tags.push('<span class="tag ok">可用</span>')
+
+    const limits = (account.activeLimits || [])
+      .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)
+      .join(' ')
+
+    const expiry = account.expiresAt
+      ? `<span class="${account.expired ? 'tag bad' : ''}">${fmtDuration(account.expiresInMs)}</span>`
+      : '<span class="muted">未知</span>'
+
+    return `<tr>
+      <td><b>${escapeHtml(account.nickname)}</b><div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
+      <td>${tags.join(' ')}</td>
+      <td>${expiry}</td>
+      <td>${limits || '<span class="muted">无</span>'}</td>
+      <td class="muted" style="font-size:12px">${account.refreshable ? '可续期' : '不可续期'}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button data-act="toggle" data-id="${account.id}" data-enabled="${account.enabled}">
+          ${account.enabled ? '停用' : '启用'}
+        </button>
+        ${account.refreshable
+          ? `<button data-act="refresh" data-id="${account.id}">续期</button>`
+          : ''}
+        ${account.needsRelogin
+          ? `<button data-act="reset" data-id="${account.id}">重置状态</button>`
+          : ''}
+        <button data-act="delete" data-id="${account.id}" class="danger">删除</button>
+      </td>
+    </tr>`
+  }).join('')
+
+  host.innerHTML = `<table>
+    <tr><th>账号</th><th>状态</th><th>有效期</th><th>限流</th><th>续期</th><th></th></tr>
+    ${rows}
+  </table>`
+
+  host.querySelectorAll('button[data-act]').forEach(button => {
+    button.onclick = () => handleAccountAction(
+      button.dataset.act,
+      button.dataset.id,
+      button.dataset.enabled === 'true',
+      button,
+    )
+  })
+}
+
+async function handleAccountAction(action, id, enabled, button) {
+  try {
+    if (action === 'toggle') {
+      await api(`/accounts/${id}/enabled`, { method: 'POST', body: JSON.stringify({ enabled: !enabled }) })
+      toast(enabled ? '已停用' : '已启用', 'ok')
+    } else if (action === 'refresh') {
+      // 续期可能要等上游响应，先把按钮锁住防止连点重复消耗 refresh_token。
+      if (button) { button.disabled = true; button.textContent = '续期中…' }
+      try {
+        const result = await api(`/accounts/${id}/refresh`, { method: 'POST' })
+        toast('续期成功，有效期 ' + fmtDuration(result.expiresInMs), 'ok')
+      } finally {
+        if (button) { button.disabled = false; button.textContent = '续期' }
+      }
+    } else if (action === 'reset') {
+      await api(`/accounts/${id}/reset-auth`, { method: 'POST' })
+      toast('已清除失败状态，下个请求会重新尝试', 'ok')
+    } else if (action === 'delete') {
+      if (!confirm('确定删除这个账号？')) return
+      await api(`/accounts/${id}`, { method: 'DELETE' })
+      toast('已删除', 'ok')
+    }
+    await loadAccounts()
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}
+
+async function loadModels() {
+  try {
+    const payload = await api('/models')
+    const models = payload.models || []
+    $('modelsHint').textContent = models.length ? `共 ${models.length} 个` : '没有可用模型（账号不可用？）'
+    $('models').innerHTML = models.length === 0
+      ? '<div class="empty">没有可用模型</div>'
+      : `<table><tr><th>模型 ID</th><th>名称</th><th>上下文</th><th>倍率</th></tr>
+        ${models.map(model => `<tr>
+          <td class="mono">${escapeHtml(model.id)}</td>
+          <td>${escapeHtml(model.name)}</td>
+          <td class="muted">${model.contextWindow ? Math.round(model.contextWindow / 1000) + 'k' : '—'}</td>
+          <td>${rateCell(model)}</td>
+        </tr>`).join('')}</table>`
+  } catch (error) {
+    $('models').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+  }
+}
+
+// ── 登录流程 ────────────────────────────────────────────
+$('btnLogin').onclick = async () => {
+  try {
+    const payload = await api('/login/start', { method: 'POST' })
+    $('loginSection').style.display = ''
+    $('loginLink').href = payload.authUrl
+    $('loginLink').textContent = '打开腾讯登录页 →'
+    window.open(payload.authUrl, '_blank', 'noopener')
+    startPolling(payload.state, payload.expiresInMs)
+    toast('已打开登录页，登录完成后自动收下账号', 'ok')
+  } catch (error) {
+    toast('发起登录失败：' + error.message, 'bad')
+  }
+}
+
+function startPolling(stateId, ttlMs) {
+  stopPolling()
+  const deadline = Date.now() + (ttlMs || 300000)
+  $('loginStatus').textContent = '等待中…'
+
+  state.pollTimer = setInterval(async () => {
+    const left = deadline - Date.now()
+    if (left <= 0) {
+      stopPolling()
+      $('loginStatus').textContent = '已超时，请重新点击登录'
+      return
+    }
+    $('loginStatus').textContent = '等待中… ' + Math.ceil(left / 1000) + 's'
+    try {
+      const result = await api('/login/poll?state=' + encodeURIComponent(stateId))
+      if (result.done) {
+        stopPolling()
+        $('loginStatus').innerHTML = '<span class="tag ok">已添加：' + escapeHtml(result.account?.nickname || '') + '</span>'
+        toast('账号已添加：' + (result.account?.nickname || ''), 'ok')
+        await loadAccounts()
+        await loadModels()
+      }
+    } catch (error) {
+      stopPolling()
+      $('loginStatus').innerHTML = '<span class="tag bad">' + escapeHtml(error.message) + '</span>'
+    }
+  }, 2000)
+}
+
+function stopPolling() {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null }
+}
+
+// ── 服务开关 ────────────────────────────────────────────
+async function loadServiceState() {
+  try {
+    const payload = await api('/service/state')
+    state.serviceEnabled = payload.enabled
+    paintServiceState()
+  } catch { /* 未鉴权时忽略 */ }
+}
+
+function paintServiceState() {
+  const el = $('svcState')
+  el.textContent = state.serviceEnabled ? '运行中' : '已停用'
+  el.className = 'tag ' + (state.serviceEnabled ? 'ok' : 'bad')
+  $('btnStop').textContent = state.serviceEnabled ? '停用服务' : '启用服务'
+}
+
+$('btnStop').onclick = async () => {
+  try {
+    const payload = await api('/service/enabled', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: !state.serviceEnabled }),
+    })
+    state.serviceEnabled = payload.enabled
+    paintServiceState()
+    toast(payload.enabled ? '服务已启用' : '服务已停用', payload.enabled ? 'ok' : 'bad')
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}
+
+$('btnRefresh').onclick = async () => {
+  await loadAccounts()
+  await loadModels()
+  toast('已刷新')
+}
+
+$('btnModels').onclick = async () => {
+  try {
+    const payload = await api('/models/refresh', { method: 'POST' })
+    toast('已刷新，共 ' + payload.count + ' 个模型', 'ok')
+    await loadModels()
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}
+
+function render() {
+  const base = location.origin + '/v1'
+  $('baseUrl').textContent = base
+  $('curlExample').textContent =
+    `curl ${location.origin}/v1/chat/completions \\\n` +
+    `  -H "Authorization: Bearer <access-key>" \\\n` +
+    `  -H "Content-Type: application/json" \\\n` +
+    `  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}'`
+  loadServiceState()
+}
+
+/** 倍率单元格：区分「免费 / 有促销 / 标价」，并把原价一起显示出来。 */
+function rateCell(model) {
+  const effective = model.effectiveCreditsRate ?? model.creditsRate
+  if (effective === undefined || effective === null) {
+    return '<span class="muted">—</span>'   // 上游未声明（如 auto）
+  }
+  if (model.free) {
+    return '<span class="tag ok">免费</span>'
+  }
+  const shown = escapeHtml(effective)
+  const promo = model.promotion
+  if (promo && model.creditsRate && model.creditsRate !== effective) {
+    // 有促销：显示实付 + 划掉原价 + 活动标签
+    return `<span class="mono">${shown}</span>
+      <span class="muted" style="text-decoration:line-through;margin-left:6px">${escapeHtml(model.creditsRate)}</span>
+      ${promo.label ? `<span class="tag warn" style="margin-left:6px">${escapeHtml(promo.label)}</span>` : ''}`
+  }
+  return `<span class="muted mono">${shown}</span>`
+}
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ))
+}
+
+// 启动：有存过的 key 就自动进
+const saved = localStorage.getItem('cbg.adminKey')
+if (saved) { $('adminKey').value = saved; enter(saved) }
+</script>
+</body>
+</html>

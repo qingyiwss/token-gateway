@@ -1,0 +1,15 @@
+{
+  "name": "codebuddy-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "把 CodeBuddy（腾讯）账号池包装成 OpenAI 兼容反向代理，供其它 agent / 项目接入",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+/**
+ * 入口：加载配置 → 打开账号池 → 起 HTTP 服务 → 起续期巡检。
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { Config } from './config.js'
+import { Store } from './store.js'
+import { Pool } from './pool.js'
+import { createServer } from './server.js'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+/**
+ * 简单日志：带时间戳写 stdout，同时可选追加到文件。不记请求体。
+ *
+ * 两个必须守住的点：
+ * 1. **WriteStream 必须有 'error' 监听**。没有监听时 Node 会把 'error' 抛成
+ *    uncaughtException —— 而写失败是异步的，落不在 main().catch 的保护范围内，
+ *    配合 systemd Restart=always 就是每 3 秒重启一次的循环，且日志里看不出原因
+ *    （因为根本写不进去）。
+ * 2. **日志必须轮转**。Caddy 那份只轮转访问日志；应用日志如果只 append，
+ *    迟早把 20G 盘写满，而盘满又会连锁触发别的失败。
+ */
+export function makeLogger({ logFile, maxBytes = 20 * 1024 * 1024, keep = 3 }) {
+  let stream = null
+  let written = 0
+  let broken = false
+
+  if (typeof logFile === 'string' && logFile !== '') {
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true })
+      written = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0
+      stream = fs.createWriteStream(logFile, { flags: 'a' })
+      // 写失败降级为「只写 stdout」，绝不让它冒泡成 uncaughtException。
+      stream.on('error', error => {
+        broken = true
+        console.error(`日志文件不可写，已降级为仅 stdout：${error?.message ?? error}`)
+      })
+    } catch (error) {
+      console.error(`日志文件打开失败，已降级为仅 stdout：${error?.message ?? error}`)
+    }
+  }
+
+  function rotateIfNeeded() {
+    const target = logFile
+    if (target === undefined || target === '' || stream === null || broken) return
+    if (written < maxBytes) return
+    try {
+      stream.end()
+      // gateway.log.2 ← gateway.log.1 ← gateway.log
+      for (let index = keep - 1; index >= 1; index -= 1) {
+        const from = index === 1 ? target : `${target}.${index - 1}`
+        const to = `${target}.${index}`
+        if (fs.existsSync(from)) fs.renameSync(from, to)
+      }
+      written = 0
+      stream = fs.createWriteStream(target, { flags: 'a' })
+      stream.on('error', () => { broken = true })
+    } catch (error) {
+      broken = true
+      console.error(`日志轮转失败，已降级：${error?.message ?? error}`)
+    }
+  }
+
+  return message => {
+    const line = `${new Date().toISOString()} ${message}`
+    console.log(line)
+    if (stream !== null && !broken) {
+      written += Buffer.byteLength(line) + 1
+      stream.write(`${line}\n`)
+      rotateIfNeeded()
+    }
+  }
+}
+
+async function main() {
+  const dataDir = process.env.CBG_DATA_DIR ?? path.join(ROOT, 'data')
+  fs.mkdirSync(dataDir, { recursive: true })
+
+  const config = new Config(path.join(dataDir, 'config.json'))
+  const settings = await config.load()
+  const log = makeLogger({ logFile: settings.logFile })
+
+  const store = new Store(path.join(dataDir, 'accounts.json'))
+  const pool = new Pool({ store, log })
+
+  const { server, primeKeys, listen } = createServer({ config, pool, store, log })
+  primeKeys(settings)
+  const address = await listen()
+
+  log(`CodeBuddy 网关已启动 http://${address.address}:${address.port}`)
+  log(`管理台 http://${address.address}:${address.port}/admin （需要 adminKey）`)
+  log(`对外接口 <base>/v1/chat/completions （需要 accessKey）`)
+
+  // 续期巡检：每 10 分钟挑**最临期**的账号提前续掉，避免请求路径上才发现要续。
+  // 只续一个，是为了不让一次巡检把多个账号的 refresh_token 一起消耗掉
+  // （上游 refresh_token 是否一次性未验证，见 spec 的 A1 假设）。
+  const sweep = setInterval(async () => {
+    try {
+      const due = await pool.mostExpiring()
+      if (due === null) return
+      const credential = await pool.forceRefresh(due.id)
+      log(
+        credential === null
+          ? `[sweep] 账号 ${due.nickname} 续期未成功，留待请求时重试`
+          : `[sweep] 账号 ${due.nickname} 已提前续期`,
+      )
+    } catch (error) {
+      log(`[sweep] 巡检失败：${error?.message ?? error}`)
+    }
+  }, 10 * 60 * 1000)
+  sweep.unref?.()
+
+  const shutdown = async signal => {
+    log(`收到 ${signal}，正在关闭…`)
+    clearInterval(sweep)
+    await new Promise(resolve => {
+      server.close(resolve)
+      server.closeAllConnections?.()
+    })
+    process.exit(0)
+  }
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+}
+
+main().catch(error => {
+  console.error(`启动失败：${error?.stack ?? error}`)
+  process.exit(1)
+})
