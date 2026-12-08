@@ -139,6 +139,43 @@
         <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap"></pre></td></tr>
       </table>
     </section>
+
+    <section>
+      <h2>租户</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button class="primary" id="btnNewTenant">+ 新建租户</button>
+        <span class="muted" id="tenantsHint"></span>
+      </div>
+      <div id="tenants"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section>
+      <h2>用量</h2>
+      <div class="row" style="margin-bottom:10px">
+        <label class="muted">范围
+          <select id="usageRange">
+            <option value="1">今天</option>
+            <option value="7" selected>近 7 天</option>
+            <option value="30">近 30 天</option>
+            <option value="0">全部</option>
+          </select>
+        </label>
+        <label class="muted">分组
+          <select id="usageGroup">
+            <option value="day">按天</option>
+            <option value="model" selected>按模型</option>
+            <option value="tenant">按租户</option>
+            <option value="account">按账号</option>
+          </select>
+        </label>
+        <button id="btnUsage">查询</button>
+        <button id="btnExport">导出 CSV</button>
+      </div>
+      <div class="kpi" id="usageKpi" style="margin-bottom:12px"></div>
+      <div id="usageGroups"></div>
+      <h3 style="font-size:13px;color:var(--muted);margin:16px 0 8px">最近调用</h3>
+      <div id="usageRecent"></div>
+    </section>
   </div>
 </main>
 
@@ -146,7 +183,7 @@
 
 <script>
 const $ = id => document.getElementById(id)
-const state = { adminKey: '', accounts: [], pollTimer: null, serviceEnabled: true }
+const state = { adminKey: '', accounts: [], tenants: [], pollTimer: null, serviceEnabled: true }
 
 function toast(message, kind) {
   const el = $('toast')
@@ -456,6 +493,242 @@ function escapeHtml(text) {
   ))
 }
 
+// ── 租户 ────────────────────────────────────────────────
+async function loadTenants() {
+  try {
+    const payload = await api('/tenants')
+    state.tenants = payload.tenants || []
+    renderTenants()
+  } catch (error) {
+    $('tenants').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+  }
+}
+
+function renderTenants() {
+  const host = $('tenants')
+  const list = state.tenants || []
+  $('tenantsHint').textContent = `共 ${list.length} 个`
+  if (list.length === 0) {
+    host.innerHTML = '<div class="empty">还没有租户。点「+ 新建租户」创建。</div>'
+    return
+  }
+  const rows = list.map(t => {
+    const models = t.allowedModels === null
+      ? '<span class="muted">不限</span>'
+      : t.allowedModels.map(m => `<span class="tag">${escapeHtml(m)}</span>`).join(' ')
+    const quota = [
+      t.dailyCredit === null ? null : `日 ${t.dailyCredit}`,
+      t.monthlyCredit === null ? null : `月 ${t.monthlyCredit}`,
+    ].filter(Boolean).join(' / ') || '<span class="muted">不限</span>'
+    return `<tr>
+      <td><b>${escapeHtml(t.name)}</b><div class="muted mono" style="font-size:11.5px">${escapeHtml(t.id)}</div></td>
+      <td>${t.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag off">停用</span>'}</td>
+      <td class="muted" style="font-size:12px">${quota}</td>
+      <td style="font-size:12px">${models}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button data-tact="toggle" data-tid="${escapeHtml(t.id)}" data-en="${t.enabled}">${t.enabled ? '停用' : '启用'}</button>
+        <button data-tact="quota" data-tid="${escapeHtml(t.id)}">配额</button>
+        <button data-tact="models" data-tid="${escapeHtml(t.id)}">白名单</button>
+        <button data-tact="rotate" data-tid="${escapeHtml(t.id)}">轮换 key</button>
+        ${t.id === 'default' ? '' : `<button data-tact="delete" data-tid="${escapeHtml(t.id)}" class="danger">删除</button>`}
+      </td>
+    </tr>`
+  }).join('')
+
+  host.innerHTML = `<table>
+    <tr><th>租户</th><th>状态</th><th>配额 (credit)</th><th>模型白名单</th><th></th></tr>
+    ${rows}</table>`
+
+  host.querySelectorAll('button[data-tact]').forEach(button => {
+    button.onclick = () => handleTenantAction(button.dataset.tact, button.dataset.tid, button.dataset.en === 'true')
+  })
+}
+
+async function handleTenantAction(action, id, enabled) {
+  try {
+    if (action === 'toggle') {
+      await api(`/tenants/${encodeURIComponent(id)}/enabled`, {
+        method: 'POST', body: JSON.stringify({ enabled: !enabled }),
+      })
+      toast(enabled ? '已停用' : '已启用', 'ok')
+    } else if (action === 'quota') {
+      const t = state.tenants.find(x => x.id === id)
+      const daily = prompt(`日配额（credit，留空=不限）`, t?.dailyCredit ?? '')
+      if (daily === null) return
+      const monthly = prompt(`月配额（credit，留空=不限）`, t?.monthlyCredit ?? '')
+      if (monthly === null) return
+      await api(`/tenants/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          dailyCredit: daily.trim() === '' ? null : Number(daily),
+          monthlyCredit: monthly.trim() === '' ? null : Number(monthly),
+        }),
+      })
+      toast('配额已更新', 'ok')
+    } else if (action === 'models') {
+      const t = state.tenants.find(x => x.id === id)
+      const current = t?.allowedModels === null ? '' : (t?.allowedModels || []).join(',')
+      const input = prompt(`模型白名单（逗号分隔，留空=不限）`, current)
+      if (input === null) return
+      const list = input.split(',').map(s => s.trim()).filter(Boolean)
+      await api(`/tenants/${encodeURIComponent(id)}`, {
+        method: 'PATCH', body: JSON.stringify({ allowedModels: list }),
+      })
+      toast(list.length ? '白名单已更新' : '已取消白名单限制', 'ok')
+    } else if (action === 'rotate') {
+      if (!confirm(`轮换 ${id} 的 key？旧 key 会立刻失效。`)) return
+      const result = await api(`/tenants/${encodeURIComponent(id)}/rotate-key`, { method: 'POST' })
+      showKeyOnce(id, result.key)
+    } else if (action === 'delete') {
+      if (!confirm(`删除租户 ${id}？它的调用记录会一并删除，不可恢复。`)) return
+      await api(`/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      toast('已删除', 'ok')
+    }
+    await loadTenants()
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}
+
+/** key 只显示这一次，之后查不回来 —— 用弹窗强制用户看见。 */
+function showKeyOnce(id, key) {
+  const box = document.createElement('div')
+  box.style.cssText = 'position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:99'
+  box.innerHTML = `<div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px;max-width:560px">
+    <h3 style="margin:0 0 10px;font-size:14px">${escapeHtml(id)} 的新 key</h3>
+    <p class="muted" style="margin:0 0 10px;font-size:12.5px">只显示这一次。关掉就查不回来了，请现在复制。</p>
+    <pre class="mono" style="background:#0c0e13;padding:12px;border-radius:8px;overflow:auto;margin:0 0 12px">${escapeHtml(key)}</pre>
+    <div class="row" style="justify-content:flex-end">
+      <button id="keyCopy">复制</button>
+      <button class="primary" id="keyDone">我已保存</button>
+    </div>
+  </div>`
+  document.body.appendChild(box)
+  box.querySelector('#keyCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(key); toast('已复制', 'ok') }
+    catch { toast('复制失败，请手动选中', 'bad') }
+  }
+  box.querySelector('#keyDone').onclick = () => box.remove()
+}
+
+$('btnNewTenant').onclick = async () => {
+  const id = prompt('租户 id（小写字母/数字/下划线/连字符，1-64 位）')
+  if (!id) return
+  const name = prompt('显示名称', id) ?? id
+  try {
+    const result = await api('/tenants', {
+      method: 'POST',
+      body: JSON.stringify({ id: id.trim(), name }),
+    })
+    await loadTenants()
+    showKeyOnce(result.tenant.id, result.key)
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}
+
+// ── 用量 ────────────────────────────────────────────────
+function usageRangeMs() {
+  const days = Number($('usageRange').value)
+  if (days === 0) return {}
+  return { from: Date.now() - days * 86400000 }
+}
+
+async function loadUsage() {
+  const params = new URLSearchParams()
+  const range = usageRangeMs()
+  if (range.from) params.set('from', String(range.from))
+  params.set('groupBy', $('usageGroup').value)
+
+  try {
+    const data = await api(`/usage?${params}`)
+    renderUsage(data)
+  } catch (error) {
+    $('usageGroups').innerHTML = `<div class="empty">查询失败：${escapeHtml(error.message)}</div>`
+    return
+  }
+
+  try {
+    const recent = await api('/usage/recent?limit=20')
+    renderRecent(recent.rows || [])
+  } catch { /* 明细失败不影响汇总 */ }
+}
+
+function renderUsage(data) {
+  const s = data.summary || {}
+  const lat = data.latency || {}
+  const rate = s.requests > 0 ? ((s.ok / s.requests) * 100).toFixed(1) : '—'
+  $('usageKpi').innerHTML = `
+    <div><b>${s.requests ?? 0}</b><span>请求数</span></div>
+    <div><b>${rate}${s.requests ? '%' : ''}</b><span>成功率</span></div>
+    <div><b>${Number(s.credit ?? 0).toFixed(2)}</b><span>credit</span></div>
+    <div><b>${lat.p95 === null || lat.p95 === undefined ? '—' : lat.p95 + 'ms'}</b><span>P95 延迟</span></div>`
+
+  const groups = data.groups || []
+  if (groups.length === 0) {
+    $('usageGroups').innerHTML = '<div class="empty">这个范围内没有记录</div>'
+    return
+  }
+  const max = Math.max(...groups.map(g => g.requests), 1)
+  const rows = groups.map(g => {
+    const failRate = g.requests > 0 ? ((g.failed / g.requests) * 100) : 0
+    const barWidth = Math.round((g.requests / max) * 100)
+    return `<tr>
+      <td class="mono">${escapeHtml(g.key || '(空)')}</td>
+      <td>${g.requests}</td>
+      <td>${g.ok}</td>
+      <td>${g.failed > 0 ? `<span class="tag bad">${g.failed} (${failRate.toFixed(0)}%)</span>` : '0'}</td>
+      <td class="muted">${Number(g.credit).toFixed(2)}</td>
+      <td style="width:130px"><div style="background:var(--accent);height:6px;border-radius:3px;width:${barWidth}%"></div></td>
+    </tr>`
+  }).join('')
+  $('usageGroups').innerHTML = `<table>
+    <tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>credit</th><th></th></tr>
+    ${rows}</table>`
+}
+
+function renderRecent(rows) {
+  if (rows.length === 0) {
+    $('usageRecent').innerHTML = '<div class="empty">暂无记录</div>'
+    return
+  }
+  const html = rows.map(r => `<tr>
+    <td class="muted mono" style="font-size:11.5px">${new Date(r.ts).toLocaleString('zh-CN')}</td>
+    <td>${escapeHtml(r.tenantId)}</td>
+    <td class="muted">${escapeHtml(r.client)}</td>
+    <td class="mono">${escapeHtml(r.model)}</td>
+    <td>${r.ok ? '<span class="tag ok">OK</span>' : `<span class="tag bad">${escapeHtml(r.errorKind || r.status)}</span>`}</td>
+    <td class="muted">${r.ms}ms</td>
+    <td class="muted">${r.promptTokens}+${r.completionTokens}</td>
+    <td class="muted">${Number(r.credit).toFixed(2)}</td>
+  </tr>`).join('')
+  $('usageRecent').innerHTML = `<table>
+    <tr><th>时间</th><th>租户</th><th>调用方</th><th>模型</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
+    ${html}</table>`
+}
+
+$('btnUsage').onclick = () => loadUsage()
+$('btnExport').onclick = () => {
+  const params = new URLSearchParams()
+  const range = usageRangeMs()
+  if (range.from) params.set('from', String(range.from))
+  // 导出走原始 URL：需要带 admin key 头并用 fetch 拿 blob，不能走 api()（它只处理 JSON）
+  const url = `/admin/api/usage/export?${params}`
+  fetch(url, { headers: { 'x-admin-key': state.adminKey } })
+    .then(async response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const truncated = response.headers.get('x-export-truncated') === '1'
+      const rows = response.headers.get('x-export-rows')
+      const blob = await response.blob()
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(blob)
+      a.download = 'usage.csv'
+      a.click()
+      URL.revokeObjectURL(a.href)
+      toast(truncated ? `已导出 ${rows} 行（已达上限，可能有更多）` : `已导出 ${rows} 行`, truncated ? 'bad' : 'ok')
+    })
+    .catch(error => toast(`导出失败：${error.message}`, 'bad'))
+}
 // 启动：有存过的 key 就自动进
 const saved = localStorage.getItem('cbg.adminKey')
 if (saved) { $('adminKey').value = saved; enter(saved) }
