@@ -14,7 +14,7 @@ import { keyEquals } from './config.js'
 import { chat, beginLogin, pollLogin, isFreeRate, UpstreamError, expiresAtMs, isRefreshable } from './upstream.js'
 import { toAccountEntry, newAccountId } from './store.js'
 import {
-  recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, pruneUsage,
+  recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, maybePrune,
   DEFAULT_MAX_ROWS,
 } from './usage.js'
 import {
@@ -173,7 +173,7 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
           credit: fields.credit ?? 0,
           errorKind: fields.errorKind ?? null,
         })
-        pruneUsage(usageDb, DEFAULT_MAX_ROWS)
+        maybePrune(usageDb, DEFAULT_MAX_ROWS)
       } catch (error) {
         // 记账失败不能影响已经成功的响应。
         log(`[usage] 记录失败：${error?.message ?? error}`)
@@ -819,7 +819,22 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
         from: url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined,
         to: url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined,
       }
-      const rows = listRecent(usageDb, { limit: 500, filter })
+      // ⚠️ 导出必须能覆盖全部匹配行，否则对账会丢数据。
+      // 用游标翻页把所有页取完；上限 20 页（1 万行）是为了防单次请求失控，
+      // 超出时在响应里明确告知，而不是静默截断。
+      const PAGE = 500
+      const MAX_PAGES = 20
+      const rows = []
+      let cursor = null
+      let truncated = false
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        const batch = listRecent(usageDb, { limit: PAGE, beforeId: cursor, filter })
+        rows.push(...batch)
+        if (batch.length < PAGE) break
+        cursor = batch[batch.length - 1].id
+        if (page === MAX_PAGES - 1) truncated = true
+      }
+
       const header = 'ts,rid,tenant,client,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind'
       const csv = [header]
       for (const row of rows) {
@@ -836,6 +851,9 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
       res.writeHead(200, {
         'content-type': 'text/csv; charset=utf-8',
         'content-disposition': 'attachment; filename="usage.csv"',
+        // 明确告知是否取全，别让对账的人以为拿到的是全部
+        'x-export-rows': String(rows.length),
+        'x-export-truncated': truncated ? '1' : '0',
         ...corsHeaders(),
       })
       res.end(`${csv.join('\n')}\n`)

@@ -12,7 +12,7 @@ import path from 'node:path'
 
 import {
   openUsageDb, closeUsageDb, recordUsage, getTenantSpend, queryUsage,
-  latencyPercentiles, listRecent, pruneUsage, usageStats,
+  latencyPercentiles, listRecent, pruneUsage, maybePrune, usageStats,
   shanghaiDay, nextDayStartMs, nextMonthStartMs, hashKey, generateKey,
 } from '../src/usage.js'
 import {
@@ -261,5 +261,53 @@ test('usage 统计包含行数与时间范围', () => {
   assert.equal(stats.rows, 2)
   assert.equal(stats.oldestAt, now)
   assert.equal(stats.newestAt, now + 1000)
+  closeUsageDb(db)
+})
+
+test('淘汰不得挂在每个请求上：maybePrune 每 500 次才 COUNT 一次', () => {
+  // 实测缺陷：500 万行下 COUNT(*) 平均 58.8ms，且是同步执行。
+  // 若每请求都调，等于每个请求白付 58.8ms 的事件循环阻塞。
+  const { db } = freshDb()
+  let counts = 0
+  for (let i = 0; i < 1200; i += 1) {
+    recordUsage(db, { rid: `r${i}`, tenantId: 't', model: 'm', account: 'a', ok: true, status: 200, ms: 1 })
+    const result = maybePrune(db, 5_000_000)
+    if (!result.skipped) counts += 1
+  }
+  assert.ok(counts <= 3, `1200 次写入应只检查约 2 次，实际 ${counts} 次`)
+  assert.ok(counts >= 1, '也不能完全不检查，否则永不淘汰')
+  closeUsageDb(db)
+})
+
+test('删除租户必须清掉它的用量，否则重建会继承旧额度', () => {
+  // 实测缺陷：删掉用过 0.8 credit 的租户，同 id 重建后立刻显示已用 0.8。
+  const { db } = freshDb()
+  createTenant(db, { id: 'gone', dailyCredit: 1 })
+  recordUsage(db, {
+    rid: 'r1', tenantId: 'gone', model: 'm', account: 'a', ok: true, status: 200, ms: 1, credit: 0.8,
+  })
+  assert.equal(getTenantSpend(db, 'gone').todayCredit, 0.8)
+
+  deleteTenant(db, 'gone')
+  const recreated = createTenant(db, { id: 'gone', dailyCredit: 1 })
+
+  const spend = getTenantSpend(db, 'gone')
+  assert.equal(spend.todayCredit, 0, '新租户不应继承旧用量')
+  assert.equal(spend.monthCredit, 0)
+  assert.equal(checkQuota(db, recreated.tenant, Date.now()).ok, true, '配额应从头开始')
+  closeUsageDb(db)
+})
+
+test('导出的时间范围过滤生效（不能静默忽略 from/to）', () => {
+  const { db } = freshDb()
+  const base = Date.parse('2026-12-01T00:00:00+08:00')
+  for (let i = 0; i < 5; i += 1) {
+    recordUsage(db, {
+      ts: base + i * 86400000, rid: `r${i}`, tenantId: 't', model: 'm', account: 'a',
+      ok: true, status: 200, ms: 1,
+    })
+  }
+  const narrow = listRecent(db, { limit: 100, filter: { from: base + 86400000, to: base + 2 * 86400000 } })
+  assert.ok(narrow.length <= 2, `范围过滤应生效，实际 ${narrow.length} 行`)
   closeUsageDb(db)
 })

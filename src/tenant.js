@@ -131,12 +131,34 @@ export function updateTenant(db, id, patch = {}) {
   return getTenant(db, id)
 }
 
+/**
+ * 删除租户。
+ *
+ * ⚠️ 必须同时清掉它的 `tenant_day` 与 `usage` 行。否则用同一个 id 重建时，
+ * 新租户会**继承旧租户的已用额度**——配额没花就被判超限，且没有任何界面能看出原因。
+ * （这是实测发现的缺陷：删掉用过 0.8 credit 的租户，重建后立刻显示已用 0.8。）
+ *
+ * 保留 usage 明细会让「已删除租户」的流水继续可查，这在审计上也有误导。
+ * 若将来需要审计留痕，应改为软删除（标记 deleted_at）而不是保留孤儿行。
+ */
 export function deleteTenant(db, id) {
   if (String(id) === DEFAULT_TENANT_ID) {
     throw new TenantError('默认租户不能删除（删了旧 accessKey 会立刻失效）', { code: 'protected' })
   }
-  const changed = db.prepare('DELETE FROM tenant WHERE id = ?').run(String(id)).changes
-  if (changed === 0) throw new TenantError('租户不存在', { status: 404, code: 'not_found' })
+  const tenantId = String(id)
+  const exists = db.prepare('SELECT 1 FROM tenant WHERE id = ?').get(tenantId)
+  if (exists === undefined) throw new TenantError('租户不存在', { status: 404, code: 'not_found' })
+
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM tenant_day WHERE tenant_id = ?').run(tenantId)
+    db.prepare('DELETE FROM usage WHERE tenant_id = ?').run(tenantId)
+    db.prepare('DELETE FROM tenant WHERE id = ?').run(tenantId)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
   return true
 }
 
