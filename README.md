@@ -251,6 +251,7 @@ CBG_PORT=8327 CBG_DATA_DIR=./data node src/index.js
 无账号时 `/health` 正常返回，`/v1/*` 会提示「没有任何启用中的账号」。
 
 部署细节见 **[docs/DEPLOY.md](docs/DEPLOY.md)**。
+贡献前请读 **[CONTRIBUTING.md](CONTRIBUTING.md)**（含不可改动的协议常量清单）。
 
 ---
 

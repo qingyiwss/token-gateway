@@ -1,0 +1,70 @@
+name: test
+
+# 只跑测试，不做发布。这个项目零运行时依赖，CI 只需要 node 本身。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # package.json 声明 >=20。测最低支持版本与当前 LTS，
+        # 避免写了只有新版才有的 API 却声称支持 20。
+        node: ['20', '22']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 无依赖，不需要 npm ci —— 直接跑测试。
+      # 保留这一步是为了将来加 devDependencies 时不用改结构。
+      - name: 版本信息
+        run: node -v && npm -v
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 语法检查
+        run: |
+          for f in src/*.js; do
+            node --check "$f" || exit 1
+          done
+
+      - name: 脱敏自检
+        # 防止有人误把真实域名、IP、凭据或厂商标识提交进公开仓库。
+        run: bash scripts/check-redaction.sh
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -t token-gateway:ci .
+
+      - name: 冒烟测试（无账号时应能正常起来）
+        run: |
+          mkdir -p data && sudo chown -R 10001:10001 data
+          docker run -d --name cbg-ci --user 10001:10001 \
+            -p 127.0.0.1:8327:8327 -v "$PWD/data:/app/data" token-gateway:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8327/health; then
+              echo; echo "健康检查通过"; exit 0
+            fi
+            sleep 1
+          done
+          echo "健康检查超时"; docker logs cbg-ci; exit 1
