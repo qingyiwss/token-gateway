@@ -1,6 +1,6 @@
 {
   "name": "token-gateway",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "把多个账号池包装成 OpenAI 兼容反向代理，供其它 agent / 项目接入",

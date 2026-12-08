@@ -7,6 +7,36 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-08
+
+配额支持按 token 计。免费模型的 credit 恒为 0，此前完全不受约束。
+
+Quotas can now be measured in tokens. Free models report zero credits, so
+they were previously unconstrained.
+
+### Added / 新增
+
+- 租户可分别设置日/月 token 配额，与 credit 配额并存；同时设置时任一超限即拒 · Per-tenant daily/monthly token quotas alongside credit quotas; either one tripping rejects the request
+- 管理台的配额编辑改为四字段表单（日/月 × credit/token），不再连问四次 · Quota editing is a four-field form instead of four sequential prompts
+- 模型白名单改为多选框，从 /v1/models 拉真实模型列表，带全选/清空/反选 · Model allowlist is a checkbox grid populated from the live catalog, with select-all/clear/invert
+- 白名单里已从目录消失的模型仍会显示并标记，保存时不会静默丢弃 · Models no longer in the catalog stay visible and marked, so saving does not silently drop them
+- 目录拉取失败时白名单退化为手动输入 · The allowlist falls back to manual entry when the catalog is unreachable
+
+### Changed / 变更
+
+- token 配额超限返回 **402**（额度用尽），credit 超限仍为 429（限流）· Token exhaustion returns 402; credit exhaustion stays 429
+- 两者都超时优先报 credit —— 钱比量重要 · When both are exhausted, credit is reported first
+
+### Fixed / 修复
+
+- 免费模型的用量此前完全不纳入配额（实测一段时间的 191 条记录中 184 条 credit=0 但消耗 123 万 token）· Usage of free models was not counted against any quota at all
+- 历史记录的 token 用量在升级时重算补齐，不留错误的零值 · Historical token usage is recomputed during upgrade rather than left at zero
+
+### Security / 安全
+
+- 配额字段拒绝负数与非数字，不再静默存成 NaN · Quota fields reject negative and non-numeric input instead of silently storing NaN
+
+---
 ## [1.2.0] - 2026-12-08
 
 管理台补齐租户管理与用量分析；修复三个实测发现的问题。
