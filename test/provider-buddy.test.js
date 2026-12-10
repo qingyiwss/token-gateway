@@ -263,3 +263,50 @@ test('商汤：UA 含中文，必须转成字节形态才能放进 HTTP 头', as
     Buffer.from(RACCOON_USER_AGENT, 'utf8').toString('hex'),
   )
 })
+
+
+// ── 商汤身份头解析（参照 dsh-raccoon-connect 的做法）──────────
+
+test('商汤身份：环境变量优先于一切', async () => {
+  const { resolveClientIdentity } = await import('../src/providers/raccoon.js')
+  const id = resolveClientIdentity({
+    credential: { client_device_id: 'from-credential' },
+    env: {
+      RACCOON_CLIENT_PLATFORM: 'web',
+      RACCOON_CLIENT_VERSION: '9.9.9',
+      RACCOON_CLIENT_DEVICE_ID: 'from-env',
+    },
+  })
+  assert.equal(id.platform, 'web')
+  assert.equal(id.version, '9.9.9')
+  assert.equal(id.deviceId, 'from-env')
+})
+
+test('商汤身份：无环境变量时用凭据里的 deviceId', async () => {
+  const { resolveClientIdentity } = await import('../src/providers/raccoon.js')
+  const id = resolveClientIdentity({
+    credential: { client_device_id: 'from-credential' },
+    env: {},   // 空环境：不能读真实文件，也不能用别的
+  })
+  assert.equal(id.deviceId, 'from-credential')
+  assert.equal(id.platform, 'desktop-windows', '没有覆盖时用抓包实测的默认值')
+  assert.equal(id.version, '1.3.0')
+})
+
+test('商汤身份：都拿不到 deviceId 时返回 undefined，而不是编一个', async () => {
+  const { resolveClientIdentity } = await import('../src/providers/raccoon.js')
+  const id = resolveClientIdentity({ credential: {}, env: {} })
+  // 关键断言：不能返回随机值。上游若校验 token 与设备的绑定，
+  // 编出来的 ID 会被判不匹配，而"不发这个头"至少是个诚实的陈述。
+  assert.equal(id.deviceId, undefined)
+})
+
+test('商汤身份：空字符串环境变量不算覆盖', async () => {
+  const { resolveClientIdentity } = await import('../src/providers/raccoon.js')
+  const id = resolveClientIdentity({
+    credential: {},
+    env: { RACCOON_CLIENT_PLATFORM: '   ', RACCOON_CLIENT_VERSION: '' },
+  })
+  assert.equal(id.platform, 'desktop-windows', '空白值应被忽略而非当成覆盖')
+  assert.equal(id.version, '1.3.0')
+})
