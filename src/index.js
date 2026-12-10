@@ -103,6 +103,10 @@ async function main() {
   primeKeys(settings)
   const address = await listen()
 
+  // 启动后立刻预热余额缓存，让首次选号就能用上「优先烧快过期积分」的判据。
+  // 失败不影响启动——余额只是辅助判据。
+  void pool.warmBalances().catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
+
   const stats = usageStats(usageDb)
   log(`Token Gateway 已启动 http://${address.address}:${address.port}`)
   log(`管理台 http://${address.address}:${address.port}/admin （需要 adminKey）`)
@@ -114,6 +118,9 @@ async function main() {
   // （上游 refresh_token 是否一次性未验证，见 spec 的 A1 假设）。
   const sweep = setInterval(async () => {
     try {
+      // 顺带刷新余额缓存（60 秒 TTL，10 分钟一次足够）
+      await pool.warmBalances().catch(() => null)
+
       const due = await pool.mostExpiring()
       if (due === null) return
       const credential = await pool.forceRefresh(due.id)

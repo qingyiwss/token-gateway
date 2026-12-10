@@ -484,6 +484,158 @@ function effectivePromotion(promotions, modelId, now) {
   return best
 }
 
+/** 积分余额接口。返回用户的积分包列表，每包含剩余量、总量、状态与到期时间。 */
+const USER_RESOURCE_PATH = '/v2/billing/meter/get-user-resource'
+
+/** 积分包状态 3 = 已过期。其余（0 等）视为有效。 */
+const PACKAGE_STATUS_EXPIRED = 3
+
+/**
+ * 「即将过期」的判定窗口。
+ *
+ * 15 天是从插件照搬的值——它经过实际使用验证：窗口太短会来不及消耗，
+ * 太长会让排序在早期失去区分度。
+ */
+const EXPIRING_WINDOW_MS = 15 * 24 * 3600 * 1000
+
+/**
+ * 读数值时优先用 `*Precise` 字段。
+ *
+ * 上游对小数额会同时给 `CycleCapacityRemain`（可能被截断成整数）与
+ * `CycleCapacityRemainPrecise`（带小数的字符串）。只看前者会把 0.42 读成 0。
+ */
+function readPreciseNumber(source, baseKey) {
+  const precise = source?.[`${baseKey}Precise`]
+  if (typeof precise === 'string') {
+    const parsed = Number.parseFloat(precise)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  if (typeof precise === 'number' && Number.isFinite(precise)) return precise
+
+  const raw = source?.[baseKey]
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && /^-?\d+(\.\d+)?$/.test(raw.trim())) return Number(raw.trim())
+  return 0
+}
+
+function readString3(source, key) {
+  const value = source?.[key]
+  return typeof value === 'string' ? value : ''
+}
+
+/** 解析一个积分包。字段名与语义完全照搬插件（那边实测过）。 */
+function parseCreditPackage(entry) {
+  const name = readString3(entry, 'PackageName')
+    || readString3(entry, 'SubProductName')
+    || readString3(entry, 'PackageCode')
+  const status = Number(entry?.Status)
+  const expiredTime = readString3(entry, 'ExpiredTime')
+  const deductionEndTime = Number(entry?.DeductionEndTime)
+  const expiredAt = expiredTime.length > 0 ? Date.parse(expiredTime.replace(' ', 'T')) : Number.NaN
+
+  // 三重失效判据：状态、ExpiredTime、DeductionEndTime。任一命中即不能用。
+  const active = status !== PACKAGE_STATUS_EXPIRED
+    && !(Number.isFinite(expiredAt) && Date.now() >= expiredAt)
+    && !(deductionEndTime > 0 && Date.now() >= deductionEndTime)
+
+  return {
+    name,
+    unit: readString3(entry, 'CapacityUnit') || readString3(entry, 'OriginUnit'),
+    remaining: readPreciseNumber(entry, 'CycleCapacityRemain'),
+    total: readPreciseNumber(entry, 'CycleCapacitySize'),
+    used: readPreciseNumber(entry, 'CycleCapacityUsed'),
+    active,
+    cycleStartTime: readString3(entry, 'CycleStartTime'),
+    cycleEndTime: readString3(entry, 'CycleEndTime'),
+    expiredTime,
+    ...(deductionEndTime > 0 ? { deductionEndTime } : {}),
+  }
+}
+
+function round2(value) {
+  return Math.round(value * 100) / 100
+}
+
+/**
+ * 查一个账号的积分余额。
+ *
+ * 返回 `{ total, expiring, permanent, packages, expiredTotal }`：
+ * - `total`   所有**有效**包的剩余之和
+ * - `expiring` 15 天内即将到期的部分（优先消耗）
+ * - `permanent` 不会很快过期的部分
+ *
+ * 失败返回 `null`（不抛）——余额查询失败不该阻断选号，只是少一个判据。
+ */
+export async function fetchCreditBalance(credential, { timeoutMs = 30_000 } = {}) {
+  const controller = AbortSignal.timeout(timeoutMs)
+  let response
+  try {
+    response = await fetch(`${ENDPOINT}${USER_RESOURCE_PATH}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${credential.access_token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Domain': API_DOMAIN,
+        // X-Product 是**部署类型**（SaaS），与产品无关，两个产品共用这一取值。
+        'X-Product': 'SaaS',
+        'X-Product-Code': 'codebuddy',
+        'User-Agent': USER_AGENT,
+        ...(typeof credential.user_id === 'string' && credential.user_id !== ''
+          ? { 'X-User-Id': credential.user_id }
+          : {}),
+        ...(typeof credential.enterprise_id === 'string' && credential.enterprise_id !== ''
+          ? { 'X-Enterprise-Id': credential.enterprise_id, 'X-Tenant-Id': credential.enterprise_id }
+          : {}),
+      },
+      body: '{}',
+      signal: controller,
+    })
+  } catch {
+    return null
+  }
+
+  if (!response.ok) return null
+  const body = await response.json().catch(() => null)
+  if (body === null || Number(body.code) !== 0) return null
+
+  const accounts = body?.data?.Response?.Data?.Accounts
+  if (!Array.isArray(accounts)) return null
+
+  const packages = accounts.map(parseCreditPackage)
+  const now = Date.now()
+
+  let total = 0
+  let expiring = 0
+  let permanent = 0
+  let expiredTotal = 0
+
+  for (const pkg of packages) {
+    const remaining = pkg.remaining > 0 ? pkg.remaining : 0
+    if (!pkg.active) {
+      expiredTotal += remaining
+      continue
+    }
+    total += remaining
+    // ⚠️ 用 deductionEndTime 判「即将过期」，不是 ExpiredTime。
+    // deductionEndTime 是「扣减截止」，比名义过期更早，才是真正该抢着用的时刻。
+    const known = typeof pkg.deductionEndTime === 'number' && Number.isFinite(pkg.deductionEndTime) && pkg.deductionEndTime > 0
+    if (known && pkg.deductionEndTime - now < EXPIRING_WINDOW_MS) expiring += remaining
+    else permanent += remaining
+  }
+
+  return {
+    total: round2(total),
+    expiring: round2(expiring),
+    permanent: round2(permanent),
+    expiredTotal: round2(expiredTotal),
+    packageCount: packages.length,
+    activePackageCount: packages.filter(pkg => pkg.active && pkg.remaining > 0).length,
+    packages,
+    fetchedAt: now,
+  }
+}
+
 /** 登录取 state。返回的 authUrl 交给用户浏览器打开。 */
 export async function beginLogin() {
   let response

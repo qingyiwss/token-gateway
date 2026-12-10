@@ -259,6 +259,25 @@ function fmtDuration(ms) {
 }
 
 /**
+ * 「余额」单元格。
+ *
+ * 显示上游真实可用积分。有 15 天内到期部分时单独标出来——那部分不用会作废，
+ * 选号也会优先烧它（见 pool.js 的余额分级）。
+ */
+function balanceCell(account) {
+  const b = account.balance
+  if (!b) return '<span class="muted">查询失败</span>'
+  const total = Number(b.total ?? 0)
+  if (total <= 0) return '<span class="tag bad">0</span>'
+  const lines = [`<span class="mono" style="font-weight:600">${total.toFixed(0)}</span>`]
+  if (Number(b.expiring) > 0) {
+    lines.push(`<span class="tag warn" style="font-size:10.5px">${Math.round(b.expiring)} 即将过期</span>`)
+  }
+  lines.push(`<span class="muted" style="font-size:11px">${b.activePackageCount} 个包</span>`)
+  return `<div style="line-height:1.6">${lines.join('<br>')}</div>`
+}
+
+/**
  * 「今日消耗」单元格。
  *
  * 只显示上游真有的数据：credit 与 token。
@@ -308,6 +327,7 @@ function renderAccounts() {
       <td><b>${escapeHtml(account.nickname)}</b><div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
       <td>${tags.join(' ')}</td>
       <td>${expiry}</td>
+      <td>${balanceCell(account)}</td>
       <td>${spendCell(account)}</td>
       <td>${limits || '<span class="muted">无</span>'}</td>
       <td class="muted" style="font-size:12px">${account.refreshable ? '可续期' : '不可续期'}</td>
@@ -327,7 +347,7 @@ function renderAccounts() {
   }).join('')
 
   host.innerHTML = `<table>
-    <tr><th>账号</th><th>状态</th><th>有效期</th><th>今日消耗</th><th>限流</th><th>续期</th><th></th></tr>
+    <tr><th>账号</th><th>状态</th><th>有效期</th><th>余额</th><th>今日消耗</th><th>限流</th><th>续期</th><th></th></tr>
     ${rows}
   </table>`
 

@@ -499,3 +499,52 @@ test('key 比较：等长才比，内容不同即否', () => {
   assert.equal(keyEquals('', ''), false, '空 key 永不放行')
   assert.equal(keyEquals(undefined, 'abc'), false)
 })
+
+// ── 余额分级（选号优先级）──────────────────────────────────
+
+test('余额分级：优先烧快过期积分', async () => {
+  // 守护「别让积分过期浪费」——判据从插件照搬，经过实际使用验证。
+  const { store } = await tempStore()
+  const accounts = ['A', 'B', 'C', 'D'].map(n =>
+    toAccountEntry(fakeCredential(n), { nickname: n }))
+  await store.mutate(state => ({ ...state, accounts }))
+
+  const pool = new Pool({ store })
+  const now = Date.now()
+  // A 只有永久；B 有快过期；C 没钱；D 不注入（未知）
+  pool.__testSetBalance(accounts[0].id, { expiring: 0, permanent: 100, total: 100, activePackageCount: 1, fetchedAt: now })
+  pool.__testSetBalance(accounts[1].id, { expiring: 50, permanent: 10, total: 60, activePackageCount: 2, fetchedAt: now })
+  pool.__testSetBalance(accounts[2].id, { expiring: 0, permanent: 0, total: 0, activePackageCount: 0, fetchedAt: now })
+
+  const first = await pool.pick('m')
+  assert.equal(first.account.nickname, 'B', '有快过期积分的应最先被选中')
+  pool.release(first.account.id)
+})
+
+test('余额全未知时退回 lastUsedAt 判据', async () => {
+  const { store } = await tempStore()
+  const a = toAccountEntry(fakeCredential('A'), { nickname: 'A' })
+  const b = toAccountEntry(fakeCredential('B'), { nickname: 'B' })
+  a.lastUsedAt = Date.now() - 5000
+  b.lastUsedAt = Date.now() - 1000
+  await store.mutate(state => ({ ...state, accounts: [a, b] }))
+
+  const pool = new Pool({ store })
+  const first = await pool.pick('m')
+  assert.equal(first.account.nickname, 'A', '未知余额时按最久未用')
+  pool.release(first.account.id)
+})
+
+test('余额分级不得破坏并发占位（pick 内不做网络请求）', async () => {
+  // 曾经把余额查询 await 插在排序与占位之间，导致 9 并发全落同一账号。
+  // 这条锁住「pick 内部同步完成占位」这个不变量。
+  const { store } = await tempStore()
+  const accounts = ['A', 'B', 'C'].map(n => toAccountEntry(fakeCredential(n), { nickname: n }))
+  await store.mutate(state => ({ ...state, accounts }))
+
+  const pool = new Pool({ store })
+  const picked = await Promise.all(Array.from({ length: 9 }, () => pool.pick('m')))
+  const dist = {}
+  for (const item of picked) dist[item.account.nickname] = (dist[item.account.nickname] ?? 0) + 1
+  assert.equal(Object.keys(dist).length, 3, `9 并发应覆盖 3 个账号，实际 ${JSON.stringify(dist)}`)
+})

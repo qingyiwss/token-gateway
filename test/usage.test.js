@@ -505,3 +505,4 @@ test('额度快照只取非空记录，全空时返回 null', () => {
   assert.equal(latestQuotaSnapshot(db, 'x'), null, '没有 quota 时应返回 null')
   closeUsageDb(db)
 })
+

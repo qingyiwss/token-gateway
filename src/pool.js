@@ -11,7 +11,7 @@
  * 这条来自上游实际行为——限流响应里带的是具体模型的重置时刻。
  */
 
-import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError } from './upstream.js'
+import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError, fetchCreditBalance } from './upstream.js'
 
 /** token 剩余不足这么多就先续期，避免在请求中途过期。 */
 const REFRESH_AHEAD_MS = 10 * 60 * 1000
@@ -48,6 +48,16 @@ const AUTH_FAILURE_WINDOW_MS = 10 * 60 * 1000
  */
 const REFRESH_WINDOW_MS = 6 * 3600 * 1000
 
+/**
+ * 余额缓存时长。
+ *
+ * 60 秒是从插件照搬的值：余额变化只可能来自我们自己的调用（已记账）或
+ * 用户在他处的消耗，一分钟的滞后无影响，但能把查询请求压到可忽略。
+ * 失败缓存更短（5 秒），避免上游抖动时长时间污染判断。
+ */
+const BALANCE_TTL_MS = 60 * 1000
+const BALANCE_ERROR_TTL_MS = 5 * 1000
+
 /** 上游账号身份：优先 user_id，缺失时退到 access_token。与 server.js 的 identityOf 同规则。 */
 function identifyAccount(credential) {
   const userId = typeof credential?.user_id === 'string' ? credential.user_id.trim() : ''
@@ -66,6 +76,93 @@ export class Pool {
   constructor({ store, log = () => {} }) {
     this.#store = store
     this.#log = log
+  }
+
+  /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
+  #balances = new Map()
+
+  /**
+   * 取账号余额（带缓存）。
+   *
+   * 余额查询是**额外**的上游请求，不能每次选号都打一次。
+   * 失败不抛——余额只是选号的**辅助**判据，拿不到时退回按 lastUsedAt 排序。
+   */
+  async #balanceOf(account) {
+    const cached = this.#balances.get(account.id)
+    const now = Date.now()
+    if (cached !== undefined) {
+      const ttl = cached.value === null ? BALANCE_ERROR_TTL_MS : BALANCE_TTL_MS
+      if (now - cached.at < ttl) return cached.value
+    }
+
+    let value = null
+    try {
+      value = await fetchCreditBalance(account.credential)
+    } catch {
+      value = null
+    }
+    this.#balances.set(account.id, { at: now, value })
+    return value
+  }
+
+  /**
+   * 读**缓存**里的余额分级（同步，不查上游）。
+   *
+   * 三档（越小越先烧）：
+   *   0 expiring  —— 有 15 天内到期的积分，抢着用掉，否则作废
+   *   1 permanent —— 只有不会很快过期的积分
+   *   2 未知/无余额
+   *
+   * 缓存缺失一律返回 2：宁可把没抓过余额的账号排后面，也不在这个同步路径里
+   * 发起网络请求（那会破坏并发占位的前提）。
+   */
+  #cachedBalanceTier(accountId) {
+    const cached = this.#balances.get(accountId)
+    if (cached === undefined || cached.value === null) return 2
+    const expiring = Number(cached.value.expiring) || 0
+    const permanent = Number(cached.value.permanent) || 0
+    if (expiring > 0) return 0
+    if (permanent > 0) return 1
+    return 2
+  }
+
+  /**
+   * 预热余额缓存（异步，**在 pick 之外调用**）。
+   *
+   * 由续期巡检与启动流程调用：先把余额抓回来放进缓存，
+   * 之后的 pick 就能在同步路径里读到分级。
+   *
+   * 不预热也不会出错——只是选号退回「最久未用」的原始判据。
+   */
+  async warmBalances(accounts) {
+    const list = accounts ?? (await this.#store.read()).accounts
+    const usable = list.filter(a => a.enabled !== false && a.needsRelogin !== true)
+    await Promise.all(usable.map(a => this.#balanceOf(a).catch(() => null)))
+  }
+
+  /**
+   * 测试钩子：直接注入余额缓存。
+   *
+   * 存在的理由：余额分级是选号的核心判据之一，但它依赖上游网络。
+   * 没有这个钩子就只能靠真实账号测，既慢又不稳定。
+   * 生产代码不调用它。
+   */
+  __testSetBalance(accountId, value) {
+    this.#balances.set(accountId, { at: Date.now(), value })
+  }
+
+  /** 清掉某账号的余额缓存（调用后余额变了，或手动刷新时调用）。 */
+  invalidateBalance(accountId) {
+    if (accountId === undefined) this.#balances.clear()
+    else this.#balances.delete(accountId)
+  }
+
+  /** 各账号余额快照，给管理台展示用（并发查询，结果带缓存）。 */
+  async balances(accounts) {
+    const entries = await Promise.all(
+      accounts.map(async account => [account.id, await this.#balanceOf(account)]),
+    )
+    return new Map(entries)
   }
 
   /** 账号此刻是否「因需重新登录而被冷却」。冷却到期即恢复参选。 */
@@ -141,7 +238,16 @@ export class Pool {
     //
     // 关键在顺序：如果先 await #ensureFresh 再占位，9 个并发都会在 await 让出
     // 控制权之前算出同一个顺序——占位就白做了。所以这里同步选出目标并立即记账。
+    // 余额分级：只用**已缓存**的余额，不在这里查上游。
+    //
+    // ⚠️ 为什么不能在这里 await 查余额：占位必须在这个函数让出控制权之前完成，
+    // 否则并发的多个请求会算出同一个顺序、全压到一个账号上（实测 9 并发 9/9 落同号）。
+    // 所以余额的**抓取**在 pick 之外预热（见 warmBalances），这里只读缓存。
+    // 缓存缺失时该账号按「未知」处理，排在已知有余额的之后，但不影响并存请求的分配。
     const ordered = [...pool].sort((a, b) => {
+      const tierA = this.#cachedBalanceTier(a.id)
+      const tierB = this.#cachedBalanceTier(b.id)
+      if (tierA !== tierB) return tierA - tierB
       const inflightA = this.#inflight.get(a.id) ?? 0
       const inflightB = this.#inflight.get(b.id) ?? 0
       if (inflightA !== inflightB) return inflightA - inflightB

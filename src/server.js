@@ -539,17 +539,29 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
 
     if (sub === '/accounts' && method === 'GET') {
       const accounts = await pool.list()
-      // 附上今日消耗（按账号）与最新额度快照。
-      // 额度快照只入库不展示（percent 语义未验证），这里照常返回供前端自行决定。
+      // 附上余额、今日消耗与额度快照。
+      //
+      // 余额来自上游 /v2/billing/meter/get-user-resource（带 60 秒缓存），
+      // 是**真实可用积分**，按「15 天内到期 / 永久」分级——选号也用它决定先烧哪个。
       const today = todayCreditsByAccount(usageDb)
+      const raw = (await store.read()).accounts
+      const balances = await pool.balances(raw.filter(a => a.enabled !== false))
       const enriched = accounts.map(account => {
         const spend = today.byAccount.get(account.nickname) ?? null
+        const balance = balances.get(account.id) ?? null
         return {
           ...account,
           todayCredit: spend === null ? 0 : spend.credit,
           todayTokens: spend === null ? 0 : spend.tokens,
           todayRequests: spend === null ? 0 : spend.requests,
           quotaSnapshot: latestQuotaSnapshot(usageDb, account.nickname),
+          balance: balance === null ? null : {
+            total: balance.total,
+            expiring: balance.expiring,
+            permanent: balance.permanent,
+            activePackageCount: balance.activePackageCount,
+            fetchedAt: balance.fetchedAt,
+          },
         }
       })
       json(res, 200, { accounts: enriched, today: today.day })
