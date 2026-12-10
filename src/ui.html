@@ -5,208 +5,581 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Token Gateway 管理台</title>
 <style>
+  /* ── 设计 token ─────────────────────────────────────────── */
   :root {
     --bg: #0f1115;
     --panel: #171a21;
     --panel-2: #1e222b;
+    --panel-3: #242934;
     --line: #2a2f3a;
+    --line-strong: #3a4150;
     --text: #e6e9ef;
+    --text-dim: #b4bac8;
     --muted: #8b93a7;
     --accent: #4c8dff;
+    --accent-dim: #2f5fb3;
     --ok: #2fbf71;
     --warn: #e8a33d;
     --bad: #e05a5a;
+    --radius: 10px;
+    --radius-sm: 7px;
+    --sidebar-w: 208px;
+    --space: 20px;
   }
+
   * { box-sizing: border-box; }
+
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
-  header {
-    display: flex; align-items: center; gap: 12px;
-    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+
+  /* 键盘用户可见的焦点环。用 :focus-visible 而非 :focus，
+     避免鼠标点击时也出现环。 */
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
-  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
-  .spacer { flex: 1; }
-  main { padding: 20px; max-width: 1180px; margin: 0 auto; display: grid; gap: 18px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-  section h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; color: var(--muted); letter-spacing: .03em; }
+
+  /* 跳转链接：键盘用户第一个 Tab 就能跳到主内容 */
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 100;
+    padding: 8px 14px;
+    background: var(--accent);
+    color: #fff;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+  }
+  .skip-link:focus { left: 8px; }
+
+  /* ── 布局：侧边栏 + 主区 ─────────────────────────────────── */
+  .shell {
+    display: grid;
+    grid-template-columns: var(--sidebar-w) 1fr;
+    min-height: 100vh;
+  }
+
+  .sidebar {
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+
+  .brand {
+    padding: 18px var(--space) 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .brand h1 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0 0 6px;
+    letter-spacing: .01em;
+  }
+  .brand .state { font-size: 12px; }
+
+  .nav {
+    padding: 10px 10px;
+    overflow-y: auto;
+    flex: 1;
+  }
+  .nav button {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 11px;
+    margin-bottom: 2px;
+    font: inherit;
+    font-size: 13.5px;
+    text-align: left;
+    color: var(--text-dim);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .nav button:hover { background: var(--panel-2); color: var(--text); }
+  .nav button[aria-current="page"] {
+    background: var(--panel-3);
+    border-color: var(--line-strong);
+    color: var(--text);
+    font-weight: 500;
+  }
+  .nav .count {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sidebar-foot {
+    padding: 12px var(--space);
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* ── 主内容区 ───────────────────────────────────────────── */
+  main {
+    padding: var(--space) 26px 40px;
+    min-width: 0;
+    max-width: 1240px;
+  }
+
+  .view[hidden] { display: none; }
+
+  .view-head {
+    margin-bottom: 18px;
+  }
+  .view-head h2 {
+    font-size: 17px;
+    font-weight: 600;
+    margin: 0 0 4px;
+  }
+  .view-head p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  section.panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+
+  /* ── 控件 ───────────────────────────────────────────────── */
   button {
-    font: inherit; cursor: pointer; border-radius: 7px; padding: 7px 13px;
-    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    padding: 7px 13px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
   }
-  button:hover { border-color: var(--accent); }
+  button:hover { border-color: var(--line-strong); background: var(--panel-3); }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: #5f9aff; }
   button.danger { color: var(--bad); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  input[type=password], input[type=text] {
-    font: inherit; padding: 8px 11px; border-radius: 7px; width: 100%;
-    border: 1px solid var(--line); background: #0c0e13; color: var(--text);
+  button.danger:hover { border-color: var(--bad); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* 图标按钮必须有可读标签（这里用 aria-label 提供） */
+  button.icon-only {
+    padding: 5px 9px;
+    line-height: 1;
   }
+
+  input[type=password], input[type=text], input[type=number], select, textarea {
+    font: inherit;
+    font-size: 13px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--line);
+    background: #0c0e13;
+    color: var(--text);
+    width: 100%;
+  }
+  input::placeholder { color: #5c6478; }
+  input[type=number] { font-variant-numeric: tabular-nums; }
+
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row.tight { gap: 6px; }
+  .spacer { flex: 1; }
+
+  /* ── 表格 ───────────────────────────────────────────────── */
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-  th { font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  th {
+    font-weight: 500;
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    white-space: nowrap;
+  }
+  tbody tr:hover { background: #1a1e26; }
   tr:last-child td { border-bottom: none; }
+  td.num { font-variant-numeric: tabular-nums; }
+
   code, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
-  .tag { display: inline-block; padding: 1px 7px; border-radius: 20px; font-size: 11.5px; border: 1px solid; }
+
+  /* ── 标签 ───────────────────────────────────────────────── */
+  .tag {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 20px;
+    font-size: 11px;
+    border: 1px solid;
+    white-space: nowrap;
+  }
   .tag.ok { color: var(--ok); border-color: #1d4a33; background: #12261c; }
   .tag.off { color: var(--muted); border-color: var(--line); background: #14171d; }
   .tag.warn { color: var(--warn); border-color: #4a3a1d; background: #241c10; }
   .tag.bad { color: var(--bad); border-color: #4a1d1d; background: #241012; }
+  .tag.info { color: var(--accent); border-color: var(--accent-dim); background: #101a2e; }
+
   .muted { color: var(--muted); }
-  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .empty { color: var(--muted); padding: 22px 0; text-align: center; font-size: 13px; }
+  .empty a { color: var(--accent); }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 860px) {
+    .grid-4 { grid-template-columns: repeat(2, 1fr); }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  /* KPI 卡 */
   .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-  .kpi div { background: var(--panel-2); border-radius: 8px; padding: 12px; }
-  .kpi b { display: block; font-size: 22px; font-weight: 600; }
-  .kpi span { color: var(--muted); font-size: 12px; }
-  .login-box { border: 1px dashed var(--line); border-radius: 8px; padding: 14px; margin-top: 12px; }
-  .login-box.hidden { display: none; }
-  a { color: var(--accent); }
+  @media (max-width: 860px) { .kpi { grid-template-columns: repeat(2, 1fr); } }
+  .kpi > div {
+    background: var(--panel-2);
+    border-radius: var(--radius-sm);
+    padding: 13px 14px;
+  }
+  .kpi b {
+    display: block;
+    font-size: 21px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.25;
+  }
+  .kpi span { color: var(--muted); font-size: 11.5px; }
+
+  /* ── 提示条 ─────────────────────────────────────────────── */
   .toast {
-    position: fixed; right: 18px; bottom: 18px; max-width: 420px;
-    background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent);
-    padding: 11px 14px; border-radius: 8px; box-shadow: 0 8px 24px #0008;
-    opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none;
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    max-width: 420px;
+    background: var(--panel-3);
+    border: 1px solid var(--line-strong);
+    border-left: 3px solid var(--accent);
+    padding: 11px 14px;
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 28px #0009;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity .18s ease, transform .18s ease;
+    pointer-events: none;
+    font-size: 13px;
   }
   .toast.show { opacity: 1; transform: none; }
   .toast.bad { border-left-color: var(--bad); }
   .toast.ok { border-left-color: var(--ok); }
+
+  /* ── 弹层 ───────────────────────────────────────────────── */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: #000a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 90;
+  }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    padding: 20px;
+    width: 100%;
+    max-width: 640px;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+  }
+  .modal h3 { margin: 0 0 6px; font-size: 14px; }
+  .modal .modal-hint { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  .modal-body { flex: 1; overflow: auto; min-height: 0; }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+
+  /* ── 登录区 ─────────────────────────────────────────────── */
+  .login-box {
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 14px;
+    margin-top: 12px;
+    background: #12151b;
+  }
+
+  /* ── 移动端：侧边栏折叠到顶部 ───────────────────────────── */
+  @media (max-width: 720px) {
+    .shell { grid-template-columns: 1fr; }
+    .sidebar { position: static; height: auto; }
+    .nav { display: flex; overflow-x: auto; gap: 4px; }
+    .nav button { white-space: nowrap; width: auto; margin-bottom: 0; }
+    main { padding: 16px; }
+  }
 </style>
 </head>
 <body>
 
-<header>
-  <h1>Token Gateway</h1>
-  <span id="svcState" class="tag off">未连接</span>
-  <span class="spacer"></span>
-  <button id="btnStop">停用服务</button>
-  <button class="primary" id="btnLogin">登录新账号</button>
-  <button id="btnRefresh">刷新</button>
-</header>
+<a class="skip-link" href="#main">跳到主内容</a>
 
-<main>
-  <section id="authGate">
-    <h2>管理密钥</h2>
-    <p class="muted" style="margin-top:0">输入 <code>adminKey</code> 才能管理账号。它保存在浏览器本地，不会外发。</p>
-    <div class="row">
-      <div style="flex:1;min-width:260px"><input type="password" id="adminKey" placeholder="admin key" autocomplete="off"></div>
-      <button class="primary" id="btnAuth">进入</button>
+<div class="shell">
+  <!-- ── 侧边栏 ─────────────────────────────────────────── -->
+  <aside class="sidebar">
+    <div class="brand">
+      <h1>Token Gateway</h1>
+      <span id="svcState" class="tag off state">未连接</span>
     </div>
-  </section>
 
-  <div id="panel" style="display:none; display:contents;">
-    <section>
-      <h2>概览</h2>
-      <div class="kpi" id="kpi"></div>
-    </section>
+    <nav class="nav" id="nav" aria-label="主导航">
+      <button data-view="overview" aria-current="page">概览</button>
+      <button data-view="accounts">账号 <span class="count" id="navAccounts"></span></button>
+      <button data-view="tenants">租户 <span class="count" id="navTenants"></span></button>
+      <button data-view="combos">组合路由 <span class="count" id="navCombos"></span></button>
+      <button data-view="usage">用量</button>
+      <button data-view="models">模型</button>
+      <button data-view="access">接入方式</button>
+    </nav>
 
-    <section id="loginSection" class="hidden section-login" style="display:none">
-      <h2>登录新账号</h2>
-      <div class="row" style="margin-bottom:10px">
-        <label class="muted">渠道
-          <select id="loginProvider">
-            <option value="buddy">CodeBuddy</option>
-            <option value="raccoon">Raccoon (商汤)</option>
-          </select>
-        </label>
-        <span class="muted" id="loginHint" style="font-size:12px"></span>
+    <div class="sidebar-foot">
+      <button id="btnStop">停用服务</button>
+      <button class="primary" id="btnLogin">登录新账号</button>
+    </div>
+  </aside>
+
+  <!-- ── 主内容 ─────────────────────────────────────────── -->
+  <main id="main">
+
+    <!-- 密钥闸门 -->
+    <section id="authGate" class="panel">
+      <div class="view-head">
+        <h2>管理密钥</h2>
+        <p>输入 <code>adminKey</code> 才能管理账号。它保存在浏览器本地，不会外发。</p>
       </div>
-      <p class="muted" style="margin-top:0">
-        点开下面的链接登录，本服务接触不到你的密码——它只接收最终的凭据。
-      </p>
-      <div class="login-box">
-        <div class="row">
-          <a id="loginLink" href="#" target="_blank" rel="noopener">打开登录页 →</a>
-          <span class="spacer"></span>
-          <span id="loginStatus" class="muted">等待中…</span>
+      <div class="row">
+        <div style="flex:1;min-width:260px">
+          <label for="adminKey" class="muted" style="display:block;font-size:12.5px;margin-bottom:5px">管理密钥</label>
+          <input type="password" id="adminKey" placeholder="粘贴 adminKey…"
+            autocomplete="off" spellcheck="false" aria-describedby="adminKeyHelp">
+          <div id="adminKeyHelp" class="muted" style="font-size:11.5px;margin-top:4px">
+            在服务器上查看 config.json 的 adminKey
+          </div>
         </div>
+        <button class="primary" id="btnAuth">进入</button>
       </div>
     </section>
 
-    <section>
-      <h2>账号</h2>
-      <div id="accounts"><div class="empty">加载中…</div></div>
-    </section>
+    <div id="panel" hidden>
 
-    <section>
-      <h2>可用模型</h2>
-      <div class="row" style="margin-bottom:10px">
-        <button id="btnModels">重新拉取</button>
-        <span class="muted" id="modelsHint"></span>
+      <!-- 概览 -->
+      <div class="view" id="view-overview">
+        <div class="view-head">
+          <h2>概览</h2>
+          <p>服务状态与账号健康度</p>
+        </div>
+        <section class="panel">
+          <div class="kpi" id="kpi"></div>
+        </section>
       </div>
-      <div id="models"><div class="empty">尚未加载</div></div>
-    </section>
 
-    <section>
-      <h2>接入方式</h2>
-      <p class="muted" style="margin-top:0">把 Base URL 指向本服务，Key 用 access key。</p>
-      <table>
-        <tr><th style="width:120px">Base URL</th><td class="mono" id="baseUrl"></td></tr>
-        <tr><th>API Key</th><td class="mono" id="accessKeyCell">（在服务器上查看 config.json）</td></tr>
-        <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap"></pre></td></tr>
-      </table>
-    </section>
-
-    <section>
-      <h2>租户</h2>
-      <div class="row" style="margin-bottom:10px">
-        <button class="primary" id="btnNewTenant">+ 新建租户</button>
-        <button id="btnRefreshTenants">刷新</button>
-        <span class="muted" id="tenantsHint"></span>
+      <!-- 账号 -->
+      <div class="view" id="view-accounts" hidden>
+        <div class="view-head">
+          <h2>账号</h2>
+          <p>每个账号的余额、今日消耗与限流状态。余额查询有 60 秒缓存。</p>
+        </div>
+        <section class="panel">
+          <div id="accounts"><div class="empty">加载中…</div></div>
+        </section>
       </div>
-      <div id="tenants"><div class="empty">加载中…</div></div>
-    </section>
 
-    <section>
-      <h2>组合路由</h2>
-      <p class="muted" style="margin-top:0;font-size:12.5px">
-        把一个模型在多个渠道间分流。用 <code>combo/名称</code> 作为模型名调用。
-        <strong>建议成员指向同一个模型</strong>——不同模型的输出质量与上下文窗口不同，
-        同一会话混用会让行为不可复现。
-      </p>
-      <div class="row" style="margin-bottom:10px">
-        <button class="primary" id="btnNewCombo">+ 新建组合</button>
-        <span class="muted" id="combosHint"></span>
+      <!-- 租户 -->
+      <div class="view" id="view-tenants" hidden>
+        <div class="view-head">
+          <h2>租户</h2>
+          <p>每个租户一把 key，可独立设配额与模型白名单。配额按 credit 或 token 计，两者都设时任一超限即拒。</p>
+        </div>
+        <section class="panel">
+          <div class="row" style="margin-bottom:12px">
+            <button class="primary" id="btnNewTenant">+ 新建租户</button>
+            <button id="btnRefreshTenants">刷新</button>
+            <span class="muted" id="tenantsHint"></span>
+          </div>
+          <div id="tenants"><div class="empty">加载中…</div></div>
+        </section>
       </div>
-      <div id="combos"><div class="empty">加载中…</div></div>
-    </section>
 
-    <section>
-      <h2>用量</h2>
-      <div class="row" style="margin-bottom:10px">
-        <label class="muted">范围
-          <select id="usageRange">
-            <option value="1">今天</option>
-            <option value="7" selected>近 7 天</option>
-            <option value="30">近 30 天</option>
-            <option value="0">全部</option>
-          </select>
-        </label>
-        <label class="muted">分组
-          <select id="usageGroup">
-            <option value="day">按天</option>
-            <option value="model" selected>按模型</option>
-            <option value="tenant">按租户</option>
-            <option value="account">按账号</option>
-          </select>
-        </label>
-        <button id="btnUsage">查询</button>
-        <button id="btnExport">导出 CSV</button>
+      <!-- 组合路由 -->
+      <div class="view" id="view-combos" hidden>
+        <div class="view-head">
+          <h2>组合路由</h2>
+          <p>
+            把一个模型在多个渠道间分流，用 <code>combo/名称</code> 调用。
+            <strong>建议成员指向同一个模型</strong>——不同模型质量与上下文窗口不同，同一会话混用会让行为不可复现。
+          </p>
+        </div>
+        <section class="panel">
+          <div class="row" style="margin-bottom:12px">
+            <button class="primary" id="btnNewCombo">+ 新建组合</button>
+            <span class="muted" id="combosHint"></span>
+          </div>
+          <div id="combos"><div class="empty">加载中…</div></div>
+        </section>
       </div>
-      <div class="kpi" id="usageKpi" style="margin-bottom:12px"></div>
-      <div id="usageGroups"></div>
-      <h3 style="font-size:13px;color:var(--muted);margin:16px 0 8px">最近调用</h3>
-      <div id="usageRecent"></div>
-    </section>
-  </div>
-</main>
 
-<div class="toast" id="toast"></div>
+      <!-- 用量 -->
+      <div class="view" id="view-usage" hidden>
+        <div class="view-head">
+          <h2>用量</h2>
+          <p>按时间与维度聚合调用记录。延迟分位只统计成功请求。</p>
+        </div>
+        <section class="panel">
+          <div class="row" style="margin-bottom:12px">
+            <label class="muted" style="font-size:12.5px">
+              范围
+              <select id="usageRange" aria-label="时间范围" style="width:auto;margin-left:6px">
+                <option value="1">今天</option>
+                <option value="7" selected>近 7 天</option>
+                <option value="30">近 30 天</option>
+                <option value="0">全部</option>
+              </select>
+            </label>
+            <label class="muted" style="font-size:12.5px">
+              分组
+              <select id="usageGroup" aria-label="分组维度" style="width:auto;margin-left:6px">
+                <option value="day">按天</option>
+                <option value="model" selected>按模型</option>
+                <option value="tenant">按租户</option>
+                <option value="account">按账号</option>
+              </select>
+            </label>
+            <button id="btnUsage">查询</button>
+            <button id="btnExport">导出 CSV</button>
+          </div>
+          <div class="kpi" id="usageKpi" style="margin-bottom:16px"></div>
+          <div id="usageGroups"></div>
+        </section>
+        <section class="panel">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">最近调用</h3>
+          <div id="usageRecent"></div>
+        </section>
+      </div>
+
+      <!-- 模型 -->
+      <div class="view" id="view-models" hidden>
+        <div class="view-head">
+          <h2>模型</h2>
+          <p>上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗。</p>
+        </div>
+        <section class="panel">
+          <div class="row" style="margin-bottom:12px">
+            <button id="btnModels">重新拉取</button>
+            <span class="muted" id="modelsHint"></span>
+          </div>
+          <div id="models"><div class="empty">尚未加载</div></div>
+        </section>
+      </div>
+
+      <!-- 接入方式 -->
+      <div class="view" id="view-access" hidden>
+        <div class="view-head">
+          <h2>接入方式</h2>
+          <p>把 Base URL 指向本服务，Key 用租户 key。</p>
+        </div>
+        <section class="panel">
+          <table>
+            <tr><th style="width:110px">Base URL</th><td class="mono" id="baseUrl"></td></tr>
+            <tr><th>API Key</th><td class="muted">在「租户」页创建后仅显示一次</td></tr>
+            <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap;line-height:1.7"></pre></td></tr>
+          </table>
+        </section>
+        <section class="panel">
+          <div class="view-head" style="margin-bottom:10px">
+            <h2 style="font-size:14px">登录新账号</h2>
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <label class="muted" style="font-size:12.5px">
+              渠道
+              <select id="loginProvider" aria-label="登录渠道" style="width:auto;margin-left:6px">
+                <option value="buddy">CodeBuddy</option>
+                <option value="raccoon">Raccoon (商汤)</option>
+              </select>
+            </label>
+            <span class="muted" id="loginHint" style="font-size:12px"></span>
+          </div>
+          <p class="muted" style="margin:0;font-size:12.5px">
+            点开下面的链接登录，本服务接触不到你的密码——它只接收最终的凭据。
+          </p>
+          <div class="login-box" id="loginSection" hidden>
+            <div class="row">
+              <a id="loginLink" href="#" target="_blank" rel="noopener">打开登录页 →</a>
+              <span class="spacer"></span>
+              <span id="loginStatus" class="muted" aria-live="polite">等待中…</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+    </div>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
+<script>
 const $ = id => document.getElementById(id)
+// ── 视图切换 ────────────────────────────────────────────
+// 用 hash 记录当前视图，刷新后停在原处。
+const VIEWS = ['overview', 'accounts', 'tenants', 'combos', 'usage', 'models', 'access']
+
+function showView(name, { focus = false } = {}) {
+  const target = VIEWS.includes(name) ? name : 'overview'
+  for (const view of VIEWS) {
+    const el = $('view-' + view)
+    if (el) el.hidden = view !== target
+  }
+  document.querySelectorAll('#nav button[data-view]').forEach(btn => {
+    if (btn.dataset.view === target) btn.setAttribute('aria-current', 'page')
+    else btn.removeAttribute('aria-current')
+  })
+  if (location.hash !== '#' + target) {
+    history.replaceState(null, '', '#' + target)
+  }
+  // 键盘用户切换视图后应把焦点带到新内容，否则焦点留在旧位置
+  if (focus) {
+    const heading = document.querySelector('#view-' + target + ' h2')
+    if (heading) {
+      heading.setAttribute('tabindex', '-1')
+      heading.focus()
+    }
+  }
+}
+
+document.querySelectorAll('#nav button[data-view]').forEach(btn => {
+  btn.onclick = () => showView(btn.dataset.view, { focus: true })
+})
+
+// 侧边栏计数
+function paintNavCounts() {
+  const accounts = (state.accounts || []).filter(a => a.enabled).length
+  $('navAccounts').textContent = accounts > 0 ? String(accounts) : ''
+  $('navTenants').textContent = (state.tenants || []).length > 0 ? String(state.tenants.length) : ''
+  $('navCombos').textContent = (state.combos || []).length > 0 ? String(state.combos.length) : ''
+}
+
 const state = { adminKey: '', accounts: [], tenants: [], combos: [], providers: [], pollTimer: null, serviceEnabled: true }
 
 function toast(message, kind) {
@@ -239,13 +612,17 @@ async function enter(key) {
   try {
     await loadAccounts()
     localStorage.setItem('cbg.adminKey', key)
-    $('authGate').style.display = 'none'
-    $('panel').style.display = 'contents'
+    // 新布局用 hidden 属性而非 display，语义更清晰（读屏也能感知）
+    $('authGate').hidden = true
+    $('panel').hidden = false
+    // 恢复上次所在视图，否则刷新后总跳回概览
+    showView((location.hash || '').replace('#', '') || 'overview')
     render()
     await loadModels()
     await loadTenants()
     await loadCombos()
     await loadUsage()
+    paintNavCounts()
   } catch (error) {
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
@@ -377,6 +754,8 @@ function renderAccounts() {
     <tr><th>账号</th><th>状态</th><th>有效期</th><th>余额</th><th>今日消耗</th><th>限流</th><th>续期</th><th></th></tr>
     ${rows}
   </table>`
+
+  paintNavCounts()
 
   host.querySelectorAll('button[data-act]').forEach(button => {
     button.onclick = () => handleAccountAction(
@@ -635,6 +1014,8 @@ function renderTenants() {
     <tr><th>租户</th><th>状态</th><th>配额 (credit)</th><th>模型白名单</th><th></th></tr>
     ${rows}</table>`
 
+  paintNavCounts()
+
   host.querySelectorAll('button[data-tact]').forEach(button => {
     button.onclick = () => handleTenantAction(button.dataset.tact, button.dataset.tid, button.dataset.en === 'true')
   })
@@ -670,12 +1051,12 @@ async function handleTenantAction(action, id, enabled) {
 /** key 只显示这一次，之后查不回来 —— 用弹窗强制用户看见。 */
 function showKeyOnce(id, key) {
   const box = document.createElement('div')
-  box.style.cssText = 'position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:99'
-  box.innerHTML = `<div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px;max-width:560px">
-    <h3 style="margin:0 0 10px;font-size:14px">${escapeHtml(id)} 的新 key</h3>
-    <p class="muted" style="margin:0 0 10px;font-size:12.5px">只显示这一次。关掉就查不回来了，请现在复制。</p>
+  box.className = 'modal-backdrop'
+  box.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(id)} 的新 key" style="max-width:560px">
+    <h3>${escapeHtml(id)} 的新 key</h3>
+    <p class="modal-hint">只显示这一次。关掉就查不回来了，请现在复制。</p>
     <pre class="mono" style="background:#0c0e13;padding:12px;border-radius:8px;overflow:auto;margin:0 0 12px">${escapeHtml(key)}</pre>
-    <div class="row" style="justify-content:flex-end">
+    <div class="modal-foot">
       <button id="keyCopy">复制</button>
       <button class="primary" id="keyDone">我已保存</button>
     </div>
@@ -707,19 +1088,36 @@ $('btnNewTenant').onclick = async () => {
 /** 通用弹层。返回 { root, body, footer } 供调用方填充。 */
 function openModal(title, hint) {
   const root = document.createElement('div')
-  root.style.cssText = 'position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:99;padding:20px'
-  root.innerHTML = `<div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px;width:100%;max-width:640px;max-height:88vh;display:flex;flex-direction:column">
-    <h3 style="margin:0 0 6px;font-size:14px">${escapeHtml(title)}</h3>
-    ${hint ? `<p class="muted" style="margin:0 0 14px;font-size:12.5px">${hint}</p>` : '<div style="height:8px"></div>'}
-    <div data-body style="flex:1;overflow:auto;min-height:0"></div>
-    <div data-footer class="row" style="justify-content:flex-end;margin-top:16px"></div>
+  root.className = 'modal-backdrop'
+  // role/aria-modal 让读屏知道这是模态层；Esc 关闭是键盘可达的最低要求
+  root.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+    <h3>${escapeHtml(title)}</h3>
+    ${hint ? `<p class="modal-hint">${hint}</p>` : '<div style="height:8px"></div>'}
+    <div class="modal-body" data-body></div>
+    <div class="modal-foot" data-footer></div>
   </div>`
   document.body.appendChild(root)
+
+  const onKey = event => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      root.remove()
+      document.removeEventListener('keydown', onKey)
+    }
+  }
+  document.addEventListener('keydown', onKey)
+
+  // 打开时把焦点移进弹层，否则键盘用户还在背后的页面上 Tab
+  const first = root.querySelector('input, select, textarea, button')
+  if (first) first.focus()
   return {
     root,
     body: root.querySelector('[data-body]'),
     footer: root.querySelector('[data-footer]'),
-    close: () => root.remove(),
+    close: () => {
+      root.remove()
+      document.removeEventListener('keydown', onKey)
+    },
   }
 }
 
@@ -928,6 +1326,8 @@ function renderCombos() {
     <tr><th>组合</th><th>成员（渠道/模型）</th><th></th></tr>
     ${rows}</table>`
 
+  paintNavCounts()
+
   host.querySelectorAll('button[data-cact]').forEach(btn => {
     btn.onclick = () => handleComboAction(btn.dataset.cact, btn.dataset.cname)
   })
@@ -978,7 +1378,7 @@ function showComboForm(existing) {
       <label style="display:flex;gap:3px;align-items:center;font-size:11.5px;white-space:nowrap">
         <input data-m-fallback type="checkbox" ${member.fallbackOnly ? 'checked' : ''}>兜底
       </label>
-      <button data-m-del style="padding:4px 8px">×</button>
+      <button data-m-del class="icon-only" aria-label="移除这个成员">×</button>
     </div>`
 
   m.body.innerHTML = `

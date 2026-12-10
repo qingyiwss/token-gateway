@@ -43,6 +43,11 @@ jobs:
             node --check "$f" || exit 1
           done
 
+      - name: UI 规范检查
+        # 按 Vercel Web Interface Guidelines 检查机器可判定的项：
+        # 图标按钮的 aria-label、表单 label 关联、focus-visible、语义标签等。
+        run: node scripts/ui-lint.mjs src/ui.html
+
       - name: 脱敏自检
         # 防止有人误把真实域名、IP、凭据或厂商标识提交进公开仓库。
         run: bash scripts/check-redaction.sh
