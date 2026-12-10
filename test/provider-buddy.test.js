@@ -1,0 +1,147 @@
+/**
+ * buddy（CodeBuddy）渠道的特征测试。
+ *
+ * 存在的理由：二期要把 buddy 的协议代码重构进 providers/buddy.js。
+ * 重构前先把「对外可观察的行为」固定成测试，这样重构只允许改变**内部结构**，
+ * 不允许改变任何一条断言。
+ *
+ * 这些测试不碰网络——全部针对纯函数与请求构造。
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  chatHeaders,
+  classifyError,
+  parseRate,
+  isFreeRate,
+  expiresAtMs,
+  isRefreshable,
+  jwtPayload,
+  nicknameOf,
+  UpstreamError,
+  NEUTRAL_SYSTEM,
+  USER_AGENT,
+  API_DOMAIN,
+} from '../src/upstream.js'
+
+const credential = {
+  access_token: 'tok-abc',
+  refresh_token: 'ref-xyz',
+  expires_at: String(Date.now() + 3600_000),
+  user_id: 'u-1',
+  enterprise_id: '',
+  nickname: '测试号',
+}
+
+test('契约：对话请求头必须完整模仿官方客户端', () => {
+  const headers = chatHeaders(credential)
+
+  // 鉴权与内容类型
+  assert.equal(headers.Authorization, `Bearer ${credential.access_token}`)
+  assert.match(headers['Content-Type'], /application\/json/)
+
+  // 产品身份：缺任一项都会被上游判为非官方渠道
+  assert.equal(headers['X-Domain'], API_DOMAIN)
+  assert.equal(headers['X-Product-Code'], 'codebuddy')
+  assert.equal(headers['X-Product'], 'CodeBuddy')
+  assert.equal(headers['X-IDE-Name'], 'CodeBuddy')
+  assert.equal(headers['X-IDE-Type'], 'CodeBuddy')
+  assert.equal(headers['X-Agent-Purpose'], 'conversation')
+  assert.equal(headers['User-Agent'], USER_AGENT)
+
+  // 浏览器痕迹：Origin/Referer 与 Sec-Fetch 系列是渠道校验的一部分
+  assert.match(headers.Origin, /^https:\/\//)
+  assert.match(headers.Referer, /^https:\/\/.+\/$/)
+  assert.equal(headers['Sec-Fetch-Mode'], 'cors')
+  assert.equal(headers['Sec-Fetch-Site'], 'same-origin')
+  assert.ok(headers['Sec-CH-UA'].includes('CodeBuddyIDE'))
+  assert.equal(headers['Sec-CH-UA-Platform'], '"Windows"')
+  assert.equal(headers['Accept-Language'].startsWith('zh-CN'), true)
+})
+
+test('契约：NEUTRAL_SYSTEM 不含会触发模板检测的 DSH 字样', () => {
+  // 上游对 system 做模板检测，命中 DSH 原文即 400/11128。
+  // 这条测试守住"不要为了好读把原文加回来"。
+  assert.ok(NEUTRAL_SYSTEM.length > 100, '不能为空，否则模型没行为约束')
+  assert.equal(NEUTRAL_SYSTEM.includes('DeepSeek Harness'), false)
+  assert.equal(NEUTRAL_SYSTEM.includes('spawn_teammate'), false)
+  assert.equal(NEUTRAL_SYSTEM.includes('list_agents'), false)
+})
+
+test('契约：限流错误按结构化 resetAt 解析，不依赖文案', () => {
+  const body = JSON.stringify({
+    code: 6004,
+    msg: '您的使用量已超出频率限制，将在 2026-12-08 11:28:59 重置',
+    resetAt: 1796700539,
+  })
+  const error = classifyError(429, body, 'm')
+  assert.ok(error instanceof UpstreamError)
+  assert.equal(error.kind, 'rate_limited')
+  assert.equal(error.retryable, true)
+  assert.equal(error.resetAtMs, 1796700539 * 1000, '优先用结构化字段')
+})
+
+test('契约：限流无 resetAt 时给出未来的兜底时刻', () => {
+  const body = JSON.stringify({ code: 6004, msg: '频率限制' })
+  const error = classifyError(429, body, 'm')
+  assert.equal(error.kind, 'rate_limited')
+  assert.ok(error.resetAtMs > Date.now(), '不能给过去时间，否则立刻重试')
+})
+
+test('契约：401 与 403 分开归类（token 失效 vs 风控）', () => {
+  assert.equal(classifyError(401, '{}').kind, 'auth')
+  assert.equal(classifyError(403, '{}').kind, 'forbidden')
+  // 两者都可重试（换号），但只有 401 会累计「需重新登录」
+  assert.equal(classifyError(401, '{}').retryable, true)
+  assert.equal(classifyError(403, '{}').retryable, true)
+})
+
+test('契约：11128 模板拦截不可重试', () => {
+  const error = classifyError(400, JSON.stringify({ code: 11128, msg: 'Illegal invocation' }))
+  assert.equal(error.kind, 'template_blocked')
+  assert.equal(error.retryable, false, '换号也没用')
+})
+
+test('契约：5xx 与网络错误可重试', () => {
+  assert.equal(classifyError(500, '{}').kind, 'server')
+  assert.equal(classifyError(500, '{}').retryable, true)
+  assert.equal(classifyError(502, '{}').retryable, true)
+})
+
+test('契约：倍率解析支持 x 前缀与后缀两种写法', () => {
+  assert.equal(parseRate('x0.11'), 0.11)
+  assert.equal(parseRate('0.50x'), 0.5)
+  assert.equal(parseRate('x0'), 0)
+  assert.equal(parseRate('免费'), 0)
+  assert.equal(parseRate(undefined), undefined)
+})
+
+test('契约：免费判定覆盖 x0 / 0x / 免费', () => {
+  assert.equal(isFreeRate('x0'), true)
+  assert.equal(isFreeRate('0x'), true, "上游促销用 '0x'")
+  assert.equal(isFreeRate('免费'), true)
+  assert.equal(isFreeRate('x0.11'), false)
+  assert.equal(isFreeRate(undefined), false, '未声明不等于免费')
+})
+
+test('契约：凭据过期时间归一（秒/毫秒/ISO）', () => {
+  const now = Date.now()
+  assert.equal(expiresAtMs({ expires_at: String(Math.floor(now / 1000)) }), Math.floor(now / 1000) * 1000)
+  assert.equal(expiresAtMs({ expires_at: String(now + 1000) }), now + 1000)
+  assert.equal(expiresAtMs({ expires_at: new Date(now).toISOString() }), now)
+})
+
+test('契约：refreshable 与 nickname 的判定', () => {
+  assert.equal(isRefreshable({ refresh_token: 'x' }), true)
+  assert.equal(isRefreshable({ refresh_token: '' }), false)
+  assert.equal(isRefreshable({}), false)
+
+  // 没有 nickname 字段时从 JWT 兜底
+  const payload = Buffer.from(JSON.stringify({ nickname: 'JWT名' })).toString('base64url')
+  const fakeJwt = `h.${payload}.s`
+  assert.equal(nicknameOf({ access_token: fakeJwt }), 'JWT名')
+  assert.equal(jwtPayload(fakeJwt).nickname, 'JWT名')
+  assert.equal(jwtPayload('bad'), undefined, '坏 token 不抛')
+})

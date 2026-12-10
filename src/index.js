@@ -13,6 +13,10 @@ import { Pool } from './pool.js'
 import { createServer } from './server.js'
 import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
 import { ensureDefaultTenant } from './tenant.js'
+import { ComboStore } from './combo-store.js'
+import { registerProvider, listProviders } from './providers/registry.js'
+import { buddyProvider } from './providers/buddy.js'
+import { raccoonProvider } from './providers/raccoon.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -90,8 +94,18 @@ async function main() {
   const store = new Store(path.join(dataDir, 'accounts.json'))
   const pool = new Pool({ store, log })
 
+  // 注册渠道适配器。顺序无关，按 id 查找。
+  //
+  // 在这里集中注册（而不是各模块自己注册）的好处：启动日志能一次列出
+  // 当前支持的渠道，出问题时一眼看出"是不是某个渠道没加载"。
+  registerProvider(buddyProvider)
+  registerProvider(raccoonProvider)
+
   // 用量库。与账号池同目录，便于一起备份。
   const usageDb = openUsageDb(path.join(dataDir, 'usage.db'))
+
+  // 组合路由配置。与账号池同目录。
+  const comboStore = new ComboStore(path.join(dataDir, 'combos.json'))
 
   // 首次启动时用现有的 accessKey 建默认租户——已接入的调用方一行都不用改。
   const seeded = ensureDefaultTenant(usageDb, settings.accessKey)
@@ -99,7 +113,7 @@ async function main() {
     log('[tenant] 已用现有 accessKey 创建默认租户（旧 key 继续可用）')
   }
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, log })
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, log })
   primeKeys(settings)
   const address = await listen()
 
@@ -112,6 +126,7 @@ async function main() {
   log(`管理台 http://${address.address}:${address.port}/admin （需要 adminKey）`)
   log(`对外接口 <base>/v1/chat/completions （需要租户 key）`)
   log(`用量库 ${path.join(dataDir, 'usage.db')}，现有 ${stats.rows} 条记录`)
+  log(`已注册渠道：${listProviders().map(p => `${p.id}(${p.displayName})`).join(', ')}`)
 
   // 续期巡检：每 10 分钟挑**最临期**的账号提前续掉，避免请求路径上才发现要续。
   // 只续一个，是为了不让一次巡检把多个账号的 refresh_token 一起消耗掉

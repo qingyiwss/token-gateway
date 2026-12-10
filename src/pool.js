@@ -12,6 +12,7 @@
  */
 
 import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError, fetchCreditBalance } from './upstream.js'
+import { getProvider, hasProvider } from './providers/registry.js'
 
 /** token 剩余不足这么多就先续期，避免在请求中途过期。 */
 const REFRESH_AHEAD_MS = 10 * 60 * 1000
@@ -97,7 +98,12 @@ export class Pool {
 
     let value = null
     try {
-      value = await fetchCreditBalance(account.credential)
+      // 按账号归属的渠道查余额。未注册的渠道（降级插件后残留的账号）直接当查询失败，
+      // 不让它阻断选号。
+      const providerId = String(account.provider ?? 'buddy')
+      if (hasProvider(providerId)) {
+        value = await getProvider(providerId).fetchBalance(account.credential)
+      }
     } catch {
       value = null
     }
@@ -208,7 +214,7 @@ export class Pool {
    * @param exclude 已试过、本次请求内不该再选的账号 id
    * @returns {{ account, credential }} ；没有任何可用账号时返回 null
    */
-  async pick(model, exclude = new Set()) {
+  async pick(model, exclude = new Set(), providerFilter = null) {
     const state = await this.#store.read()
     const now = Date.now()
 
@@ -216,6 +222,8 @@ export class Pool {
       if (account.enabled === false) return false
       if (this.#inReloginCooldown(account, now)) return false
       if (exclude.has(account.id)) return false
+      // combo 要求「必须来自某个渠道」时按 provider 过滤
+      if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
       const resetAt = account.limits?.[model]
       if (resetAt !== undefined && Number(resetAt) > now) return false
       return true

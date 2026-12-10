@@ -22,13 +22,16 @@ import {
   resolveByKey, checkModelAllowed, checkQuota, listTenants, createTenant, getTenant,
   rotateKey, setTenantEnabled, updateTenant, deleteTenant, TenantError,
 } from './tenant.js'
+import { isComboModel, comboNameOf, planComboAttempts, validateCombo } from './combo.js'
+import { normalizeCombo } from './combo-store.js'
+import { getProvider, hasProvider, listProviders } from './providers/registry.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
 const LOGIN_TTL_MS = 5 * 60 * 1000
 
-export function createServer({ config, pool, store, usageDb, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -140,6 +143,129 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
 
   // ── 对外对话：选号 → 调上游 → 换号重试 → 透传 ──────────────
   //
+  /**
+   * 处理 combo 请求。
+   *
+   * 与普通请求的区别：普通请求的 model 是上游模型 ID；combo 的 model 是
+   * `combo/<name>`，网关展开成一串「渠道 + 真实模型」的尝试。
+   *
+   * 关键设计：
+   * - 每次尝试**按 provider 过滤账号**，所以「从 combo 里选了 sensenova」
+   *   不会落到一个 CodeBuddy 账号上
+   * - 消耗记在**真实使用的渠道与模型**上，不是记在 combo 名下——
+   *   否则用量页看不出钱花在哪
+   * - 全部失败才报错，且错误里说明试过哪些
+   */
+  async function handleComboChat(req, res, body, tenant, ctx) {
+    const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = ctx
+    const name = comboNameOf(model)
+
+    if (comboStore === null) {
+      track({ ok: false, status: 500, errorKind: 'combo_unavailable', model })
+      openAiError(res, 500, 'combo_unavailable', '组合路由未启用')
+      return
+    }
+
+    // 找组合定义
+    const state = await comboStore.read()
+    const combo = state.combos.find(c => c.name === name)
+    if (combo === undefined) {
+      track({ ok: false, status: 404, errorKind: 'combo_not_found', model })
+      openAiError(res, 404, 'combo_not_found',
+        `没有这个组合：${name}。用 /admin/api/combos 查看已有组合`)
+      return
+    }
+
+    // 租户白名单校验：combo 名也要在名单里，否则等于绕过白名单
+    if (!checkModelAllowed(tenant, model)) {
+      track({ ok: false, status: 403, errorKind: 'model_not_allowed', model })
+      openAiError(res, 403, 'model_not_allowed', `租户 ${tenant.id} 无权使用组合 ${model}`)
+      return
+    }
+
+    const plan = planComboAttempts(combo)
+    if (plan.length === 0) {
+      track({ ok: false, status: 503, errorKind: 'combo_empty', model })
+      openAiError(res, 503, 'combo_empty_from_upstream',
+        `组合 ${name} 没有可用成员（全部被禁用或配置不完整）`)
+      return
+    }
+
+    const attempted = []
+    let lastError = null
+
+    for (const step of plan) {
+      if (signal?.aborted) break
+
+      // 该渠道是否已注册
+      if (!hasProvider(step.provider)) {
+        attempted.push(`${step.provider}/${step.model}(渠道未注册)`)
+        continue
+      }
+
+      // 该渠道是否有可用账号
+      const picked = await pool.pick(step.model, new Set(), step.provider)
+      if (picked === null) {
+        attempted.push(`${step.provider}/${step.model}(无可用账号)`)
+        continue
+      }
+
+      const provider = getProvider(step.provider)
+      try {
+        const response = await provider.chat(picked.credential, body, {
+          signal,
+          timeoutMs: settings.upstreamTimeoutMs,
+        })
+        const outcome = await relay(response, res, wantsStream, step.model)
+        await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
+
+        log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
+        track({
+          ok: outcome.ok === true,
+          status: 200,
+          account: picked.account.nickname,
+          provider: step.provider,          // 记真实渠道
+          model: step.model,                // 记真实模型，不是 combo 名
+          promptTokens: outcome.promptTokens ?? 0,
+          completionTokens: outcome.completionTokens ?? 0,
+          cacheHitTokens: outcome.cacheHitTokens ?? 0,
+          credit: outcome.credit ?? 0,
+          errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+          quotaModel: outcome.quotaModel ?? null,
+          quotaPercent: outcome.quotaPercent ?? null,
+          quotaResetAt: outcome.quotaResetAt ?? null,
+        })
+        pool.release(picked.account.id)
+        return
+      } catch (error) {
+        pool.release(picked.account.id)
+        lastError = error
+        attempted.push(`${step.provider}/${step.model}(${error?.kind ?? 'error'})`)
+
+        // 按渠道自己的错误分类判断是否继续。分类逻辑在各 provider 里，
+        // 这里只看 retryable——不可重试的（如模板拦截）值得停下。
+        if (error?.retryable === false) break
+      }
+    }
+
+    // 全部失败
+    const limited = await pool.allLimitedFor((lastError?.modelHint) ?? '')
+    const status = limited !== null ? 429 : 502
+    track({
+      ok: false,
+      status,
+      errorKind: limited !== null ? 'rate_limited' : 'combo_exhausted',
+      model,
+    })
+    openAiError(
+      res,
+      status,
+      limited !== null ? 'rate_limit_error' : 'combo_exhausted',
+      `组合 ${name} 全部尝试失败：${attempted.join('; ')}` +
+        (lastError?.message === undefined ? '' : `。最后错误：${lastError.message}`),
+    )
+  }
+
   // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
   // 绝不因为某个模型限流就偷偷换成另一个**。换号是允许的（同一模型、不同账号），
   // 换模型不是——那会让调用方以为自己在用 A，实际在用 B，并破坏其可复现性。
@@ -162,9 +288,10 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
           rid: requestId,
           tenantId: tenant.id,
           client: clientName,
-          // 当前只有 buddy 一个渠道；二期接入后由账号的 provider 决定。
+          // combo 请求要在 fields 里指定真实渠道与真实模型，
+          // 否则用量页会把它们记成 combo 名，看不出钱花在哪。
           provider: fields.provider ?? 'buddy',
-          model: model || '(none)',
+          model: fields.model ?? (model || '(none)'),
           account: fields.account ?? '-',
           stream: body?.stream === true,
           ok: fields.ok === true,
@@ -252,6 +379,17 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
     const settings = await config.load()
     const wantsStream = body.stream === true
     const signal = abortSignalOf(req, res)
+
+    // ── combo 请求：展开成「渠道 + 模型」的尝试序列 ──────────────
+    //
+    // combo 用独立命名空间 `combo/xxx`，不覆盖普通模型 ID。
+    // 选了 combo 就等于声明「同意在这组成员里选一个」，因此这里的跨模型
+    // 切换是被允许的——它与「直接指定模型时绝不偷换」并不冲突。
+    if (isComboModel(model)) {
+      await handleComboChat(req, res, body, tenant, { model, clientName, requestId, startedAt, track, wantsStream, signal, settings })
+      return
+    }
+
     const tried = new Set()
     let lastError = null
 
@@ -860,6 +998,102 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
       })
       json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
       return
+    }
+
+    // ── 组合路由 ────────────────────────────────────────────
+    if (sub === '/combos' && method === 'GET') {
+      if (comboStore === null) {
+        json(res, 200, { combos: [], providers: [] })
+        return
+      }
+      const state = await comboStore.read()
+      json(res, 200, {
+        combos: state.combos,
+        // 顺带返回已注册渠道，前端配成员时用
+        providers: listProviders().map(p => ({ id: p.id, displayName: p.displayName })),
+      })
+      return
+    }
+
+    if (sub === '/combos' && method === 'POST') {
+      if (comboStore === null) {
+        json(res, 503, { error: '组合路由未启用' })
+        return
+      }
+      const body = await readJson(req)
+      if (body === null) {
+        json(res, 400, { error: '请求体不是合法 JSON' })
+        return
+      }
+      const errors = validateCombo(body)
+      if (errors.length > 0) {
+        json(res, 400, { error: errors.join('；'), errors })
+        return
+      }
+
+      const combo = normalizeCombo(body)
+      const state = await comboStore.read()
+      if (state.combos.some(c => c.name === combo.name)) {
+        json(res, 409, { error: `组合 ${combo.name} 已存在` })
+        return
+      }
+      await comboStore.mutate(s => ({ ...s, combos: [...s.combos, combo] }))
+      log(`[combo] 已创建 ${combo.name}（${combo.members.length} 个成员）`)
+      json(res, 201, { combo })
+      return
+    }
+
+    const comboMatch = /^\/combos\/([^/]+)$/.exec(sub)
+    if (comboMatch !== null) {
+      if (comboStore === null) {
+        json(res, 503, { error: '组合路由未启用' })
+        return
+      }
+      const name = decodeURIComponent(comboMatch[1])
+
+      if (method === 'GET') {
+        const state = await comboStore.read()
+        const combo = state.combos.find(c => c.name === name)
+        json(res, combo === undefined ? 404 : 200,
+          combo === undefined ? { error: '组合不存在' } : { combo })
+        return
+      }
+
+      if (method === 'PUT') {
+        const body = await readJson(req)
+        if (body === null) {
+          json(res, 400, { error: '请求体不是合法 JSON' })
+          return
+        }
+        const errors = validateCombo({ ...body, name })
+        if (errors.length > 0) {
+          json(res, 400, { error: errors.join('；'), errors })
+          return
+        }
+        const combo = normalizeCombo({ ...body, name })
+        const state = await comboStore.mutate(s => {
+          const idx = s.combos.findIndex(c => c.name === name)
+          if (idx === -1) return undefined
+          const next = [...s.combos]
+          next[idx] = combo
+          return { ...s, combos: next }
+        })
+        const found = state.combos.some(c => c.name === name)
+        json(res, found ? 200 : 404, found ? { combo } : { error: '组合不存在' })
+        return
+      }
+
+      if (method === 'DELETE') {
+        const before = (await comboStore.read()).combos.length
+        const state = await comboStore.mutate(s => {
+          const next = s.combos.filter(c => c.name !== name)
+          return next.length === s.combos.length ? undefined : { ...s, combos: next }
+        })
+        const deleted = state.combos.length < before
+        log(`[combo] ${deleted ? '已删除' : '删除失败'} ${name}`)
+        json(res, deleted ? 200 : 404, deleted ? { ok: true } : { error: '组合不存在' })
+        return
+      }
     }
 
     if (sub === '/usage/export' && method === 'GET') {
