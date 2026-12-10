@@ -42,6 +42,8 @@
  */
 
 import crypto from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
 /**
@@ -83,6 +85,120 @@ export const RACCOON_CLIENT = {
   /** 实测 UA 里的内核版本 */
   chrome: '146.0.7680.72',
   electron: '41.0.1',
+}
+
+/**
+ * 解析运行时要发的身份头。
+ *
+ * 取值的优先顺序（照 dsh-raccoon-connect 的做法，它比我们早踩过这条路）：
+ *
+ * 1. **环境变量覆盖** —— 换机器、便携版、不同安装路径时不用改代码
+ * 2. **读客户端真实文件** —— `desktop-device-identity.json` 里的 deviceId，
+ *    安装目录里的版本号
+ * 3. **本文件的常量** —— 抓包实测值，作为最后兜底
+ *
+ * 为什么要读真实 deviceId 而不是自己造：
+ * 上游可能校验 deviceId 与 token 的绑定关系。我此前按账号随机生成 UUID，
+ * 那是"看起来像一个设备"，但如果上游认的是"这个 token 属于这个设备"，
+ * 随机值会被拒。读真实的更安全。
+ *
+ * 环境变量：
+ *   RACCOON_CLIENT_PLATFORM / RACCOON_CLIENT_VERSION / RACCOON_CLIENT_DEVICE_ID
+ */
+export function resolveClientIdentity({ credential = null, env = process.env } = {}) {
+  const readEnv = (key) => {
+    const v = env[key]
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
+  }
+
+  const platform = readEnv('RACCOON_CLIENT_PLATFORM') ?? RACCOON_CLIENT.platform
+  let version = readEnv('RACCOON_CLIENT_VERSION')
+  let deviceId = readEnv('RACCOON_CLIENT_DEVICE_ID')
+
+  // 凭据里存的（登录时写入或人工配置）优先于磁盘探测
+  if (deviceId === undefined && typeof credential?.client_device_id === 'string' && credential.client_device_id !== '') {
+    deviceId = credential.client_device_id
+  }
+
+  const userDataDir = findUserDataDir(env)
+  if (userDataDir !== null) {
+    version ??= readInstalledVersion(userDataDir)
+    deviceId ??= readDeviceId(userDataDir)
+  }
+
+  return {
+    platform,
+    version: version ?? RACCOON_CLIENT.version,
+    deviceId,
+    userDataDir,
+  }
+}
+
+/** 客户端 user-data 目录。按平台惯例找，找到即用。 */
+function findUserDataDir(env) {
+  const home = env.USERPROFILE ?? env.HOME ?? ''
+  const candidates = []
+
+  if (process.platform === 'win32') {
+    const appData = env.APPDATA ?? (home === '' ? '' : `${home}\\AppData\\Roaming`)
+    if (appData !== '') candidates.push(`${appData}\\office-raccoon`)
+    // 客户端也可能把 user-data 放在家目录下的点目录里
+    if (home !== '') candidates.push(`${home}\\.office-raccoon\\user-data`)
+  } else if (process.platform === 'darwin') {
+    if (home !== '') candidates.push(`${home}/Library/Application Support/office-raccoon`)
+  } else {
+    const xdg = env.XDG_CONFIG_HOME ?? (home === '' ? '' : `${home}/.config`)
+    if (xdg !== '') candidates.push(`${xdg}/office-raccoon`)
+  }
+
+  for (const dir of candidates) {
+    if (dir !== '' && existsSync(dir)) return dir
+  }
+  return null
+}
+
+/** 读客户端自己的设备 ID 文件。 */
+function readDeviceId(userDataDir) {
+  try {
+    const text = readFileSync(path.join(userDataDir, 'desktop-device-identity.json'), 'utf8')
+    const parsed = JSON.parse(text)
+    const value = parsed?.clientDeviceId
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读客户端安装版本。
+ *
+ * Windows 上 Electron 的安装目录不记录在任何配置里，所以从客户端自己维护的
+ * 更新元数据里读。读不到就算了——版本号是可选头，**发错比不发更糟**。
+ */
+function readInstalledVersion(userDataDir) {
+  const candidates = [
+    path.join(userDataDir, 'update-install-attempt.json'),
+    path.join(userDataDir, '..', '..', 'version'),
+  ]
+
+  for (const candidate of candidates) {
+    try {
+      const text = readFileSync(candidate, 'utf8')
+      if (candidate.endsWith('.json')) {
+        const json = JSON.parse(text)
+        for (const key of ['version', 'appVersion', 'targetVersion']) {
+          const value = json?.[key]
+          if (typeof value === 'string' && /^\d+\.\d+\.\d+/.test(value)) return value
+        }
+      }
+      // 纯文本文件里可能就一行版本号
+      const match = /^\s*(\d+\.\d+\.\d+[^\s]*)\s*$/m.exec(text)
+      if (match !== null) return match[1]
+    } catch {
+      // 没有就试下一个；机器上没装客户端也正常
+    }
+  }
+  return undefined
 }
 
 export const RACCOON_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/${RACCOON_CLIENT.chrome} Electron/${RACCOON_CLIENT.electron} Safari/537.36`
@@ -158,25 +274,42 @@ export class RaccoonError extends Error {
  * ⚠️ Origin 是自定义协议 `raccoon-desktop://shell`，不是 https。
  * 这是 Electron 自定义 scheme 的典型特征，也是"我是官方客户端"最直接的证据。
  */
+/**
+ * 带鉴权的请求头。
+ *
+ * 字段与官方客户端实测一致（mitmproxy 抓包），并参照 dsh-raccoon-connect
+ * 的做法补了两点它验证过的东西：
+ *
+ * 1. `X-Raccoon-Language: zh` —— 影响上游返回的模型 description 语言。
+ *    我此前漏了这个头。
+ * 2. 身份头「有值才发」而不是发空串 —— 空 `X-Client-Device-ID` 与不发这个头
+ *    在上游看来是两种不同的陈述。设备 ID 现在优先读客户端真实文件。
+ *
+ * ⚠️ 关于 `Origin: raccoon-desktop://shell`：保留发送。
+ * 抓包确认客户端会发它；dsh-raccoon-connect 不发。两者我都验证过能通，
+ * 但它不发 Origin 时配合的是它自己的一套头，混用两套反而更可疑。
+ * 保持抓包实测的原样。
+ */
 function authHeaders(credential, { stream = false } = {}) {
+  const identity = resolveClientIdentity({ credential })
+
   const headers = {
     'Content-Type': 'application/json',
     Accept: stream ? 'text/event-stream' : 'application/json',
     Authorization: `Bearer ${credential.access_token}`,
-    'X-Client-Version': RACCOON_CLIENT.version,
-    'X-Client-Name': RACCOON_CLIENT.name,
-    'X-Client-Platform': RACCOON_CLIENT.platform,
-    'X-Client-Page': RACCOON_CLIENT.page,
-    // 个人账号为空串，但客户端总是发送该头
     'X-Org-Code': credential.office_identity ?? '',
+    'X-Raccoon-Language': 'zh',
+    'X-Client-Platform': identity.platform,
+    'X-Client-Version': identity.version,
+    'X-Client-Name': RACCOON_CLIENT.name,
+    'X-Client-Page': RACCOON_CLIENT.page,
     Origin: RACCOON_CLIENT.origin,
     'User-Agent': RACCOON_USER_AGENT_WIRE,
   }
 
-  // 有设备 ID 才发——客户端拿不到时省略这个头，不是发空串
-  const deviceId = credential.client_device_id ?? credential.device_id
-  if (typeof deviceId === 'string' && deviceId !== '') {
-    headers['X-Client-Device-ID'] = deviceId
+  // 有值才发——空串与"不发"在上游看来不同
+  if (identity.deviceId !== undefined) {
+    headers['X-Client-Device-ID'] = identity.deviceId
   }
 
   return headers
@@ -591,12 +724,14 @@ export async function raccoonPollLogin(code) {
   // 再查 user_info 拿昵称与数字 id。
   credential.user_id = jwtSubject(accessToken)
 
-  // ⚠️ 每个账号生成**独立**的设备 ID。
+  // 设备 ID 不再随机生成。
   //
-  // 客户端是「一台设备一个 ID」。但我们这里多个上游账号跑在同一台服务器上，
-  // 如果都报同一个 deviceId，上游很容易把它们关联成"同一台机器上的多个小号"——
-  // 这正是风控要找的模式。所以按账号派生：登录时生成一次，之后固定不变。
-  credential.client_device_id = crypto.randomUUID()
+  // 我此前按账号随机造 UUID，理由是"多账号共用同一 deviceId 会被关联"。
+  // 但 dsh-raccoon-connect 的做法是读客户端真实的 desktop-device-identity.json——
+  // 如果上游校验的是「这个 token 属于这个设备」，随机值会被判不匹配。
+  //
+  // 现在改为：由 resolveClientIdentity 按「环境变量 → 客户端真实文件」解析，
+  // 都拿不到时才不发这个头（而不是随便编一个）。
 
   try {
     const info = await raccoonFetchUserInfo(credential)
