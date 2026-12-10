@@ -146,12 +146,60 @@ export function isRefreshable(credential) {
   return typeof credential?.refresh_token === 'string' && credential.refresh_token.length > 0
 }
 
-/** 用 JWT 载荷兜底昵称，用于没人昵称时的展示。 */
+/**
+ * 账号的展示名：**手机号优先**。
+ *
+ * 之前昵称优先，结果同一批账号看起来毫无规律——中文昵称、英文昵称
+ * 和「138****0000」混在一起，认不出哪个号是哪个。手机号是唯一能对上真人的
+ * 标识，所以提到最前。
+ *
+ * 取值顺序：
+ * 1. `preferred_username` / `phone` —— 上游把手机号放这里（Keycloak 惯例）
+ * 2. `credential.nickname` —— 用户手改过的昵称，尊重它
+ * 3. `nickname` / `name` —— 上游给的真实昵称
+ *
+ * 手机号一律打码后展示：完整号码是个人信息，管理台只需要能区分账号。
+ */
 export function nicknameOf(credential) {
-  if (typeof credential?.nickname === 'string' && credential.nickname !== '') return credential.nickname
   const payload = jwtPayload(credential?.access_token)
-  const name = payload?.nickname ?? payload?.preferred_username ?? payload?.name
-  return typeof name === 'string' ? name : ''
+
+  const phone = phoneFromCredential(credential, payload)
+  if (phone !== '') return maskPhone(phone)
+
+  for (const candidate of [credential?.nickname, payload?.nickname, payload?.name]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  return ''
+}
+
+/**
+ * 从凭据或 JWT 里找手机号。只认中国大陆手机号形态——
+ * `preferred_username` 有时放邮箱，那种情况不能当手机号用。
+ */
+export function phoneFromCredential(credential, payload = jwtPayload(credential?.access_token)) {
+  const candidates = [
+    payload?.preferred_username,
+    payload?.phone_number,
+    credential?.phone,
+    credential?.mobile,
+    credential?.phone_number,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue
+    const trimmed = candidate.trim()
+    if (/^1[3-9]\d{9}$/.test(trimmed)) return trimmed
+    // 带国家码的也收下，去掉 +86 再判断一次
+    if (/^\+?861[3-9]\d{9}$/.test(trimmed)) return trimmed.replace(/^\+?86/, '')
+  }
+  return ''
+}
+
+/** 手机号打码：13800000000 → 138****0000。非手机号原样返回。 */
+export function maskPhone(value) {
+  if (typeof value !== 'string') return ''
+  const digits = value.trim()
+  if (!/^1[3-9]\d{9}$/.test(digits)) return digits
+  return `${digits.slice(0, 3)}****${digits.slice(-4)}`
 }
 
 /**
@@ -743,7 +791,11 @@ function buildCredential(tokenData, account) {
     if (!Number.isFinite(seconds)) return ''
     return String(issuedAtMs + seconds * 1000)
   }
-  const nicknameFromJwt = typeof payload?.nickname === 'string' ? payload.nickname : ''
+  // 手机号优先：与 nicknameOf 保持同一套规则
+  const phoneFromJwt = phoneFromCredential(null, payload)
+  const nicknameFromJwt = phoneFromJwt !== ''
+    ? maskPhone(phoneFromJwt)
+    : (typeof payload?.nickname === 'string' ? payload.nickname : '')
   return {
     access_token: accessToken,
     refresh_token: String(tokenData.refreshToken ?? ''),

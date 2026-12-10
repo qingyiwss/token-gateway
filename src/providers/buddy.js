@@ -22,6 +22,34 @@ import {
   USER_AGENT,
 } from '../upstream.js'
 
+import { nicknameOf, phoneFromCredential } from '../upstream.js'
+
+/**
+ * 取账号信息。展示名规则完全复用 upstream 的 nicknameOf —— 手机号优先。
+ *
+ * 这里不自己拼手机号，因为 buddy 的手机号还承担"判断有没有手机号"的职责：
+ * 没有手机号时要退回昵称，而那个判断只该有一份实现。
+ */
+async function fetchUserInfo(credential) {
+  const nickname = nicknameOf(credential)
+  const payload = (() => {
+    try {
+      const token = String(credential?.access_token ?? '')
+      if (token.split('.').length < 2) return null
+      return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
+    } catch {
+      return null
+    }
+  })()
+
+  return {
+    nickname,
+    phone: phoneFromCredential(credential, payload),
+    name: typeof payload?.nickname === 'string' ? payload.nickname : '',
+    userId: String(credential?.user_id ?? payload?.sub ?? ''),
+  }
+}
+
 export const buddyProvider = {
   id: 'buddy',
   displayName: 'CodeBuddy',
@@ -45,6 +73,17 @@ export const buddyProvider = {
 
   async fetchBalance(credential) {
     return fetchCreditBalance(credential)
+  },
+
+  /**
+   * 取账号信息，用于展示名。
+   *
+   * 只依赖 JWT 里已有的字段，不发额外请求——`preferred_username` 就是手机号，
+   * 而打码与优先级规则统一在 upstream 的 nicknameOf 里，避免两处各写一遍
+   * 然后分叉（展示名不一致比拿不到名字更难排查）。
+   */
+  async fetchUserInfo(credential) {
+    return fetchUserInfo(credential)
   },
 
   beginLogin() {
