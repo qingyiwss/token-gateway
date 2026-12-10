@@ -525,6 +525,7 @@
             <button id="btnRefreshAll">全局续期</button>
             <button id="btnFillNicknames">回填昵称</button>
             <button class="primary" id="btnDailyClaim">每日签到</button>
+            <button id="btnRaccoonClaim">补领商汤积分</button>
             <span class="muted" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
@@ -710,6 +711,7 @@
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
 
 <script src="/admin/vendor/qrcode.js"></script>
 <script>
@@ -1032,6 +1034,110 @@ function describeClaimResult(r) {
   if (r.kind === 'needs-login') return { tone: 'bad', text: '需重新登录' }
   if (r.kind === 'inactive') return { tone: 'off', text: '无资格' }
   return { tone: 'bad', text: r.message ? String(r.message).slice(0, 24) : '失败' }
+}
+
+// ── 商汤补领积分（跳转官网）─────────────────────────
+
+/**
+ * 补领商汤积分。
+ *
+ * ## 为什么不在这里嵌滑块
+ *
+ * 补领要过阿里云验证码，官方 SDK 的 `initAliyunCaptcha` 需要把滑块渲染进
+ * 页面元素并绑在一个触发按钮上。我试了 popup / embed、字符串选择器 / Element
+ * 实例、动态容器 / 常驻容器共四种组合：要么 SDK 报「element 参数不合法」，
+ * 要么容器尺寸正确但内容为空，且它内部抛的错误被自己的日志层吞掉，看不到原因。
+ *
+ * 这个按钮是**低频手动操作**（每天至多一次），为它跟一个文档不全的 SDK 死磕
+ * 不划算。改成跳转官方页面：那边本来就有可用且已通过的滑块，领完回来点一次
+ * 「确认已领取」让网关重读账单即可。
+ *
+ * 每日积分本身由服务端 0 点自动发、签到就够——这条路只在「当天想额外补领」时用。
+ */
+
+/** 商汤的积分页面。网页版登录后能直接看到余额与领取入口。 */
+const RACCOON_POINTS_PAGE = 'https://xiaohuanxiong.com/work/home'
+
+/**
+ * 打开商汤积分页，并提供一个「确认已领取」的动作。
+ *
+ * 不去猜用户领没领到——让网关重新读一次账单，用上游的事实说话。
+ */
+async function raccoonClaim() {
+  const status = await api('/claims/status').catch(() => null)
+  const raccoonAccounts = (status?.results || []).filter(r => r.provider === 'raccoon')
+
+  if (raccoonAccounts.length === 0) {
+    toast('没有启用中的商汤账号', 'bad')
+    return
+  }
+
+  const m = openModal(
+    '补领商汤积分',
+    '每天 0 点服务端会自动发放，签到就够保住它。「补领」只在今天想额外领一次时用——那一步需要阿里云滑块，所以在你自己的浏览器里完成。',
+  )
+
+  const accountList = raccoonAccounts
+    .map(a => `<div class="row" style="margin-bottom:6px">
+      <span class="mono" style="font-size:12.5px">${escapeHtml(a.nickname || a.id)}</span>
+    </div>`)
+    .join('')
+
+  m.body.innerHTML = `
+    <div style="margin-bottom:14px">
+      <div style="font-size:13px;margin-bottom:6px">涉及账号</div>
+      ${accountList}
+    </div>
+    <div style="background:#12151b;border:1px solid var(--line);border-radius:7px;padding:12px;font-size:12.5px;line-height:1.7">
+      <b>步骤</b><br>
+      1. 点下面的按钮打开商汤积分页（用同一个账号登录）<br>
+      2. 在那边点「领取积分」，拖动滑块完成<br>
+      3. 回来点「确认已领取」，网关会重读账单
+    </div>`
+
+  const open = document.createElement('a')
+  open.className = 'primary'
+  open.href = RACCOON_POINTS_PAGE
+  open.target = '_blank'
+  open.rel = 'noopener'
+  open.textContent = '打开商汤积分页 →'
+  open.style.cssText = 'display:inline-block;padding:7px 13px;border-radius:7px;text-decoration:none;background:var(--accent);color:#fff;font-size:13px'
+
+  const verify = document.createElement('button')
+  verify.textContent = '确认已领取'
+  verify.onclick = async () => {
+    verify.disabled = true
+    verify.textContent = '查询中…'
+    try {
+      // 用 prepare 判断今天还能不能领：拿到令牌 = 还没领
+      const results = []
+      for (const account of raccoonAccounts) {
+        const prepared = await api(`/claims/prepare/${encodeURIComponent(account.id)}`, { method: 'POST' })
+          .catch(() => ({ ok: false }))
+        results.push({ account, prepared })
+      }
+
+      const stillClaimable = results.filter(r => r.prepared.ok === true)
+      if (stillClaimable.length === 0) {
+        toast('上游显示今天已领取（或今日无额度）', 'ok')
+      } else {
+        const names = stillClaimable.map(r => r.account.nickname || r.account.id).join('、')
+        toast(`上游仍显示可领取：${names}。可能还没领成功`, 'bad')
+      }
+      await loadAccounts()
+    } catch (error) {
+      toast('查询失败：' + error.message, 'bad')
+    } finally {
+      verify.disabled = false
+      verify.textContent = '确认已领取'
+    }
+  }
+
+  const cancel = document.createElement('button')
+  cancel.textContent = '关闭'
+  cancel.onclick = m.close
+
+  m.footer.append(open, verify, cancel)
 }
 
 async function saveSchedule() {
@@ -2314,6 +2420,7 @@ $('btnFillNicknames').onclick = fillNicknames
 $('btnDailyClaim').onclick = dailyClaim
 $('btnSaveSchedule').onclick = saveSchedule
 $('btnRunSchedule').onclick = runScheduleNow
+$('btnRaccoonClaim').onclick = raccoonClaim
 
 // 添加账号流程的按钮
 $('btnStartLogin').onclick = beginLogin
