@@ -509,7 +509,8 @@
           <div class="row" style="margin-bottom:14px">
             <button id="btnRefreshAll">全局续期</button>
             <button id="btnFillNicknames">回填昵称</button>
-            <span class="muted" style="font-size:12px">逐个续期，每个之间留间隔，避免触发风控</span>
+            <button class="primary" id="btnDailyClaim">每日签到</button>
+            <span class="muted" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
         </section>
@@ -878,6 +879,73 @@ async function fillNicknames() {
   } finally {
     button.disabled = false
     button.textContent = '回填昵称'
+  }
+}
+
+/**
+ * 每日签到。
+ *
+ * 先查状态再领：全是「今日已领」时直接告诉用户，不发多余的领取请求。
+ * 只有 buddy 渠道能全自动——商汤需要阿里云滑块，接口会返回 supported:false。
+ */
+async function dailyClaim() {
+  const button = $('btnDailyClaim')
+  button.disabled = true
+  button.textContent = '查询中…'
+
+  try {
+    const status = await api('/claims/status')
+    const list = status.results || []
+    const claimable = list.filter(r => r.supported && r.claimable === true)
+    const unsupported = list.filter(r => r.supported === false)
+
+    if (list.length === 0) {
+      toast('没有启用中的账号', 'bad')
+      return
+    }
+
+    if (claimable.length === 0) {
+      // 今天都不用领，把状态说清楚就够了
+      const done = list.filter(r => r.todayCheckedIn === true).length
+      showResultModal('今日签到状态', list, (r) => {
+        if (r.supported === false) return r.reason || '该渠道需人工领取'
+        if (r.ok === false) return r.reason || '查询失败'
+        if (r.todayCheckedIn) return `已领（连续 ${r.streakDays} 天）`
+        return '当前不可领取'
+      })
+      toast(done > 0 ? `${done} 个账号今天已领过` : '当前没有可领取的账号', 'ok')
+      return
+    }
+
+    // 有可领的，执行
+    button.textContent = `领取中（${claimable.length} 个）…`
+    const result = await api('/claims/run', { method: 'POST' })
+    const results = result.results || []
+
+    showResultModal('签到结果', results, (r) => {
+      if (r.kind === 'claimed') {
+        const bonus = r.isStreakDay ? '（连签奖励）' : ''
+        return `+${r.credit} credit · 连续 ${r.streakDays} 天${bonus}`
+      }
+      if (r.kind === 'already-claimed') return '今天已领过'
+      if (r.kind === 'inactive') return '当前无资格'
+      return r.message || '失败'
+    })
+
+    if (result.claimedCount > 0) {
+      toast(`已领取 ${result.totalCredit} credit`, 'ok')
+      await loadAccounts()   // 余额变了，刷新列表
+    } else {
+      toast('没有领到新的 credit', 'ok')
+    }
+    if (unsupported.length > 0) {
+      toast(`${unsupported.length} 个账号所在渠道需人工领取`, 'ok')
+    }
+  } catch (error) {
+    toast('签到失败：' + error.message, 'bad')
+  } finally {
+    button.disabled = false
+    button.textContent = '每日签到'
   }
 }
 
@@ -2058,6 +2126,7 @@ function showComboForm(existing) {
 $('btnNewCombo').onclick = () => showComboForm(null)
 $('btnRefreshAll').onclick = refreshAllAccounts
 $('btnFillNicknames').onclick = fillNicknames
+$('btnDailyClaim').onclick = dailyClaim
 
 // 添加账号流程的按钮
 $('btnStartLogin').onclick = beginLogin
