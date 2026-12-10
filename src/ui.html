@@ -607,7 +607,7 @@
           </div>
 
           <div class="row" style="margin-bottom:12px">
-            <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微群机器人 Webhook 地址…"
+            <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微消息推送 Webhook 地址…"
               autocomplete="off" spellcheck="false" aria-label="企业微信 Webhook 地址"
               style="flex:1;min-width:280px">
             <button id="btnSaveWecom" class="primary">保存</button>
@@ -622,12 +622,12 @@
               <ol class="guide-steps">
                 <li>
                   <b>建一个群</b><br>
-                  在企业微信里新建群聊，建议叫「网关告警」之类的名字，只放这个机器人——
-                  熔断告警和日常聊天混在一起容易被忽略。
+                  在企业微信里新建群聊，建议叫「网关告警」之类的名字，只用来收这类消息——
+                  告警和日常聊天混在一起容易被忽略。
                 </li>
                 <li>
-                  <b>添加群机器人</b><br>
-                  打开这个群 → 右上角 <code>⋯</code> → <b>群机器人</b> → <b>添加机器人</b> →
+                  <b>添加消息推送</b><br>
+                  打开这个群 → 右上角 <code>⋯</code> → <b>消息推送</b> → <b>添加</b> →
                   起个名字（如「Token Gateway」）→ 确认。
                 </li>
                 <li>
@@ -652,10 +652,10 @@
               <div class="guide-note">
                 <b>收不到消息时依次检查</b>
                 <ul style="margin:6px 0 0;padding-left:18px">
-                  <li>机器人是否还在群里（被移出就失效）</li>
+                  <li>这条消息推送是否还在群里（被删除就失效）</li>
                   <li>地址是否完整（少一个字符都不行，注意别漏掉 <code>?key=</code>）</li>
                   <li>服务器能否访问 <code>qyapi.weixin.qq.com</code>（在容器里 <code>curl</code> 一下）</li>
-                  <li>企微群是否设置了「机器人消息免打扰」</li>
+                  <li>企微群是否对该推送设置了「消息免打扰」</li>
                 </ul>
               </div>
 
@@ -1089,7 +1089,7 @@ async function loadNotifySettings() {
       $('wecomUrl').placeholder = '已配置，粘贴新地址可替换…'
     } else {
       status.innerHTML = '<span class="tag off">未配置</span> 熔断与待领取通知不会推送'
-      $('wecomUrl').placeholder = '粘贴企微群机器人 Webhook 地址…'
+      $('wecomUrl').placeholder = '粘贴企微消息推送 Webhook 地址…'
     }
   } catch (error) {
     $('wecomStatus').textContent = '读取失败：' + error.message

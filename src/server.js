@@ -1387,7 +1387,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       log(`[notify] 测试推送${ok ? '成功' : '失败'}`)
       json(res, ok ? 200 : 502, ok
         ? { ok: true }
-        : { error: '推送失败。检查 webhook 地址是否有效、机器人是否被移出群' })
+        : { error: '推送失败。检查 webhook 地址是否有效、该消息推送是否还在群里' })
       return
     }
 

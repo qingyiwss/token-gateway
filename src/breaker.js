@@ -203,7 +203,7 @@ export class ChannelStore {
 }
 
 /**
- * 推送到企业微信机器人。
+ * 推送到企业微信「消息推送」。
  *
  * 未配置 webhookUrl 时直接返回 false，不报错——推送是可选的。
  * 用 markdown 消息类型，内容包含渠道、原因、时刻。
