@@ -104,8 +104,17 @@
 
     <section id="loginSection" class="hidden section-login" style="display:none">
       <h2>登录新账号</h2>
+      <div class="row" style="margin-bottom:10px">
+        <label class="muted">渠道
+          <select id="loginProvider">
+            <option value="buddy">CodeBuddy</option>
+            <option value="raccoon">Raccoon (商汤)</option>
+          </select>
+        </label>
+        <span class="muted" id="loginHint" style="font-size:12px"></span>
+      </div>
       <p class="muted" style="margin-top:0">
-        点开下面的链接登录（密码与验证码在企鹅官方页面填写，本服务接触不到）。登录完成后这里会自动收下账号。
+        点开下面的链接登录，本服务接触不到你的密码——它只接收最终的凭据。
       </p>
       <div class="login-box">
         <div class="row">
@@ -427,15 +436,38 @@ async function loadModels() {
 }
 
 // ── 登录流程 ────────────────────────────────────────────
+/**
+ * 每个渠道的登录形态不同，按钮文案与提示要对得上，否则用户不知道
+ * "打开链接"之后该做什么：
+ * - buddy：浏览器里完成 OAuth 登录
+ * - raccoon：用手机扫码确认
+ */
+const LOGIN_GUIDE = {
+  buddy: { link: '打开企鹅登录页 →', hint: '在打开的页面里完成登录' },
+  raccoon: { link: '打开二维码 →', hint: '用手机扫码确认' },
+}
+
+$('loginProvider').onchange = () => {
+  const guide = LOGIN_GUIDE[$('loginProvider').value]
+  $('loginHint').textContent = guide ? guide.hint : ''
+}
+
 $('btnLogin').onclick = async () => {
+  const provider = $('loginProvider').value
   try {
-    const payload = await api('/login/start', { method: 'POST' })
+    // 必须带 provider：各渠道登录流程完全不同，
+    // 早先这里不传，于是永远走 CodeBuddy 的 OAuth 流程。
+    const payload = await api('/login/start', {
+      method: 'POST',
+      body: JSON.stringify({ provider }),
+    })
+    const guide = LOGIN_GUIDE[payload.provider] ?? LOGIN_GUIDE.buddy
     $('loginSection').style.display = ''
     $('loginLink').href = payload.authUrl
-    $('loginLink').textContent = '打开企鹅登录页 →'
+    $('loginLink').textContent = guide.link
     window.open(payload.authUrl, '_blank', 'noopener')
     startPolling(payload.state, payload.expiresInMs)
-    toast('已打开登录页，登录完成后自动收下账号', 'ok')
+    toast(guide.hint + '，完成后自动收下账号', 'ok')
   } catch (error) {
     toast('发起登录失败：' + error.message, 'bad')
   }
@@ -1020,6 +1052,7 @@ function showComboForm(existing) {
 }
 
 $('btnNewCombo').onclick = () => showComboForm(null)
+$('loginHint').textContent = LOGIN_GUIDE.buddy.hint
 $('btnRefreshTenants').onclick = () => loadTenants()
 
 // ── 用量 ────────────────────────────────────────────────

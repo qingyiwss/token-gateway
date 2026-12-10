@@ -124,8 +124,11 @@ export class Store {
   }
 }
 /** 账号 id：昵称/时间不稳定，用 provider + 随机串即可，只要在本池内唯一。 */
-export function newAccountId() {
-  return `buddy-${crypto.randomBytes(4).toString('hex')}`
+export function newAccountId(provider = 'buddy') {
+  // 前缀用渠道名，这样在 accounts.json 里一眼能看出账号类型；
+  // 加随机串保证同渠道内唯一。
+  const prefix = String(provider).replace(/[^a-z0-9]/gi, '').slice(0, 12) || 'acc'
+  return `${prefix}-${crypto.randomBytes(4).toString('hex')}`
 }
 
 /**
@@ -135,11 +138,12 @@ export function newAccountId() {
  * 拆成「凭据文件 + 索引文件」只增加不一致的机会，不带来隔离收益
  * （两者都会落同一块磁盘、同一个 root）。
  */
-export function toAccountEntry(credential, { nickname, enabled = true } = {}) {
+export function toAccountEntry(credential, { nickname, enabled = true, provider = 'buddy' } = {}) {
   const now = Date.now()
   return {
-    id: newAccountId(),
-    provider: 'buddy',
+    id: newAccountId(provider),
+    // 渠道归属决定这个账号走哪个适配器。默认 buddy 保持旧调用方无需改动。
+    provider: String(provider),
     nickname: String(nickname ?? credential?.nickname ?? '') || '未命名账号',
     enabled,
     createdAt: now,

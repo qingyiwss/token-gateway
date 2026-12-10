@@ -11,7 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { keyEquals } from './config.js'
-import { chat, beginLogin, pollLogin, isFreeRate, UpstreamError, expiresAtMs, isRefreshable } from './upstream.js'
+import { UpstreamError } from './upstream.js'
 import { toAccountEntry, newAccountId } from './store.js'
 import {
   recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, maybePrune,
@@ -413,8 +413,20 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       if (picked === null) break
       tried.add(picked.account.id)
 
+      // 按这个账号实际归属的渠道发请求。
+      // 之前这里硬编码走 buddy，导致商汤账号会用 CodeBuddy 的协议去调——
+      // 必然失败，且错误信息看不出原因。
+      const accountProviderId = String(picked.account.provider ?? 'buddy')
+      if (!hasProvider(accountProviderId)) {
+        lastError = new Error(`账号 ${picked.account.nickname} 的渠道 ${accountProviderId} 未注册`)
+        tried.add(picked.account.id)
+        pool.release(picked.account.id)
+        continue
+      }
+      const accountProvider = getProvider(accountProviderId)
+
       try {
-        const response = await chat(picked.credential, body, {
+        const response = await accountProvider.chat(picked.credential, body, {
           signal,
           timeoutMs: settings.upstreamTimeoutMs,
         })
@@ -431,7 +443,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           ok: outcome.ok === true,
           status: 200,
           account: picked.account.nickname,
-          provider: 'buddy',
+          provider: accountProviderId,
           promptTokens: outcome.promptTokens ?? 0,
           completionTokens: outcome.completionTokens ?? 0,
           cacheHitTokens: outcome.cacheHitTokens ?? 0,
@@ -444,7 +456,9 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         return
       } catch (error) {
         lastError = error
-        if (!(error instanceof UpstreamError) || !error.retryable) break
+        // 各渠道的错误类型不同（buddy 的 UpstreamError / raccoon 的 RaccoonError），
+        // 不能只认一种。统一看 retryable 这个契约字段。
+        if (error?.retryable !== true) break
         if (error.kind === 'rate_limited') {
           await pool.reportLimited(picked.account.id, model, error.resetAtMs)
           log(`[chat] 账号 ${picked.account.nickname} 对 ${model} 限流，换号重试`)
@@ -725,7 +739,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         // 应该**更新**已有条目，而不是再加一条。否则同一账号在池里出现两次，
         // pick() 会把它当成两个独立账号交替使用，等于对上游把并发翻倍；
         // 重新登录一个已 needsRelogin 的账号也会留下永久死条目。
-        const identity = identityOf(credential)
+        const identity = identityOf(credential, providerId)
         const existing = await pool.findByIdentity(identity)
         if (existing !== null) {
           await pool.replaceCredential(existing.id, credential)
@@ -800,14 +814,29 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     }
 
     if (sub === '/login/start' && method === 'POST') {
+      // 登录要指定渠道：每个渠道的登录流程完全不同（buddy 是 OAuth 回调，
+      // raccoon 是自生成二维码）。默认 buddy 保持旧调用方无需改动。
+      const body = await readJson(req)
+      const providerId = String(body?.provider ?? 'buddy')
+
+      if (!hasProvider(providerId)) {
+        json(res, 400, {
+          error: `不支持的渠道：${providerId}`,
+          providers: listProviders().map(p => ({ id: p.id, displayName: p.displayName })),
+        })
+        return
+      }
+
       try {
-        const { state, authUrl } = await beginLogin()
-        loginSessions.set(state, { at: Date.now(), done: false })
-        // 顺手清理过期会话，避免 Map 无限长。
+        const provider = getProvider(providerId)
+        const { state, authUrl } = await provider.beginLogin()
+        // 会话里记住渠道——轮询时要用同一个适配器去问结果，
+        // 否则拿 raccoon 的 code 去问 buddy 会一直是 pending。
+        loginSessions.set(state, { at: Date.now(), done: false, provider: providerId })
         for (const [key, value] of loginSessions) {
           if (Date.now() - value.at > LOGIN_TTL_MS) loginSessions.delete(key)
         }
-        json(res, 200, { state, authUrl, expiresInMs: LOGIN_TTL_MS })
+        json(res, 200, { state, authUrl, provider: providerId, expiresInMs: LOGIN_TTL_MS })
       } catch (error) {
         json(res, 502, { error: String(error?.message ?? error) })
       }
@@ -827,12 +856,24 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         return
       }
       try {
-        const credential = await pollLogin(state)
+        // 用发起时记录的渠道去轮询，而不是硬编码某个适配器。
+        const providerId = session.provider ?? 'buddy'
+        if (!hasProvider(providerId)) {
+          loginSessions.delete(state)
+          json(res, 400, { error: `登录会话对应的渠道 ${providerId} 已不可用` })
+          return
+        }
+        const provider = getProvider(providerId)
+        const credential = await provider.pollLogin(state)
         if (credential === null) {
           json(res, 200, { done: false })
           return
         }
-        const entry = toAccountEntry(credential, { nickname: credential.nickname })
+        // 账号要记到对应渠道上，否则会全部变成 buddy 号
+        const entry = toAccountEntry(credential, {
+          nickname: credential.nickname,
+          provider: providerId,
+        })
         // 与导入路径同一去重规则：重新登录一个已有的上游账号应更新原条目。
         const identity = identityOf(credential)
         const existing = await pool.findByIdentity(identity)
@@ -1242,11 +1283,17 @@ function bearerOf(req) {
 }
 
 /** 上游账号身份：优先 user_id（登录时下发），缺失时退到 access_token。 */
-function identityOf(credential) {
+/**
+ * 上游账号身份。
+ *
+ * ⚠️ 必须带渠道前缀：buddy 的 user_id 与 raccoon 的 user_id 是两套命名空间，
+ * 不加前缀会把两个不同渠道的同名账号误判成同一个，导致登录时覆盖掉另一个。
+ */
+function identityOf(credential, provider = 'buddy') {
   const userId = typeof credential?.user_id === 'string' ? credential.user_id.trim() : ''
-  if (userId !== '') return `uid:${userId}`
+  if (userId !== '') return `${provider}|uid:${userId}`
   const token = typeof credential?.access_token === 'string' ? credential.access_token : ''
-  return token === '' ? '' : `tok:${token}`
+  return token === '' ? '' : `${provider}|tok:${token}`
 }
 
 function corsHeaders() {
