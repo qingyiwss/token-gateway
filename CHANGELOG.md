@@ -7,6 +7,58 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-10
+
+每日积分与通知的一轮补全：codebuddy 可定时自动领取，商汤因为上游改成手动
+领取而改为如实报状态；企业微信通知在管理台就能配好。
+
+### Added / 新增
+
+- 每日签到：codebuddy 账号自动领取积分，可在管理台设定时任务每天定点执行
+  · Daily check-in: codebuddy credits are claimed automatically, on a schedule
+  you set in the console
+- 企业微信通知：在管理台直接配置 webhook，接入步骤写在页面里，可发送测试消息
+  · WeCom notifications configured from the console, with setup steps inline
+  and a test button
+- 商汤模型目录改读上游真实接口，可见模型由 4 个增至 8 个，并带出上下文窗口、
+  输出上限与计费倍率 · Raccoon model catalogue is read from the upstream,
+  growing the visible set from 4 to 8 with context windows and rates
+- 商汤积分待领取时在账号页提示，并推送到企业微信
+  · Pending Raccoon points are surfaced on the accounts page and pushed to WeCom
+
+### Changed / 变更
+
+- 商汤补领积分改为跳转官网完成，不再内嵌验证码
+  · Raccoon top-up hands off to the official page instead of embedding the captcha
+- 商汤设备 ID 改为读取客户端真实文件，并支持环境变量覆盖
+  · Raccoon device id is read from the client's own files, with environment overrides
+
+### Fixed / 修复
+
+- 商汤改为手动领取后，定时任务不再假装签到，改为如实报告领取状态
+  · After the upstream moved to manual claiming, the scheduler reports the real
+  status instead of pretending to sign in
+- 商汤账单里时间字段不合法时，签到流程不再整体崩溃
+  · An unparseable timestamp in the Raccoon ledger no longer takes down the
+  whole check-in
+
+### Security / 安全
+
+- 企业微信 webhook 地址只保存不回显，并在保存前校验域名，避免被用来向任意
+  地址发起请求 · The WeCom webhook is stored but never echoed back, and is
+  validated against the official domain before saving
+
+### 升级说明 / Upgrade notes
+
+商汤的每日积分已改为**手动领取**（上游 2026-12-09 公告）。本版本不再尝试
+自动领取，而是检查状态并在未领时提醒——领取本身需要在浏览器里完成。
+
+Raccoon daily points are now claimed manually (upstream notice, 2026-12-09).
+This release no longer attempts to claim automatically; it reports status and
+reminds you instead.
+
+---
+
 ## [1.5.1] - 2026-12-10
 
 商汤渠道的客户端指纹改为按真实抓包取值，并修复商汤模型被派到错误渠道。
