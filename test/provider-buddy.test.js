@@ -145,3 +145,76 @@ test('契约：refreshable 与 nickname 的判定', () => {
   assert.equal(jwtPayload(fakeJwt).nickname, 'JWT名')
   assert.equal(jwtPayload('bad'), undefined, '坏 token 不抛')
 })
+
+
+// ── 渠道注册表 ──────────────────────────────────────────────
+
+test('契约：注册表拒绝缺少方法的渠道', async () => {
+  const { registerProvider, __clearProviders, listProviders } = await import('../src/providers/registry.js')
+  __clearProviders()
+  assert.throws(
+    () => registerProvider({ id: 'x' }),
+    /缺少方法/,
+    '残缺的适配器必须在注册时就拒绝，不能等到请求时才炸',
+  )
+  assert.equal(listProviders().length, 0)
+  __clearProviders()
+})
+
+test('契约：取未知渠道时抛错而不是返回 undefined', async () => {
+  const { getProvider, __clearProviders } = await import('../src/providers/registry.js')
+  __clearProviders()
+  assert.throws(() => getProvider('nope'), /未知渠道/)
+  __clearProviders()
+})
+
+test('契约：raccoon 适配器实现了全部必需方法', async () => {
+  const { raccoonProvider } = await import('../src/providers/raccoon.js')
+  for (const method of ['chat', 'fetchModels', 'fetchBalance', 'beginLogin', 'pollLogin', 'refreshCredential', 'classifyError']) {
+    assert.equal(typeof raccoonProvider[method], 'function', `raccoon 缺少 ${method}`)
+  }
+  assert.equal(raccoonProvider.id, 'raccoon')
+})
+
+test('契约：raccoon 错误分类（402 换号 / 400 不换号）', async () => {
+  const { classifyRaccoonError } = await import('../src/providers/raccoon.js')
+
+  // 积分不足 → 可换号
+  const quota = classifyRaccoonError(402, JSON.stringify({ code: 100005, message: '积分不足' }))
+  assert.equal(quota.kind, 'rate_limited')
+  assert.equal(quota.retryable, true)
+  assert.ok(quota.resetAtMs > Date.now(), '没有精确重置时刻时要给未来的兜底值')
+
+  // 模型不支持 → 不换号（换号也没用，是模型 ID 错了）
+  const badModel = classifyRaccoonError(400, JSON.stringify({ error: { code: 100004, message: 'param model unsupport' } }))
+  assert.equal(badModel.retryable, false)
+
+  // 风控封号 → 必须可换号，且要给冷却时刻，否则会反复撞同一个号
+  const risk = classifyRaccoonError(429, JSON.stringify({ error: { code: 200109, message: '检测到异常调用或非官方客户端访问' } }))
+  assert.equal(risk.kind, 'rate_limited')
+  assert.equal(risk.retryable, true)
+  assert.ok(risk.resetAtMs > Date.now() + 3600_000, '风控要给小时级的冷却，不是秒级')
+
+  // 普通 429 也要可换号
+  const plain429 = classifyRaccoonError(429, '{}')
+  assert.equal(plain429.retryable, true)
+})
+
+test('契约：raccoon 手机号加密能被自己解密回来', async () => {
+  const { encryptRaccoonPhone } = await import('../src/providers/raccoon.js')
+  const crypto = await import('node:crypto')
+
+  const phone = '13900000000'
+  const encoded = encryptRaccoonPhone(phone)
+  // 上游用的是不带 padding 的 base64
+  assert.equal(encoded.includes('='), false, '不能带 = 填充')
+
+  const raw = Buffer.from(encoded, 'base64')
+  assert.equal(raw.length, 27, '16 字节 IV + 11 位手机号')
+
+  const key = Buffer.from('senseraccoon2023', 'utf8')
+  const d = crypto.createDecipheriv('aes-128-cfb', key, raw.subarray(0, 16))
+  d.setAutoPadding(false)
+  const plain = Buffer.concat([d.update(raw.subarray(16)), d.final()]).toString('utf8')
+  assert.equal(plain, phone, '加密必须可逆，且密钥与上游一致')
+})

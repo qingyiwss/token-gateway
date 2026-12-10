@@ -235,6 +235,9 @@
   .tag.bad { color: var(--bad); border-color: #4a1d1d; background: #241012; }
   .tag.info { color: var(--accent); border-color: var(--accent-dim); background: #101a2e; }
 
+  a { color: var(--accent); }
+  a.subtle-link { color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
+  a.subtle-link:hover { color: var(--text); }
   .muted { color: var(--muted); }
   .empty { color: var(--muted); padding: 22px 0; text-align: center; font-size: 13px; }
   .empty a { color: var(--accent); }
@@ -312,14 +315,67 @@
   .modal-body { flex: 1; overflow: auto; min-height: 0; }
   .modal-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 
-  /* ── 登录区 ─────────────────────────────────────────────── */
-  .login-box {
-    border: 1px dashed var(--line-strong);
-    border-radius: var(--radius-sm);
-    padding: 14px;
-    margin-top: 12px;
-    background: #12151b;
+  /* ── 添加账号流程 ───────────────────────────────────────── */
+  .step-label {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    margin-bottom: 13px;
   }
+  .step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 21px;
+    height: 21px;
+    border-radius: 50%;
+    background: var(--panel-3);
+    border: 1px solid var(--line-strong);
+    font-size: 11.5px;
+    color: var(--muted);
+    flex: 0 0 auto;
+  }
+
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 10px;
+  }
+  .provider-card {
+    text-align: left;
+    padding: 13px 15px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    font: inherit;
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color .12s ease, background .12s ease;
+  }
+  .provider-card:hover { border-color: var(--line-strong); background: var(--panel-3); }
+  .provider-card[aria-checked="true"] {
+    border-color: var(--accent);
+    background: #101a2e;
+  }
+  .provider-card b { display: block; font-size: 13.5px; margin-bottom: 3px; }
+  .provider-card span { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+
+  .login-progress {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .login-qr {
+    flex: 0 0 auto;
+    padding: 10px;
+    background: #fff;
+    border-radius: var(--radius-sm);
+    line-height: 0;
+  }
+  .login-qr:empty { display: none; }
 
   /* ── 移动端：侧边栏折叠到顶部 ───────────────────────────── */
   @media (max-width: 720px) {
@@ -344,8 +400,8 @@
     </div>
 
     <nav class="nav" id="nav" aria-label="主导航">
-      <button data-view="overview" aria-current="page">概览</button>
-      <button data-view="accounts">账号 <span class="count" id="navAccounts"></span></button>
+      <button data-view="accounts" aria-current="page">账号 <span class="count" id="navAccounts"></span></button>
+      <button data-view="login">添加账号</button>
       <button data-view="tenants">租户 <span class="count" id="navTenants"></span></button>
       <button data-view="combos">组合路由 <span class="count" id="navCombos"></span></button>
       <button data-view="usage">用量</button>
@@ -354,8 +410,9 @@
     </nav>
 
     <div class="sidebar-foot">
+      <button id="btnRefresh">刷新数据</button>
       <button id="btnStop">停用服务</button>
-      <button class="primary" id="btnLogin">登录新账号</button>
+      <button class="primary" id="btnLogin">添加账号</button>
     </div>
   </aside>
 
@@ -383,25 +440,60 @@
 
     <div id="panel" hidden>
 
-      <!-- 概览 -->
-      <div class="view" id="view-overview">
+      <!-- 账号（含概览指标）-->
+      <div class="view" id="view-accounts">
         <div class="view-head">
-          <h2>概览</h2>
-          <p>服务状态与账号健康度</p>
+          <h2>账号</h2>
+          <p>服务概览与每个账号的余额、今日消耗、限流状态。余额查询有 60 秒缓存。</p>
         </div>
         <section class="panel">
-          <div class="kpi" id="kpi"></div>
+          <div class="kpi" id="kpi" style="margin-bottom:16px"></div>
+          <div id="accounts"><div class="empty">加载中…</div></div>
         </section>
       </div>
 
-      <!-- 账号 -->
-      <div class="view" id="view-accounts" hidden>
+      <!-- 添加账号 -->
+      <div class="view" id="view-login" hidden>
         <div class="view-head">
-          <h2>账号</h2>
-          <p>每个账号的余额、今日消耗与限流状态。余额查询有 60 秒缓存。</p>
+          <h2>添加账号</h2>
+          <p>选一个渠道，按提示完成登录。本服务接触不到你的密码，只接收最终的凭据。</p>
         </div>
+
+        <!-- 步骤一：选渠道 -->
         <section class="panel">
-          <div id="accounts"><div class="empty">加载中…</div></div>
+          <div class="step-label"><span class="step-num">1</span>选择渠道</div>
+          <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="登录渠道"></div>
+        </section>
+
+        <!-- 步骤二：登录 -->
+        <section class="panel" id="loginStep" hidden>
+          <div class="step-label"><span class="step-num">2</span><span id="loginStepTitle">登录</span></div>
+
+          <div id="loginIdle">
+            <p class="muted" style="margin:0 0 14px;font-size:13px" id="loginExplanation"></p>
+            <button class="primary" id="btnStartLogin">开始登录</button>
+          </div>
+
+          <div id="loginPending" hidden>
+            <div class="login-progress">
+              <div id="loginQr" class="login-qr"></div>
+              <div style="flex:1;min-width:180px">
+                <span id="loginStatus" class="tag info" role="status" aria-live="polite">等待中…</span>
+                <p class="muted" style="margin:10px 0 0;font-size:12.5px" id="loginPendingHint"></p>
+                <a id="loginLink" href="#" target="_blank" rel="noopener"
+                   class="subtle-link" style="font-size:12px;display:inline-block;margin-top:10px">或在新窗口打开 →</a>
+              </div>
+            </div>
+            <button id="btnCancelLogin" style="margin-top:14px">取消</button>
+          </div>
+
+          <div id="loginDone" hidden>
+            <div class="tag ok" style="font-size:13px;padding:6px 12px">登录成功，账号已添加</div>
+            <div class="row" style="margin-top:14px">
+              <button class="primary" id="btnLoginAgain">再添加一个</button>
+              <button id="btnGoAccounts">查看账号列表</button>
+            </div>
+          </div>
         </section>
       </div>
 
@@ -505,31 +597,7 @@
             <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap;line-height:1.7"></pre></td></tr>
           </table>
         </section>
-        <section class="panel">
-          <div class="view-head" style="margin-bottom:10px">
-            <h2 style="font-size:14px">登录新账号</h2>
-          </div>
-          <div class="row" style="margin-bottom:10px">
-            <label class="muted" style="font-size:12.5px">
-              渠道
-              <select id="loginProvider" aria-label="登录渠道" style="width:auto;margin-left:6px">
-                <option value="buddy">CodeBuddy</option>
-                <option value="raccoon">Raccoon (商汤)</option>
-              </select>
-            </label>
-            <span class="muted" id="loginHint" style="font-size:12px"></span>
-          </div>
-          <p class="muted" style="margin:0;font-size:12.5px">
-            点开下面的链接登录，本服务接触不到你的密码——它只接收最终的凭据。
-          </p>
-          <div class="login-box" id="loginSection" hidden>
-            <div class="row">
-              <a id="loginLink" href="#" target="_blank" rel="noopener">打开登录页 →</a>
-              <span class="spacer"></span>
-              <span id="loginStatus" class="muted" aria-live="polite">等待中…</span>
-            </div>
-          </div>
-        </section>
+
       </div>
 
     </div>
@@ -538,15 +606,15 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script>
+<script src="/admin/vendor/qrcode.js"></script>
 <script>
 const $ = id => document.getElementById(id)
 // ── 视图切换 ────────────────────────────────────────────
 // 用 hash 记录当前视图，刷新后停在原处。
-const VIEWS = ['overview', 'accounts', 'tenants', 'combos', 'usage', 'models', 'access']
+const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'models', 'access']
 
 function showView(name, { focus = false } = {}) {
-  const target = VIEWS.includes(name) ? name : 'overview'
+  const target = VIEWS.includes(name) ? name : 'accounts'
   for (const view of VIEWS) {
     const el = $('view-' + view)
     if (el) el.hidden = view !== target
@@ -616,13 +684,15 @@ async function enter(key) {
     $('authGate').hidden = true
     $('panel').hidden = false
     // 恢复上次所在视图，否则刷新后总跳回概览
-    showView((location.hash || '').replace('#', '') || 'overview')
+    showView((location.hash || '').replace('#', '') || 'accounts')
     render()
     await loadModels()
     await loadTenants()
     await loadCombos()
     await loadUsage()
     paintNavCounts()
+    // 渠道卡片是静态的，进后台时渲染一次即可
+    renderProviderCards()
   } catch (error) {
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
@@ -816,73 +886,177 @@ async function loadModels() {
 
 // ── 登录流程 ────────────────────────────────────────────
 /**
- * 每个渠道的登录形态不同，按钮文案与提示要对得上，否则用户不知道
- * "打开链接"之后该做什么：
- * - buddy：浏览器里完成 OAuth 登录
- * - raccoon：用手机扫码确认
+ * 添加账号的分步流程。
+ *
+ * 每个渠道的登录形态差别很大，所以先让用户明确选渠道（卡片而非下拉），
+ * 再给出该渠道专属的说明与动作。之前这些塞在「接入方式」页底部的一个
+ * 下拉框里，用户既找不到、也不知道选中后会发生什么。
  */
-const LOGIN_GUIDE = {
-  buddy: { link: '打开企鹅登录页 →', hint: '在打开的页面里完成登录' },
-  raccoon: { link: '打开二维码 →', hint: '用手机扫码确认' },
+const PROVIDERS = {
+  buddy: {
+    name: 'CodeBuddy',
+    summary: '企鹅的编程助手，OAuth 网页登录',
+    explanation: '点击下面的按钮会打开官方登录页。在那里完成登录后，本服务会自动收下账号，大约几秒内出现。',
+    linkLabel: '打开企鹅登录页 →',
+    pendingHint: '在打开的页面里完成登录即可，这个窗口会自动更新。',
+  },
+  raccoon: {
+    name: 'Raccoon (商汤)',
+    summary: '商汤小浣熊，微信扫码登录',
+    explanation: '点击下面的按钮会生成一个二维码。用手机微信扫一扫并确认，账号就会自动添加。',
+    linkLabel: '在新窗口打开 →',
+    pendingHint: '用手机微信扫描左边的二维码，并在手机上确认登录。',
+    qr: true,
+  },
 }
 
-$('loginProvider').onchange = () => {
-  const guide = LOGIN_GUIDE[$('loginProvider').value]
-  $('loginHint').textContent = guide ? guide.hint : ''
-}
+state.loginProvider = null
 
-$('btnLogin').onclick = async () => {
-  const provider = $('loginProvider').value
+/** 渲染渠道卡片（首次进入时调用一次）。 */
+/**
+ * 把 URL 画成二维码。
+ *
+ * 库是**本地 vendor 的**（`src/vendor/qrcode.js`，MIT，56KB），不走 CDN：
+ * - 供应链风险：CDN 被劫持等于把登录码交给第三方
+ * - 隐私：登录 URL 含一次性授权码，绝不能提交给外部渲染服务
+ * - 离线：内网部署时 CDN 不可达
+ *
+ * 库加载失败时回退成「在新窗口打开」，功能不至于完全不可用。
+ */
+function paintQr(host, url) {
+  host.innerHTML = '<span class="muted" style="font-size:12px">生成二维码…</span>'
   try {
-    // 必须带 provider：各渠道登录流程完全不同，
-    // 早先这里不传，于是永远走 CodeBuddy 的 OAuth 流程。
+    if (typeof window.qrcode !== 'function') {
+      throw new Error('二维码库未加载')
+    }
+    // 类型 0 = 自动选版本，'M' = 中等纠错（15%，对被扫一次的场景足够）
+    const qr = window.qrcode(0, 'M')
+    qr.addData(url)
+    qr.make()
+    host.innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0, scalable: true })
+    const svg = host.querySelector('svg')
+    if (svg !== null) {
+      svg.setAttribute('width', '176')
+      svg.setAttribute('height', '176')
+      svg.setAttribute('role', 'img')
+      svg.setAttribute('aria-label', '登录二维码，请用手机扫描')
+    }
+  } catch (error) {
+    host.innerHTML = ''
+    toast('二维码生成失败，请用「在新窗口打开」：' + error.message, 'bad')
+  }
+}
+
+function renderProviderCards() {
+  const host = $('providerGrid')
+  host.innerHTML = Object.entries(PROVIDERS).map(([id, info]) => `
+    <button class="provider-card" role="radio" aria-checked="false" data-provider="${escapeHtml(id)}">
+      <b>${escapeHtml(info.name)}</b>
+      <span>${escapeHtml(info.summary)}</span>
+    </button>`).join('')
+
+  host.querySelectorAll('[data-provider]').forEach(card => {
+    card.onclick = () => selectProvider(card.dataset.provider)
+  })
+}
+
+function selectProvider(id) {
+  const info = PROVIDERS[id]
+  if (info === undefined) return
+  state.loginProvider = id
+
+  $('providerGrid').querySelectorAll('[data-provider]').forEach(card => {
+    card.setAttribute('aria-checked', card.dataset.provider === id ? 'true' : 'false')
+  })
+
+  $('loginStep').hidden = false
+  $('loginStepTitle').textContent = '登录 ' + info.name
+  $('loginExplanation').textContent = info.explanation
+  $('btnStartLogin').textContent = '登录 ' + info.name
+  paintLoginStage('idle')
+}
+
+/** 三个互斥阶段的显隐：idle → pending → done。 */
+function paintLoginStage(stage) {
+  $('loginIdle').hidden = stage !== 'idle'
+  $('loginPending').hidden = stage !== 'pending'
+  $('loginDone').hidden = stage !== 'done'
+}
+
+async function beginLogin() {
+  const id = state.loginProvider
+  const info = PROVIDERS[id]
+  if (info === undefined) {
+    toast('请先选择渠道', 'bad')
+    return
+  }
+  try {
     const payload = await api('/login/start', {
       method: 'POST',
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify({ provider: id }),
     })
-    const guide = LOGIN_GUIDE[payload.provider] ?? LOGIN_GUIDE.buddy
-    $('loginSection').style.display = ''
     $('loginLink').href = payload.authUrl
-    $('loginLink').textContent = guide.link
-    window.open(payload.authUrl, '_blank', 'noopener')
-    startPolling(payload.state, payload.expiresInMs)
-    toast(guide.hint + '，完成后自动收下账号', 'ok')
+    $('loginPendingHint').textContent = info.pendingHint
+    paintLoginStage('pending')
+
+    if (info.qr === true) {
+      // 扫码类渠道：不弹窗，直接把二维码画在页面上。
+      // 弹新窗口对扫码毫无意义（用户要的是拿手机扫），而且会让焦点离开页面。
+      paintQr($('loginQr'), payload.authUrl)
+    } else {
+      // OAuth 类渠道：必须跳转到官方页面完成登录。
+      window.open(payload.authUrl, '_blank', 'noopener')
+    }
+
+    startPolling(payload.state, payload.expiresInMs, id, payload.pollIntervalMs)
   } catch (error) {
     toast('发起登录失败：' + error.message, 'bad')
   }
 }
 
-function startPolling(stateId, ttlMs) {
+function startPolling(stateId, ttlMs, providerId, intervalMs) {
   stopPolling()
   const deadline = Date.now() + (ttlMs || 300000)
-  $('loginStatus').textContent = '等待中…'
+  // 上游若明确告知轮询节奏就照它来（商汤说 2 秒），否则用 2 秒兜底。
+  const every = Number(intervalMs) > 0 ? Number(intervalMs) : 2000
+  const statusEl = $('loginStatus')
 
   state.pollTimer = setInterval(async () => {
     const left = deadline - Date.now()
     if (left <= 0) {
       stopPolling()
-      $('loginStatus').textContent = '已超时，请重新点击登录'
+      statusEl.textContent = '已超时，请重新开始'
+      statusEl.className = 'tag bad'
+      paintLoginStage('idle')
       return
     }
-    $('loginStatus').textContent = '等待中… ' + Math.ceil(left / 1000) + 's'
+    statusEl.textContent = `等待登录… ${Math.ceil(left / 1000)}s`
     try {
       const result = await api('/login/poll?state=' + encodeURIComponent(stateId))
       if (result.done) {
         stopPolling()
-        $('loginStatus').innerHTML = '<span class="tag ok">已添加：' + escapeHtml(result.account?.nickname || '') + '</span>'
+        paintLoginStage('done')
         toast('账号已添加：' + (result.account?.nickname || ''), 'ok')
         await loadAccounts()
         await loadModels()
       }
     } catch (error) {
-      stopPolling()
-      $('loginStatus').innerHTML = '<span class="tag bad">' + escapeHtml(error.message) + '</span>'
+      // 404/410 表示会话过期，其余是网络抖动——都继续等
+      if (String(error.message).includes('不存在') || String(error.message).includes('过期')) {
+        stopPolling()
+        statusEl.textContent = '会话已过期，请重新开始'
+        statusEl.className = 'tag bad'
+        paintLoginStage('idle')
+      }
     }
-  }, 2000)
+  }, every)
 }
 
 function stopPolling() {
-  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null }
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer)
+    state.pollTimer = null
+  }
 }
 
 // ── 服务开关 ────────────────────────────────────────────
@@ -1452,7 +1626,18 @@ function showComboForm(existing) {
 }
 
 $('btnNewCombo').onclick = () => showComboForm(null)
-$('loginHint').textContent = LOGIN_GUIDE.buddy.hint
+
+// 添加账号流程的按钮
+$('btnStartLogin').onclick = beginLogin
+$('btnCancelLogin').onclick = () => {
+  stopPolling()
+  $('loginQr').innerHTML = ''
+  paintLoginStage('idle')
+}
+$('btnLoginAgain').onclick = () => {
+  paintLoginStage('idle')
+}
+$('btnGoAccounts').onclick = () => showView('accounts')
 $('btnRefreshTenants').onclick = () => loadTenants()
 
 // ── 用量 ────────────────────────────────────────────────
