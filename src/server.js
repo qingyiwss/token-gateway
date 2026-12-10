@@ -1332,6 +1332,65 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       return
     }
 
+    // ── 通知设置（企业微信）─────────────────────────────────
+    if (sub === '/settings/notify' && method === 'GET') {
+      const settings = await config.load()
+      json(res, 200, {
+        // 不回显完整 webhook：它含 key，等同于凭据。
+        // 只给是否已配置 + 打码后的尾巴，够用户确认配的是哪一条。
+        wecomConfigured: typeof settings.wecomWebhookUrl === 'string' && settings.wecomWebhookUrl !== '',
+        wecomHint: maskWebhook(settings.wecomWebhookUrl),
+      })
+      return
+    }
+
+    if (sub === '/settings/notify' && method === 'POST') {
+      const body = await readJson(req)
+      if (body === null) {
+        json(res, 400, { error: '请求体不是合法 JSON' })
+        return
+      }
+
+      const raw = String(body.wecomWebhookUrl ?? '').trim()
+
+      // 空串 = 清空配置。
+      // 非空时必须是企微官方域名 —— 这个字段会被 POST，不做校验等于开了个
+      // SSRF 口子：谁都能让网关往任意地址发请求。
+      if (raw !== '' && !/^https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=[A-Za-z0-9-]+$/.test(raw)) {
+        json(res, 400, {
+          error: '地址格式不对。应以 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key= 开头',
+        })
+        return
+      }
+
+      await config.patch({ wecomWebhookUrl: raw })
+      log(raw === '' ? '[notify] 已清空企微 webhook' : '[notify] 企微 webhook 已更新')
+      json(res, 200, { ok: true, wecomConfigured: raw !== '', wecomHint: maskWebhook(raw) })
+      return
+    }
+
+    // 发一条测试消息，确认地址与网络都通
+    if (sub === '/settings/notify/test' && method === 'POST') {
+      const settings = await config.load()
+      if (typeof settings.wecomWebhookUrl !== 'string' || settings.wecomWebhookUrl === '') {
+        json(res, 400, { error: '还没配置 webhook' })
+        return
+      }
+      const ok = await notifyWebhook(settings.wecomWebhookUrl, {
+        title: 'Token Gateway 测试消息',
+        lines: [
+          '**来源**：管理台手动测试',
+          '**含义**：收到这条说明 webhook 地址与网络都正常',
+          '**接下来**：渠道熔断与商汤待领取会推到这里',
+        ],
+      })
+      log(`[notify] 测试推送${ok ? '成功' : '失败'}`)
+      json(res, ok ? 200 : 502, ok
+        ? { ok: true }
+        : { error: '推送失败。检查 webhook 地址是否有效、机器人是否被移出群' })
+      return
+    }
+
     // ── 定时签到任务 ────────────────────────────────────────
     if (sub === '/schedule' && method === 'GET') {
       if (scheduler === null) {
@@ -1808,6 +1867,20 @@ function identityOf(credential, provider = 'buddy') {
   if (userId !== '') return `${provider}|uid:${userId}`
   const token = typeof credential?.access_token === 'string' ? credential.access_token : ''
   return token === '' ? '' : `${provider}|tok:${token}`
+}
+
+/**
+ * 打码 webhook，只露出足以辨认的尾巴。
+ *
+ * webhook 里的 key 等同于凭据——拿到它就能往群里发消息。所以接口不回显完整值，
+ * 用户看到 `…a1b2c3d4` 能确认"这是我建的那条"，但拿不到可用的 key。
+ */
+function maskWebhook(url) {
+  if (typeof url !== 'string' || url === '') return ''
+  const match = /key=([A-Za-z0-9-]+)$/.exec(url)
+  if (match === null) return '（已配置）'
+  const key = match[1]
+  return key.length <= 8 ? `…${key}` : `…${key.slice(-8)}`
 }
 
 function corsHeaders() {
