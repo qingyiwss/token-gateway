@@ -14,6 +14,7 @@ import { createServer } from './server.js'
 import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
 import { ensureDefaultTenant } from './tenant.js'
 import { ComboStore } from './combo-store.js'
+import { ChannelStore } from './breaker.js'
 import { registerProvider, listProviders } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
@@ -92,7 +93,9 @@ async function main() {
   const log = makeLogger({ logFile: settings.logFile })
 
   const store = new Store(path.join(dataDir, 'accounts.json'))
-  const pool = new Pool({ store, log })
+  // 渠道熔断状态。与账号池同目录。必须在 pool 之前建好——pool 构造时要拿到它。
+  const channelStore = new ChannelStore(dataDir)
+  const pool = new Pool({ store, channelStore, log })
 
   // 注册渠道适配器。顺序无关，按 id 查找。
   //
@@ -113,12 +116,13 @@ async function main() {
     log('[tenant] 已用现有 accessKey 创建默认租户（旧 key 继续可用）')
   }
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, log })
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, log })
   primeKeys(settings)
   const address = await listen()
 
   // 启动后立刻预热余额缓存，让首次选号就能用上「优先烧快过期积分」的判据。
   // 失败不影响启动——余额只是辅助判据。
+  void pool.refreshTripped().catch(error => log(`[breaker] 刷新熔断状态失败：${error?.message ?? error}`))
   void pool.warmBalances().catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
 
   const stats = usageStats(usageDb)
@@ -134,6 +138,7 @@ async function main() {
   const sweep = setInterval(async () => {
     try {
       // 顺带刷新余额缓存（60 秒 TTL，10 分钟一次足够）
+      await pool.refreshTripped().catch(() => null)
       await pool.warmBalances().catch(() => null)
 
       const due = await pool.mostExpiring()

@@ -74,10 +74,23 @@ export class Pool {
   /** 已被本次进程发出的请求占住的账号：accountId → 计数。用于并发下的公平分配。 */
   #inflight = new Map()
 
-  constructor({ store, log = () => {} }) {
+  /**
+   * 已熔断渠道的本地快照。
+   *
+   * 熔断状态存在磁盘文件里，但 pick() 是同步排序路径，不能 await。
+   * 所以这里维护一份内存快照，由 refreshTripped() 定期刷新。
+   * 快照为空（还没刷新过）时不做过滤——宁可多试，不可因为读不到状态就停摆。
+   */
+  #tripped = new Set()
+
+  constructor({ store, channelStore = null, log = () => {} }) {
     this.#store = store
+    this.#channelStore = channelStore
     this.#log = log
   }
+
+  /** 渠道熔断状态。为 null 时不做熔断过滤（测试/降级场景）。 */
+  #channelStore = null
 
   /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
   #balances = new Map()
@@ -109,6 +122,88 @@ export class Pool {
     }
     this.#balances.set(account.id, { at: now, value })
     return value
+  }
+
+  /**
+   * 刷新熔断渠道快照。由启动流程与定时巡检调用。
+   *
+   * 不抛错：读不到状态时保留旧快照，避免因为一次磁盘抖动让所有渠道"解禁"。
+   */
+  async refreshTripped() {
+    if (this.#channelStore === null) return
+    try {
+      const list = await this.#channelStore.list()
+      this.#tripped = new Set(list.map(item => String(item.id)))
+    } catch (error) {
+      this.#log(`[pool] 读熔断状态失败（保留旧值）：${error?.message ?? error}`)
+    }
+  }
+
+  /** 当前被熔断的渠道集合（给上层做告警/展示用）。 */
+  trippedChannels() {
+    return new Set(this.#tripped)
+  }
+
+  /**
+   * 按模型选号：**先定渠道，再在渠道内选号**。
+   *
+   * 这是二期「按渠道按模型」负载均衡的实现。与旧 pick(model) 的区别：
+   *
+   * | | 旧 | 新 |
+   * |---|---|---|
+   * | 顺序 | 全局混排 | 先按渠道分组，组内排序 |
+   * | 跨渠道 | 会落到任意渠道 | 按模型归属决定渠道 |
+   *
+   * 为什么必须先定渠道：模型 ID 跨渠道不通用。`deepseek-v4.1-flash` 是 buddy 的，
+   * `sn-deepseek-v4-1-flash` 是 raccoon 的，混排会让请求打到不识别的渠道。
+   *
+   * 组内仍走现有算法（余额分级 → 在途 → 最久未用），所以「优先烧快过期积分」
+   * 依然生效，只是作用域从全局缩小到单个渠道。
+   *
+   * @param {string} model 上游模型 ID
+   * @param {Set} exclude 已试过的账号 id
+   * @param {string[]} candidateChannels 该模型可能所属的渠道（由模型目录决定）
+   */
+  async pickForModel(model, exclude = new Set(), candidateChannels = null) {
+    const state = await this.#store.read()
+    const now = Date.now()
+
+    // 该模型在哪些渠道上有账号可用
+    const channelsWithAccounts = [...new Set(
+      state.accounts
+        .filter(a => a.enabled !== false)
+        .map(a => String(a.provider ?? 'buddy')),
+    )]
+
+    const candidates = (candidateChannels === null ? channelsWithAccounts : candidateChannels)
+      .filter(id => channelsWithAccounts.includes(id))
+      // 熔断的渠道直接跳过
+      .filter(id => !this.#tripped.has(id))
+
+    // 按渠道轮换：把「上次用得最少的渠道」排前面。
+    // 这样同模型多渠道时会分摊，而不是永远压第一个渠道。
+    const scored = []
+    for (const channelId of candidates) {
+      let earliestUsed = Number.POSITIVE_INFINITY
+      let count = 0
+      for (const account of state.accounts) {
+        if (String(account.provider ?? 'buddy') !== channelId) continue
+        if (account.enabled === false) continue
+        count += 1
+        const used = Number(account.lastUsedAt ?? 0)
+        if (used < earliestUsed) earliestUsed = used
+      }
+      if (count === 0) continue
+      scored.push({ channelId, earliestUsed: earliestUsed === Number.POSITIVE_INFINITY ? 0 : earliestUsed })
+    }
+    scored.sort((a, b) => a.earliestUsed - b.earliestUsed)
+
+    for (const { channelId } of scored) {
+      const picked = await this.pick(model, exclude, channelId)
+      if (picked !== null) return picked
+      // 这个渠道没号可用（限流/冷却），试下一个渠道
+    }
+    return null
   }
 
   /**
@@ -224,6 +319,8 @@ export class Pool {
       if (exclude.has(account.id)) return false
       // combo 要求「必须来自某个渠道」时按 provider 过滤
       if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
+      // 被熔断的渠道整体不参与选号
+      if (this.#tripped.has(String(account.provider ?? 'buddy'))) return false
       const resetAt = account.limits?.[model]
       if (resetAt !== undefined && Number(resetAt) > now) return false
       return true
@@ -610,6 +707,53 @@ export class Pool {
    *
    * 同时清掉 refreshFailedAt，让续期成功后正常回到自动续期轨道。
    */
+  /**
+   * 写入一份新的凭据（续期后调用）。
+   *
+   * 与 forceRefresh 的区别：forceRefresh 自己走续期流程，这个方法只负责
+   * 把已经拿到的凭据存进去。全局续期要逐个处理并给出逐条结果，
+   * 所以续期动作在 server 层做，存储交给这里。
+   */
+  async updateCredential(accountId, credential) {
+    const state = await this.#store.mutate(pool => {
+      const target = pool.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return undefined
+      target.credential = structuredClone(credential)
+      // 续期成功说明凭据可用，清掉失败计数与「需重新登录」标记
+      target.authFailures = 0
+      target.needsRelogin = false
+      target.lastError = null
+      target.refreshFailedAt = undefined
+      if (typeof credential?.nickname === 'string' && credential.nickname !== '') {
+        target.nickname = credential.nickname
+      }
+      return pool
+    })
+    const updated = state.accounts.find(entry => entry.id === accountId)
+    this.#balances.delete(accountId)
+    return updated ?? null
+  }
+
+  /**
+   * 改账号昵称。
+   *
+   * 昵称是显示用的，改它不应该影响任何选号逻辑，所以只动 nickname 一个字段。
+   */
+  async renameAccount(accountId, nickname) {
+    const clean = String(nickname ?? '').trim()
+    if (clean === '') return null
+    const state = await this.#store.mutate(pool => {
+      const target = pool.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return undefined
+      target.nickname = clean
+      if (target.credential !== null && typeof target.credential === 'object') {
+        target.credential.nickname = clean
+      }
+      return pool
+    })
+    return state.accounts.find(entry => entry.id === accountId) ?? null
+  }
+
   async forceRefresh(accountId) {
     const state = await this.#store.read()
     const account = state.accounts.find(entry => entry.id === accountId)
