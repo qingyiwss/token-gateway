@@ -7,6 +7,49 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2026-12-10
+
+组合路由从「能用」做到「用对」，账号与模型的展示也补上了辨识信息。
+
+### Added / 新增
+
+- 账号按手机号显示，不再混用昵称与英文名；没有手机号的渠道退回昵称
+  · Accounts are identified by phone number rather than nicknames
+- 组合出现在模型列表里，以 `combo/名称` 形式给出，并写明成员顺序
+  · Combos appear in the model list as `combo/<name>` with their member chain
+- 模型列表标注渠道，并区分「同名」（同一模型多渠道）与「重名」（不同模型撞名）
+  · The model list shows each model's channel and distinguishes a model offered
+  by several channels from two different models sharing a display name
+- 账号余额低于 1000 标红、达到 1000 标绿
+  · Balances are red below 1000 and green at or above it
+- 账号页说明默认选号规则，组合页说明分发规则
+  · The accounts page documents the default selection order; the combo page
+  documents how traffic is distributed
+- 接入方式页并列说明「直接指定模型」与「组合路由」两种调用方式及取舍
+  · The access page sets out both ways to call a model and when to pick which
+
+### Fixed / 修复
+
+- 组合把 `combo/名称` 原样发给上游，导致 CodeBuddy 成员全部报
+  `service info not found`，请求实际只走商汤。现按成员改写模型字段
+  · Combos forwarded `combo/<name>` upstream, so every CodeBuddy member failed
+  with `service info not found` and traffic silently went to one channel only
+- 组合在主渠道第一个账号失败时就切到下一个渠道，等于换了模型。现在先试完
+  本渠道的账号
+  · A combo switched channels as soon as one account failed, changing the model
+  along with it; it now exhausts the channel's accounts first
+- 组合在模型缓存命中时不出现，新建的组合要等缓存过期才可见
+  · Newly created combos stayed invisible until the model cache expired
+- 商汤的每日积分说明与交互仍停留在旧规则（自动发放），与实际的手动领取不符
+  · Raccoon's wording still described the previous automatic-grant rules
+
+### Changed / 变更
+
+- 商汤的「补领」改为「领取」，并说明领取需在浏览器完成
+  · Raccoon's top-up action is now described as claiming, done in a browser
+
+---
+
 ## [1.6.0] - 2026-12-10
 
 每日积分与通知的一轮补全：codebuddy 可定时自动领取，商汤因为上游改成手动
