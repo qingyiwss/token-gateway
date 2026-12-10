@@ -740,6 +740,68 @@
             把一个模型在多个渠道间分流，用 <code>combo/名称</code> 调用。
             <strong>建议成员指向同一个模型</strong>——不同模型质量与上下文窗口不同，同一会话混用会让行为不可复现。
           </p>
+
+          <details class="guide" style="margin-top:12px">
+            <summary>分发规则（点开看完整说明）</summary>
+            <div class="guide-body">
+
+              <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
+                <b>一句话</b>：权重决定每个<b>渠道</b>分到多少请求；渠道内部再按账号规则平分；一个渠道的账号全试完，才换下一个渠道。
+              </div>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一层 · 渠道之间（权重）</h4>
+              <p style="margin:0 0 8px">
+                每个请求进来，先按 <b>权重</b> 抽签决定这次走哪个渠道。权重 1:1 就是各一半；
+                <code>3:1</code> 就是前者拿 3/4。抽签独立，不做轮询——请求量大了自然接近这个比例。
+              </p>
+              <p style="margin:0 0 8px">
+                勾了 <span class="tag warn">兜底</span> 的成员<b>不参与抽签</b>，只有前面所有成员都失败才会轮到它。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第二层 · 渠道内部（账号）</h4>
+              <p style="margin:0 0 8px">
+                确定渠道后，在该渠道的账号里按下面的顺序挑，<b>先筛后排</b>：
+              </p>
+              <ol class="guide-steps" style="margin-bottom:10px">
+                <li><b>先排除</b>：停用的、需重新登录的、被熔断的渠道、该模型正在限流的、本次已试过的。</li>
+                <li><b>再优先</b>：凭据快过期的排后面（避免用到一半过期）。</li>
+                <li><b>然后排序</b>，三个判据依次比较：
+                  <ul style="margin:5px 0 0;padding-left:18px">
+                    <li><b>余额</b>：有 15 天内到期积分的排最前（不用会作废），其次是长期积分，读不到余额的排最后。</li>
+                    <li><b>在途数</b>：当前正在处理请求少的优先，避免并发全压一个号。</li>
+                    <li><b>最久未用</b>：上次使用时间最早的优先，实现轮转。</li>
+                  </ul>
+                </li>
+              </ol>
+              <p style="margin:0 0 8px">
+                三个判据是<b>字典序</b>——只有前一档相同才比下一档。所以余额档次不同时，轮转会让位于余额。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三层 · 失败后怎么退</h4>
+              <p style="margin:0 0 8px">
+                <b>先在本渠道内换号</b>：这个号失败就试同渠道的下一个号，直到试完或用满重试次数（默认 3 次）。
+                这样模型保持不变。
+              </p>
+              <p style="margin:0 0 8px">
+                本渠道的号都不可用或都失败，<b>才切到下一个渠道</b>。此时<b>模型会变</b>——成员指向不同模型时尤其要注意。
+              </p>
+              <p style="margin:0 0 8px">
+                遇到不可重试的错误（如上游模板拦截）立即放弃整个渠道，不换号也不重试。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">为什么每个账号的量不一样</h4>
+              <p style="margin:0 0 8px">
+                权重分的是<b>渠道</b>的量，不是每个账号的量。所以账号少的渠道，每个号分到更多。
+              </p>
+              <div class="guide-code" style="margin:8px 0">权重 1:1，buddy 有 3 个号、raccoon 有 2 个号
+  buddy   拿到 50% 请求 ÷ 3 个号 = 每号约 16.7%
+  raccoon 拿到 50% 请求 ÷ 2 个号 = 每号约 25.0%</div>
+              <p style="margin:0">
+                想让所有账号完全平均，就让权重反比于账号数——上例设成 3:2 即可。
+              </p>
+
+            </div>
+          </details>
         </div>
         <section class="panel">
           <div class="row" style="margin-bottom:12px">
