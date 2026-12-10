@@ -131,6 +131,28 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       return
     }
 
+    // ── 管理台静态资源 ───────────────────────────────────────
+    //
+    // 只允许 vendor 目录下的 .js，且文件名白名单化——不做通用静态服务。
+    // 通用静态服务一旦路径没校验好就是目录穿越，这里根本不给机会。
+    if (routePath.startsWith('/admin/vendor/')) {
+      const name = routePath.slice('/admin/vendor/'.length)
+      if (!/^[a-z0-9][a-z0-9._-]*\.js$/i.test(name)) {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('bad asset name')
+        return
+      }
+      try {
+        const asset = await fs.readFile(path.join(HERE, 'vendor', name))
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+        res.end(asset)
+      } catch {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('asset not found')
+      }
+      return
+    }
+
     // ── 管理 API ────────────────────────────────────────────
     if (routePath.startsWith('/admin/api/')) {
       if (!requireAdmin(req, res)) return
@@ -829,14 +851,22 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
       try {
         const provider = getProvider(providerId)
-        const { state, authUrl } = await provider.beginLogin()
+        const started = await provider.beginLogin()
         // 会话里记住渠道——轮询时要用同一个适配器去问结果，
         // 否则拿 raccoon 的 code 去问 buddy 会一直是 pending。
-        loginSessions.set(state, { at: Date.now(), done: false, provider: providerId })
+        loginSessions.set(started.state, { at: Date.now(), done: false, provider: providerId })
         for (const [key, value] of loginSessions) {
           if (Date.now() - value.at > LOGIN_TTL_MS) loginSessions.delete(key)
         }
-        json(res, 200, { state, authUrl, provider: providerId, expiresInMs: LOGIN_TTL_MS })
+        json(res, 200, {
+          state: started.state,
+          authUrl: started.authUrl,
+          provider: providerId,
+          // 上游若明确告知有效期与轮询节奏就透传，否则用我们的默认值。
+          // 商汤会说 expires_in=300 / poll_interval=2，buddy 不说。
+          expiresInMs: started.expiresInMs ?? LOGIN_TTL_MS,
+          pollIntervalMs: started.pollIntervalMs ?? null,
+        })
       } catch (error) {
         json(res, 502, { error: String(error?.message ?? error) })
       }
@@ -1188,27 +1218,60 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     json(res, 404, { error: `未知管理接口：${method} ${sub}` })
   }
 
-  /** 模型目录：按 TTL 缓存，用一个可用账号去拉。 */
+  /**
+   * 模型目录：按 TTL 缓存，**聚合所有已注册渠道**。
+   *
+   * 每个渠道拉一次，挑该渠道一个可用账号。某个渠道拉不到不影响其它渠道——
+   * 它只会少几个模型，而不是让整个目录为空。
+   *
+   * 不合并同名模型：渠道之间的模型 ID 并不通用（buddy 的 deepseek-v4.1-flash
+   * 与 raccoon 的 sn-deepseek-v4-1-flash 是两个字符串）。想跨渠道分流用 combo。
+   */
   async function listModels() {
     const settings = await config.load()
     if (modelsCache.value !== null && Date.now() - modelsCache.at < settings.modelsTtlMs) {
       return modelsCache.value
     }
-    const picked = await pool.pick('')
-    if (picked === null) {
+
+    const state = await store.read()
+    const providerIds = [...new Set(
+      state.accounts
+        .filter(a => a.enabled !== false)
+        .map(a => String(a.provider ?? 'buddy')),
+    )].filter(id => hasProvider(id))
+
+    if (providerIds.length === 0) {
       // 没账号时退回缓存（哪怕过期），至少让 /v1/models 不至于 500。
       return modelsCache.value ?? []
     }
-    try {
-      const { fetchModels } = await import('./upstream.js')
-      const models = await fetchModels(picked.credential)
-      modelsCache.value = models
-      modelsCache.at = Date.now()
-      return models
-    } catch (error) {
-      log(`[models] 拉取失败：${error?.message ?? error}`)
-      return modelsCache.value ?? []
+
+    const collected = []
+    for (const providerId of providerIds) {
+      try {
+        const picked = await pool.pick('', new Set(), providerId)
+        if (picked === null) {
+          log(`[models] ${providerId} 无可用账号，跳过`)
+          continue
+        }
+        const models = await getProvider(providerId).fetchModels(picked.credential)
+        for (const m of models ?? []) {
+          collected.push({ ...m, provider: providerId })
+        }
+      } catch (error) {
+        // 单个渠道失败只记日志，不影响其它渠道
+        log(`[models] ${providerId} 拉取失败：${error?.message ?? error}`)
+      }
     }
+
+    collected.sort((a, b) =>
+      String(a.provider).localeCompare(String(b.provider)) || String(a.id).localeCompare(String(b.id)))
+
+    if (collected.length > 0) {
+      modelsCache.value = collected
+      modelsCache.at = Date.now()
+      return collected
+    }
+    return modelsCache.value ?? []
   }
 
   // ── 工具 ──────────────────────────────────────────────────
