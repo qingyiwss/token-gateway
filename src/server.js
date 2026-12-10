@@ -1549,10 +1549,10 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     // ── 回填昵称 ────────────────────────────────────────────
     if (sub === '/accounts/fill-nicknames' && method === 'POST') {
       const state = await store.read()
-      const targets = state.accounts.filter(a => {
-        const name = String(a.nickname ?? '').trim()
-        return a.enabled !== false && (name === '' || name === '未命名账号')
-      })
+      // 不只看空昵称：展示名改成手机号优先后，已存的英文昵称也该刷新。
+      // 停用的账号也要处理——它在列表里照样显示，名字错了同样看不懂。
+      // 用户手改过的名字也一并刷新：这个接口由用户主动点按钮触发。
+      const targets = state.accounts
       const results = []
 
       for (const account of targets) {

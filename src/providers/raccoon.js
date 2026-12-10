@@ -782,15 +782,19 @@ export async function raccoonFetchUserInfo(credential) {
     phone,
     userId: String(data.id ?? ''),
     uuid: String(data.uuid ?? ''),
-    // 昵称优先用 name，没有就用打码手机号（比「未命名账号」有用）
-    nickname: name !== '' ? name : maskPhone(phone),
+    // 展示名手机号优先（与 buddy 一致）：账号列表要能对上真人，英文昵称认不出
+    nickname: maskPhone(phone) !== '' ? maskPhone(phone) : name,
   }
 }
 
 /** 手机号打码：13383313311 → 133****3311。 */
 function maskPhone(phone) {
-  if (typeof phone !== 'string' || phone.length < 7) return ''
-  return `${phone.slice(0, 3)}****${phone.slice(-4)}`
+  if (typeof phone !== 'string') return ''
+  const digits = phone.trim()
+  // 只认中国大陆手机号。非手机号返回空串，调用方据此退回昵称；
+  // 若返回原值，`maskPhone(phone) !== ''` 会恒真，昵称永远用不上。
+  if (!/^1[3-9]\d{9}$/.test(digits)) return ''
+  return `${digits.slice(0, 3)}****${digits.slice(-4)}`
 }
 
 /** 用 refresh_token 换新凭据。 */
