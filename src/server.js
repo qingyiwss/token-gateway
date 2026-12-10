@@ -240,49 +240,66 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         continue
       }
 
-      // 该渠道是否有可用账号
-      const picked = await pool.pick(step.model, new Set(), step.provider)
-      if (picked === null) {
-        attempted.push(`${step.provider}/${step.model}(无可用账号)`)
-        continue
-      }
-
+      // ── 渠道内换号（第 1 层），耗尽后才换渠道（第 2 层）──
+      //
+      // 这里原来是「只调一次 pool.pick，失败就进下一个 step」。但组合的成员
+      // 往往指向**不同模型**（buddy/deepseek-v4.1-flash 与
+      // raccoon/sn-deepseek-v4-1-flash-1017 是两个模型），一跳就等于换了模型，
+      // 输出质量与上下文窗口都变了。
+      //
+      // 所以先在本渠道内把号试完：b1 限流时应该试 b2、b3，而不是换渠道。
       const provider = getProvider(step.provider)
-      try {
-        const response = await provider.chat(picked.credential, body, {
-          signal,
-          timeoutMs: settings.upstreamTimeoutMs,
-        })
-        const outcome = await relay(response, res, wantsStream, step.model)
-        await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
+      const tried = new Set()
 
-        log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
-        track({
-          ok: outcome.ok === true,
-          status: 200,
-          account: picked.account.nickname,
-          provider: step.provider,          // 记真实渠道
-          model: step.model,                // 记真实模型，不是 combo 名
-          promptTokens: outcome.promptTokens ?? 0,
-          completionTokens: outcome.completionTokens ?? 0,
-          cacheHitTokens: outcome.cacheHitTokens ?? 0,
-          credit: outcome.credit ?? 0,
-          errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
-          quotaModel: outcome.quotaModel ?? null,
-          quotaPercent: outcome.quotaPercent ?? null,
-          quotaResetAt: outcome.quotaResetAt ?? null,
-        })
-        pool.release(picked.account.id)
-        return
-      } catch (error) {
-        pool.release(picked.account.id)
-        lastError = error
-        attempted.push(`${step.provider}/${step.model}(${error?.kind ?? 'error'})`)
+      for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
+        if (signal?.aborted) break
 
-        // 按渠道自己的错误分类判断是否继续。分类逻辑在各 provider 里，
-        // 这里只看 retryable——不可重试的（如模板拦截）值得停下。
-        if (error?.retryable === false) break
+        const picked = await pool.pick(step.model, tried, step.provider)
+        if (picked === null) {
+          // 本渠道没有更多可用账号，进下一个 step
+          if (attempt === 0) attempted.push(`${step.provider}/${step.model}(无可用账号)`)
+          break
+        }
+        tried.add(picked.account.id)
+
+        try {
+          const response = await provider.chat(picked.credential, body, {
+            signal,
+            timeoutMs: settings.upstreamTimeoutMs,
+          })
+          const outcome = await relay(response, res, wantsStream, step.model)
+          await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
+
+          log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
+          track({
+            ok: outcome.ok === true,
+            status: 200,
+            account: picked.account.nickname,
+            provider: step.provider,          // 记真实渠道
+            model: step.model,                // 记真实模型，不是 combo 名
+            promptTokens: outcome.promptTokens ?? 0,
+            completionTokens: outcome.completionTokens ?? 0,
+            cacheHitTokens: outcome.cacheHitTokens ?? 0,
+            credit: outcome.credit ?? 0,
+            errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+            quotaModel: outcome.quotaModel ?? null,
+            quotaPercent: outcome.quotaPercent ?? null,
+            quotaResetAt: outcome.quotaResetAt ?? null,
+          })
+          pool.release(picked.account.id)
+          return
+        } catch (error) {
+          pool.release(picked.account.id)
+          lastError = error
+          attempted.push(`${step.provider}/${step.model}@${picked.account.nickname}(${error?.kind ?? 'error'})`)
+
+          // 不可重试的错误（模板拦截等）换号也没意义，放弃整个渠道
+          if (error?.retryable === false) break
+          // 否则继续试本渠道的下一个号
+        }
       }
+
+      if (signal?.aborted) break
     }
 
     // 全部失败

@@ -2492,14 +2492,23 @@ function renderCombos() {
     return
   }
   const rows = list.map(c => {
+    const activePrimary = (c.members || []).filter(m => m.enabled !== false && m.fallbackOnly !== true)
+    const totalWeight = activePrimary.reduce((sum, m) => sum + (Number(m.weight) > 0 ? Number(m.weight) : 1), 0)
+
     const members = (c.members || []).map(m => {
       const tags = [
         `<span class="mono">${escapeHtml(m.provider)}/${escapeHtml(m.model)}</span>`,
         m.weight > 1 ? `<span class="tag">x${m.weight}</span>` : '',
         m.enabled === false ? '<span class="tag off">禁用</span>' : '',
         m.fallbackOnly ? '<span class="tag warn">兜底</span>' : '',
-      ].filter(Boolean).join(' ')
-      return `<div style="line-height:1.7">${tags}</div>`
+      ].filter(Boolean)
+
+      // 主成员显示渠道占比——权重是给人看的，得让它看得见
+      if (m.enabled !== false && m.fallbackOnly !== true && totalWeight > 0) {
+        const w = Number(m.weight) > 0 ? Number(m.weight) : 1
+        tags.push(`<span class="muted" style="font-size:11px">约 ${Math.round(w / totalWeight * 100)}%</span>`)
+      }
+      return `<div style="line-height:1.7">${tags.join(' ')}</div>`
     }).join('')
     return `<tr>
       <td>
