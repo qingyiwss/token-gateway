@@ -566,7 +566,7 @@
             <button id="btnRefreshAll">全局续期</button>
             <button id="btnFillNicknames">回填昵称</button>
             <button class="primary" id="btnDailyClaim">每日签到</button>
-            <button id="btnRaccoonClaim">补领商汤积分</button>
+            <button id="btnRaccoonClaim">领取商汤积分</button>
             <span class="muted" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
@@ -1258,20 +1258,28 @@ function describeClaimResult(r) {
 // ── 商汤补领积分（跳转官网）─────────────────────────
 
 /**
- * 补领商汤积分。
+ * 领取商汤积分。
  *
- * ## 为什么不在这里嵌滑块
+ * ## 为什么不在网关里做
  *
- * 补领要过阿里云验证码，官方 SDK 的 `initAliyunCaptcha` 需要把滑块渲染进
- * 页面元素并绑在一个触发按钮上。我试了 popup / embed、字符串选择器 / Element
- * 实例、动态容器 / 常驻容器共四种组合：要么 SDK 报「element 参数不合法」，
- * 要么容器尺寸正确但内容为空，且它内部抛的错误被自己的日志层吞掉，看不到原因。
+ * 领取要过阿里云验证码，类型是 **TRACELESS（无感验证）**——不弹滑块，靠浏览器
+ * 指纹与行为特征静默判定。
  *
- * 这个按钮是**低频手动操作**（每天至多一次），为它跟一个文档不全的 SDK 死磕
- * 不划算。改成跳转官方页面：那边本来就有可用且已通过的滑块，领完回来点一次
- * 「确认已领取」让网关重读账单即可。
+ * 我在网关里试过内嵌官方 SDK（popup/embed 两种模式、选择器/Element 两种传参、
+ * 动态/常驻两种容器，共四种组合），要么 SDK 报「element 参数不合法」，要么
+ * 容器尺寸正确但内容为空。
  *
- * 每日积分本身由服务端 0 点自动发、签到就够——这条路只在「当天想额外补领」时用。
+ * 改用无头浏览器绕过后端限制后实测：能拿到格式完全合法的 captcha_param
+ * （1750 字节，与真实浏览器结构一致），但提交仍被拒 `1000201 captcha_invalid`。
+ * 也就是 TRACELESS 认出了无头环境——这不是工具问题，是对抗风控。
+ *
+ * ## 所以交给用户在浏览器里点
+ *
+ * 官方页面上验证是通得过且无感的，用户点两下就完成。网关只负责：告诉他哪个号
+ * 还没领、给个入口、领完回来核实。
+ *
+ * 核实不靠"用户说领了"——重新查 setting_info 的 daily_point_claim，
+ * 以上游的事实为准。
  */
 
 /** 商汤的积分页面。网页版登录后能直接看到余额与领取入口。 */
@@ -1292,8 +1300,8 @@ async function raccoonClaim() {
   }
 
   const m = openModal(
-    '补领商汤积分',
-    '每天 0 点服务端会自动发放，签到就够保住它。「补领」只在今天想额外领一次时用——那一步需要阿里云滑块，所以在你自己的浏览器里完成。',
+    '领取商汤积分',
+    '商汤已改为每天手动领取，领到的积分可用 7 天，当天不领会过期。领取需要过人机验证，所以在你自己的浏览器里完成。',
   )
 
   const accountList = raccoonAccounts
@@ -1310,8 +1318,8 @@ async function raccoonClaim() {
     <div style="background:#12151b;border:1px solid var(--line);border-radius:7px;padding:12px;font-size:12.5px;line-height:1.7">
       <b>步骤</b><br>
       1. 点下面的按钮打开商汤积分页（用同一个账号登录）<br>
-      2. 在那边点「领取积分」，拖动滑块完成<br>
-      3. 回来点「确认已领取」，网关会重读账单
+      2. 点页面里的「领取积分」，验证通过后即到账<br>
+      3. 回来点「确认已领取」，网关会重读状态
     </div>`
 
   const open = document.createElement('a')
@@ -1323,32 +1331,43 @@ async function raccoonClaim() {
   open.style.cssText = 'display:inline-block;padding:7px 13px;border-radius:7px;text-decoration:none;background:var(--accent);color:#fff;font-size:13px'
 
   const verify = document.createElement('button')
-  verify.textContent = '确认已领取'
+  verify.textContent = '我已领取，去核实'
   verify.onclick = async () => {
     verify.disabled = true
-    verify.textContent = '查询中…'
+    verify.textContent = '核实中…'
     try {
-      // 用 prepare 判断今天还能不能领：拿到令牌 = 还没领
-      const results = []
-      for (const account of raccoonAccounts) {
-        const prepared = await api(`/claims/prepare/${encodeURIComponent(account.id)}`, { method: 'POST' })
-          .catch(() => ({ ok: false }))
-        results.push({ account, prepared })
+      // 用 /claims/status 读上游的 daily_point_claim。
+      //
+      // 注：不要用 /claims/prepare 判断——它给已领取的账号也发令牌，
+      // 用它当判据会永远显示"还能领"（我一开始就是这样，误判了半天）。
+      const payload = await api('/claims/status')
+      const fresh = (payload.results || []).filter(r => r.provider === 'raccoon')
+
+      const done = fresh.filter(r => r.claimable === false)
+      const pending = fresh.filter(r => r.claimable === true)
+      const unknown = fresh.filter(r => r.claimable === null || r.claimable === undefined)
+
+      const parts = []
+      if (done.length > 0) parts.push(`${done.length} 个已领`)
+      if (pending.length > 0) parts.push(`${pending.length} 个仍可领`)
+      if (unknown.length > 0) parts.push(`${unknown.length} 个查询失败`)
+
+      if (pending.length === 0 && unknown.length === 0) {
+        toast(`核实完成：${parts.join('，')}`, 'ok')
+      } else if (pending.length > 0) {
+        const names = pending.map(r => r.nickname || r.id).join('、')
+        toast(`还没领到：${names}（${parts.join('，')}）`, 'bad')
+      } else {
+        toast(`部分查询失败：${parts.join('，')}`, 'bad')
       }
 
-      const stillClaimable = results.filter(r => r.prepared.ok === true)
-      if (stillClaimable.length === 0) {
-        toast('上游显示今天已领取（或今日无额度）', 'ok')
-      } else {
-        const names = stillClaimable.map(r => r.account.nickname || r.account.id).join('、')
-        toast(`上游仍显示可领取：${names}。可能还没领成功`, 'bad')
-      }
       await loadAccounts()
+      await refreshClaimStatus()
     } catch (error) {
-      toast('查询失败：' + error.message, 'bad')
+      toast('核实失败：' + error.message, 'bad')
     } finally {
       verify.disabled = false
-      verify.textContent = '确认已领取'
+      verify.textContent = '我已领取，去核实'
     }
   }
 
@@ -1544,18 +1563,30 @@ function fmtDuration(ms) {
   return ms < 0 ? '已过期 ' + text : text + '后'
 }
 
+/** 余额低于这个数时标红——快用完了，该充或该换号。 */
+const LOW_BALANCE_THRESHOLD = 1000
+
 /**
  * 「余额」单元格。
  *
  * 显示上游真实可用积分。有 15 天内到期部分时单独标出来——那部分不用会作废，
  * 选号也会优先烧它（见 pool.js 的余额分级）。
+ *
+ * 颜色按可用余额分档：≥1000 绿、<1000 红。分界线取整千，是因为这里要回答的
+ * 是"这个号还能不能撑住"，不是精确对账——具体数字就在旁边，颜色只做扫视用。
  */
 function balanceCell(account) {
   const b = account.balance
   if (!b) return '<span class="muted">查询失败</span>'
   const total = Number(b.total ?? 0)
-  if (total <= 0) return '<span class="tag bad">0</span>'
-  const lines = [`<span class="mono" style="font-weight:600">${total.toFixed(0)}</span>`]
+
+  // 0 也走红色档，但额外标出「0」更醒目
+  const tone = total >= LOW_BALANCE_THRESHOLD ? 'ok' : 'bad'
+  const amount = total <= 0
+    ? '<span class="tag bad">0</span>'
+    : `<span class="mono" style="font-weight:600;color:var(--${tone})">${total.toFixed(0)}</span>`
+
+  const lines = [amount]
   if (Number(b.expiring) > 0) {
     lines.push(`<span class="tag warn" style="font-size:10.5px">${Math.round(b.expiring)} 即将过期</span>`)
   }

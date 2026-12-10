@@ -107,6 +107,16 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
                 },
               }),
           free: model.free === true,
+          // 组合条目要让调用方认得出来：它不是一个上游模型，而是网关自己
+          // 展开的路由。不标出来的话，用户看到 `combo/xxx` 会以为上游有这么个
+          // 模型，然后在别处找不到对应的计费倍率。
+          ...(model.isCombo === true
+            ? {
+                is_combo: true,
+                provider: 'combo',
+                description: model.description,
+              }
+            : {}),
         })),
       })
       return
@@ -1740,7 +1750,9 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
   async function listModels() {
     const settings = await config.load()
     if (modelsCache.value !== null && Date.now() - modelsCache.at < settings.modelsTtlMs) {
-      return modelsCache.value
+      // 缓存里只有上游模型。组合是本地数据、不发上游请求，所以即使模型缓存
+      // 命中也要现拼——否则新建的组合要等 TTL 过期才出现，用户会以为没保存。
+      return withCombos(modelsCache.value)
     }
 
     const state = await store.read()
@@ -1776,13 +1788,80 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     collected.sort((a, b) =>
       String(a.provider).localeCompare(String(b.provider)) || String(a.id).localeCompare(String(b.id)))
 
+    // 组合也要出现在列表里，否则用户只能靠猜名字调用。
+    //
+    // 组合的服务端名字是 `combo/<name>`，若列表里只给 `<name>`，用户会直接
+    // 拿它去调然后 404（我自己就这么踩过）。所以明确给出 `combo/<name>`，
+    // 并在 description 里写清成员顺序。
+    if (comboStore !== null) {
+      try {
+        const comboState = await comboStore.read()
+        for (const combo of comboState.combos ?? []) {
+          if (combo.enabled === false) continue
+          const members = (combo.members ?? [])
+            .filter(m => m.enabled !== false)
+            .map(m => `${m.provider}/${m.model}`)
+            .join(' → ')
+          collected.push({
+            id: `combo/${combo.name}`,
+            name: combo.description || combo.name,
+            object: 'model',
+            owned_by: 'combo',
+            provider: 'combo',
+            isCombo: true,
+            description: members === '' ? '组合路由' : `组合：${members}`,
+          })
+        }
+      } catch (error) {
+        log(`[models] 读取组合失败：${error?.message ?? error}`)
+      }
+    }
+
     if (collected.length > 0) {
       modelsCache.value = collected
       modelsCache.at = Date.now()
-      return collected
+      return withCombos(collected)
     }
-    return modelsCache.value ?? []
+    return withCombos(modelsCache.value ?? [])
   }
+
+    /**
+     * 把组合拼进模型列表。
+     *
+     * **不进缓存**：组合是本地数据，读它不发上游请求；而缓存会让刚建好的组合
+     * 消失到 TTL 过期，用户会以为没保存成功。
+     *
+     * 组合的服务端名字是 `combo/<name>`。列表里必须给出这个完整形式——只给
+     * `<name>` 会让人直接拿它去调然后 404。
+     */
+    async function withCombos(models) {
+      if (comboStore === null) return models
+      const list = Array.isArray(models) ? [...models] : []
+      if (list.some(m => m.isCombo === true)) return list
+
+      try {
+        const comboState = await comboStore.read()
+        for (const combo of comboState.combos ?? []) {
+          if (combo.enabled === false) continue
+          const members = (combo.members ?? [])
+            .filter(m => m.enabled !== false)
+            .map(m => `${m.provider}/${m.model}`)
+            .join(' → ')
+          list.push({
+            id: `combo/${combo.name}`,
+            name: combo.description || combo.name,
+            object: 'model',
+            owned_by: 'combo',
+            provider: 'combo',
+            isCombo: true,
+            description: members === '' ? '组合路由' : `组合：${members}`,
+          })
+        }
+      } catch (error) {
+        log(`[models] 读取组合失败：${error?.message ?? error}`)
+      }
+      return list
+    }
 
   // ── 工具 ──────────────────────────────────────────────────
 
