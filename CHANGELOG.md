@@ -7,6 +7,35 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-10
+
+商汤渠道的客户端指纹改为按真实抓包取值，并修复商汤模型被派到错误渠道。
+
+Raccoon's client fingerprint now comes from a real capture, and raccoon
+models no longer get routed to the wrong channel.
+
+### Fixed / 修复
+
+- 商汤请求头四处取值错误（全部按官方客户端实测纠正）· Four raccoon header values were wrong; all now taken from a live capture
+  - `X-Client-Version`：`v1.3.0` → `1.3.0`
+  - `X-Client-Name`：`@raccoonoffice-desktop` → `raccoon-work`
+  - `Origin`：`https://xiaohuanxiong.com` → `raccoon-desktop://shell`
+  - `User-Agent` 内核：`Chrome/126 Electron/31.2.1` → `Chrome/146.0.7680.72 Electron/41.0.1`
+- 商汤模型经网关调用时被派到 CodeBuddy 账号，上游返回 `service info not found` · Raccoon models were routed to CodeBuddy accounts through the gateway
+- UA 含中文导致 `fetch` 抛 `Cannot convert argument to a ByteString`，请求从未发出 · The UA contains a Chinese product name; fetch rejected it before the request left the process
+
+### Changed / 变更
+
+- 对话主路径改用 `pickForModel()`：先按模型目录确定渠道，再在渠道内选号 · The chat path now uses `pickForModel()`: resolve channels from the model catalogue, then rank accounts within them
+- `X-Client-Device-ID` 按账号生成独立 UUID，避免多账号被关联 · Per-account device IDs so several upstream accounts are not correlated
+
+### Notes / 说明
+
+- 验证方式：用 mitmproxy 拦截官方客户端得到真实请求头，再以「网页登录 token + 客户端请求头」发一次请求，上游返回 200。登录方式不影响结果——上游校验的是请求头里的客户端标识。
+- Verification: mitmproxy captured the official client's real headers; one request using a web-login token plus those headers returned 200. The login method does not matter - the upstream checks the client identity in the headers.
+
+---
+
 ## [1.5.0] - 2026-12-10
 
 从一个渠道变成一个网关。加入商汤渠道、组合路由、渠道级熔断，
