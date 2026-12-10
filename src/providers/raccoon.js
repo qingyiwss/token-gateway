@@ -621,10 +621,21 @@ export async function raccoonFetchBalance(credential) {
   const total = Number(data.available_points ?? data.reward_points ?? data.points ?? 0)
   if (!Number.isFinite(total)) return null
 
+  // 商汤的余额接口是按来源分栏的：
+  //   daily_points   —— 每日领取的积分，有效期 7 天，属于「快过期」
+  //   monthly_points —— 月度额度
+  //   reward_points  —— 注册/活动奖励，有效期以年计
+  // 之前这里写死 expiring:0、把全部余额当 permanent，所以账号页看不出
+  // 商汤有多少积分即将过期，选号时也拿不到正确的余额档次。
+  const daily = Math.max(0, Number(data.daily_points ?? 0) || 0)
+  const monthly = Math.max(0, Number(data.monthly_points ?? 0) || 0)
+  const expiring = Math.min(total, daily + monthly)
+  const permanent = Math.max(0, total - expiring)
+
   return {
     total: Math.round(total * 100) / 100,
-    expiring: 0,
-    permanent: Math.round(total * 100) / 100,
+    expiring: Math.round(expiring * 100) / 100,
+    permanent: Math.round(permanent * 100) / 100,
     expiredTotal: 0,
     packageCount: 1,
     activePackageCount: total > 0 ? 1 : 0,

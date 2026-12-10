@@ -22,6 +22,7 @@ import {
   nicknameOf,
   UpstreamError,
   NEUTRAL_SYSTEM,
+  neutralizeSystem,
   USER_AGENT,
   API_DOMAIN,
 } from '../src/upstream.js'
@@ -309,4 +310,44 @@ test('商汤身份：空字符串环境变量不算覆盖', async () => {
   })
   assert.equal(id.platform, 'desktop-windows', '空白值应被忽略而非当成覆盖')
   assert.equal(id.version, '1.3.0')
+})
+
+
+// ── 消息角色规范化（template_blocked 的根因）────────────────
+
+test('developer 消息必须改成 system——上游按 role 拦截，不按内容', () => {
+  const migrated = neutralizeSystem({
+    role: 'developer',
+    content: 'You are Claude Code, an interactive agent tool.',
+  })
+  assert.equal(migrated.role, 'system', 'role 本身是触发信号，必须改')
+  assert.equal(migrated.content, NEUTRAL_SYSTEM, '内容也要换成中性文案')
+})
+
+test('developer 内容不影响拦截：空串也要改 role', () => {
+  for (const content of ['', '你好', '合理的内容', [{ type: 'text', text: 'x' }]]) {
+    const migrated = neutralizeSystem({ role: 'developer', content })
+    assert.equal(migrated.role, 'system', '不管内容是什么，role 都要改')
+  }
+})
+
+test('system 消息内容换成中性文案，role 保持 system', () => {
+  const migrated = neutralizeSystem({ role: 'system', content: '某模板' })
+  assert.equal(migrated.role, 'system')
+  assert.equal(migrated.content, NEUTRAL_SYSTEM)
+})
+
+test('user / assistant 消息原样不动', () => {
+  for (const role of ['user', 'assistant', 'tool']) {
+    const msg = { role, content: '原样保留' }
+    assert.deepEqual(neutralizeSystem(msg), msg)
+  }
+})
+
+test('脏数据不抛异常', () => {
+  assert.equal(neutralizeSystem(null), null)
+  assert.equal(neutralizeSystem(42), 42)
+  // 没有 role 的对象不是 system/developer，应原样返回（同一个引用）
+  const obj = { content: 'x' }
+  assert.equal(neutralizeSystem(obj), obj)
 })
