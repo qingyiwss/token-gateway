@@ -993,7 +993,14 @@
       <div class="view" id="view-models" hidden>
         <div class="view-head">
           <h2>模型</h2>
-          <p>上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗。</p>
+          <p>
+            上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗。
+          </p>
+          <p style="font-size:12.5px;margin-top:6px">
+            标 <span class="tag warn" style="font-size:10px">同名</span> 表示这个模型在多个渠道都有——
+            它们是<b>同一个模型的不同入口</b>，但 <b>ID 不同</b>，所以调用时不会互相串。
+            想让它们分摊流量，就建一个组合路由把两个 ID 都放进去。
+          </p>
         </div>
         <section class="panel">
           <div class="row" style="margin-bottom:12px">
@@ -2013,6 +2020,23 @@ async function loadModels() {
       return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib)
     })
 
+    // 哪些模型名重复？
+    //
+    // 两种重复都要标，但含义不同：
+    //   - 跨渠道重名：同一个模型的不同入口（buddy 的 glm-5.3-flash 与商汤的
+    //     sn-glm-5-3-flash 都叫 GLM-5.3-Flash）→ 想分摊流量要建组合
+    //   - 同渠道重名：两个不同模型起了同一个显示名
+    //     （hy4flash 与 hy4flash-free 都叫 Hy4 flash）→ 只能靠 ID 区分，
+    //     标出来免得以为是重复条目
+    const nameToChannels = new Map()
+    const nameCounts = new Map()
+    for (const model of models) {
+      const key = String(model.name ?? model.id).trim()
+      if (!nameToChannels.has(key)) nameToChannels.set(key, new Set())
+      nameToChannels.get(key).add(String(model.provider || 'buddy'))
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1)
+    }
+
     $('models').innerHTML = sortedIds.map(channelId => {
       const list = groups.get(channelId)
       const displayName = (state.channels || []).find(c => c.id === channelId)?.displayName
@@ -2027,13 +2051,29 @@ async function loadModels() {
           ${tripped ? '<span class="tag bad">渠道已熔断</span>' : ''}
         </div>
         <table>
-          <tr><th>模型 ID</th><th>名称</th><th>上下文</th><th>倍率</th></tr>
-          ${list.map(model => `<tr>
-            <td class="mono">${escapeHtml(model.id)}</td>
-            <td>${escapeHtml(model.name)}</td>
-            <td class="muted">${model.contextWindow ? Math.round(model.contextWindow / 1000) + 'k' : '—'}</td>
-            <td>${rateCell(model)}</td>
-          </tr>`).join('')}
+          <tr><th>模型 ID</th><th>名称</th><th>渠道</th><th>上下文</th><th>倍率</th></tr>
+          ${list.map(model => {
+            const modelName = String(model.name ?? model.id)
+            const key = modelName.trim()
+            const sharedWith = [...(nameToChannels.get(key) ?? [])].filter(id => id !== channelId)
+            const countInName = nameCounts.get(key) ?? 1
+
+            let sharedTag = ''
+            if (sharedWith.length > 0) {
+              // 跨渠道：同一个模型的不同入口
+              sharedTag = `<span class="tag warn" style="font-size:10px;margin-left:6px" title="这个模型名在 ${escapeHtml(sharedWith.join('、'))} 也有">同名</span>`
+            } else if (countInName > 1) {
+              // 同渠道：两个不同模型起了同一个名字，只能靠 ID 区分
+              sharedTag = `<span class="tag warn" style="font-size:10px;margin-left:6px" title="这个渠道里有 ${countInName} 个模型都叫这个名字，靠 ID 区分">重名</span>`
+            }
+            return `<tr>
+              <td class="mono">${escapeHtml(model.id)}</td>
+              <td>${escapeHtml(modelName)}${sharedTag}</td>
+              <td><span class="tag" style="font-size:10.5px">${escapeHtml(displayName)}</span></td>
+              <td class="muted">${model.contextWindow ? Math.round(model.contextWindow / 1000) + 'k' : '—'}</td>
+              <td>${rateCell(model)}</td>
+            </tr>`
+          }).join('')}
         </table>
       </div>`
     }).join('')
