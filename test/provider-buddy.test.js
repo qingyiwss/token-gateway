@@ -218,3 +218,48 @@ test('契约：raccoon 手机号加密能被自己解密回来', async () => {
   const plain = Buffer.concat([d.update(raw.subarray(16)), d.final()]).toString('utf8')
   assert.equal(plain, phone, '加密必须可逆，且密钥与上游一致')
 })
+
+
+// ── 商汤客户端指纹（来自真实抓包）──────────────────────────
+
+test('商汤：客户端头字段与抓包实测值一致', async () => {
+  const { RACCOON_CLIENT, RACCOON_USER_AGENT } = await import('../src/providers/raccoon.js')
+
+  // 这四个值全部来自 mitmproxy 拦截官方客户端得到的真实请求头。
+  // 改错任何一个都会让请求看起来不像官方客户端。
+  assert.equal(RACCOON_CLIENT.platform, 'desktop-windows')
+  assert.equal(RACCOON_CLIENT.version, '1.3.0', 'version 没有 v 前缀')
+  assert.equal(RACCOON_CLIENT.name, 'raccoon-work', '不是包名 @raccoonoffice-desktop')
+  assert.equal(RACCOON_CLIENT.origin, 'raccoon-desktop://shell', 'Origin 是自定义协议')
+
+  // UA 必须含产品名与真实内核版本
+  assert.ok(RACCOON_USER_AGENT.includes('商汤小浣熊/1.3.0'))
+  assert.ok(RACCOON_USER_AGENT.includes('Chrome/146.0.7680.72'), '内核版本要对上，否则与 Electron 版本矛盾')
+  assert.ok(RACCOON_USER_AGENT.includes('Electron/41.0.1'))
+})
+
+test('商汤：UA 含中文，必须转成字节形态才能放进 HTTP 头', async () => {
+  const { RACCOON_USER_AGENT, RACCOON_USER_AGENT_WIRE } = await import('../src/providers/raccoon.js')
+
+  // 原始形态含中文「商汤小浣熊」，直接放进 Headers 会抛
+  // "Cannot convert argument to a ByteString"
+  assert.throws(
+    () => new Headers({ 'User-Agent': RACCOON_USER_AGENT }),
+    /ByteString/,
+    '这是为什么需要 wire 形态——先把这条失败固定下来',
+  )
+
+  // wire 形态可用，且能无损还原
+  const headers = new Headers({ 'User-Agent': RACCOON_USER_AGENT_WIRE })
+  assert.ok(headers.get('user-agent').length > 0)
+  assert.equal(
+    Buffer.from(RACCOON_USER_AGENT_WIRE, 'latin1').toString('utf8'),
+    RACCOON_USER_AGENT,
+    'wire 形态必须能还原成原文，否则发出去的字节与客户端不一致',
+  )
+  // 字节层面与客户端一致
+  assert.equal(
+    Buffer.from(RACCOON_USER_AGENT_WIRE, 'latin1').toString('hex'),
+    Buffer.from(RACCOON_USER_AGENT, 'utf8').toString('hex'),
+  )
+})
