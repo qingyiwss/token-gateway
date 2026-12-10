@@ -7,6 +7,55 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-10
+
+从一个渠道变成一个网关。加入商汤渠道、组合路由、渠道级熔断，
+界面全面按渠道重构。
+
+From a single-channel proxy to a real gateway: multi-channel support,
+combo routing, per-channel circuit breaking, and a UI that finally treats
+"channel" as a first-class axis.
+
+### Added / 新增
+
+- 商汤（Raccoon）渠道：微信扫码登录 · Raccoon channel with WeChat scan login
+- 组合路由 `combo/xxx`：同模型跨渠道分流，支持权重与兜底通道 · Combo routing for cross-channel distribution with weights and fallback members
+- 渠道级熔断：高危错误停用整条渠道，人工解除 · Channel-level circuit breaker for high-risk upstream errors, manual recovery
+- 全局续期与回填昵称 · Global token refresh and nickname backfill
+- 按渠道分组的账号、模型、租户白名单视图 · Account, model and allowlist views grouped by channel
+- 企业微信 webhook 告警（可配置，默认关闭）· WeCom webhook alerts, opt-in
+
+### Changed / 变更
+
+- 负载均衡改为两级：先按模型定渠道，再在渠道内选号 · Load balancing is now two-level: resolve channels by model, then rank accounts within the channel
+- 商汤余额、昵称改为通过上游接口实时查询 · Raccoon balance and nickname now queried from upstream
+- 租户白名单从扁平数组改为按渠道分组（旧格式读取仍兼容）· Tenant allowlists moved from a flat array to per-channel groups, read-compatible with the old shape
+- 界面改为侧边栏布局，概览并入账号页 · Sidebar layout; overview merged into accounts
+- 添加账号改为独立页面与分步流程 · Adding an account is its own view with a stepped flow
+
+### Fixed / 修复
+
+- 登录与对话请求硬编码走单一渠道，第二个渠道完全不可用 · Login and chat were hardcoded to one provider, making any second channel unusable
+- 进入管理台时租户从不加载，面板永远显示「加载中」· Tenants never loaded on entering the console
+- 白名单解析只认数组，分组格式被当成「不限」而静默放行一切模型 · Allowlist parsing only accepted arrays, so the grouped shape parsed as "unrestricted" and silently allowed everything
+- 高危错误（风控/封禁）被归类为不可重试，一个号被封会让整个渠道报错 · High-risk errors were non-retryable, so one banned account broke the whole channel
+- 同一上游用户扫码两次会产生两条账号记录 · Scanning twice created two accounts for one upstream user
+
+### Security / 安全
+
+- 新增 `AGENTS.md`：明确禁止对共享账号做批量探测（此前为查商汤协议对该账号
+  连发约 40 次请求，触发风控封禁数小时）· New AGENTS.md rule forbidding batch
+  probing against shared upstream accounts, after a ~40-request burst tripped
+  Raccoon's risk control and banned the account for hours
+
+### Notes / 说明
+
+- 商汤手机号登录不可用：需要真实的阿里云滑块产物，服务端无法生成。只支持扫码。
+- Phone-number login for Raccoon is not supported: it requires a genuine Aliyun
+  slider token that cannot be produced server-side. Scan login only.
+
+---
+
 ## [1.4.0] - 2026-12-10
 
 显示每个账号的**真实积分余额**，并按到期紧迫度决定先烧哪个号。
