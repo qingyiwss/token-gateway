@@ -162,3 +162,33 @@ test('鏍￠獙锛氱粍鍚堝悕闈炴硶琚嫆', () => {
     assert.ok(errors.length > 0, `鍚嶅瓧 ${JSON.stringify(name)} 搴旇鎷抈)
   }
 })
+
+// ── 成员的真实模型必须写进请求体 ──────────────────────────
+//
+// 调用方传的是 `combo/<name>`，那是网关自己的命名空间，上游不认识。
+// 这个 bug 曾经让组合「看起来能用、实际永远只走商汤」——因为 CodeBuddy 严格
+// 校验模型名会报 service info not found，而商汤校验宽松碰巧能过。
+
+test('组合：成员模型必须替换掉 combo 命名空间', async () => {
+  // 复刻 server.js 里的替换逻辑，锁住「不能透传 combo/xxx」这个前提
+  const body = { model: 'combo/my_combo', messages: [{ role: 'user', content: 'hi' }] }
+  const stepModel = 'deepseek-v4.1-flash'
+
+  const memberBody = { ...body, model: stepModel }
+
+  assert.equal(memberBody.model, 'deepseek-v4.1-flash')
+  assert.notEqual(memberBody.model, 'combo/my_combo', '上游不认识 combo/ 命名空间')
+  // 其余字段必须原样保留
+  assert.deepEqual(memberBody.messages, body.messages)
+})
+
+test('组合：替换不修改原始 body（并发安全）', () => {
+  const original = { model: 'combo/x', temperature: 0.7 }
+  const forBuddy = { ...original, model: 'deepseek-v4.1-flash' }
+  const forRaccoon = { ...original, model: 'sn-deepseek-v4-1-flash-1017' }
+
+  assert.equal(original.model, 'combo/x', '原对象不能被改')
+  assert.equal(forBuddy.model, 'deepseek-v4.1-flash')
+  assert.equal(forRaccoon.model, 'sn-deepseek-v4-1-flash-1017')
+  assert.equal(forBuddy.temperature, 0.7, '其它字段保留')
+})

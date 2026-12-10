@@ -256,14 +256,31 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
         const picked = await pool.pick(step.model, tried, step.provider)
         if (picked === null) {
-          // 本渠道没有更多可用账号，进下一个 step
-          if (attempt === 0) attempted.push(`${step.provider}/${step.model}(无可用账号)`)
+          // 本渠道没有更多可用账号，进下一个 step。
+          // ⚠️ 这里必须打日志：否则「组合总是落到某个渠道」时，
+          // 运维只能看到成功那侧，看不到另一侧是被跳过了还是失败了。
+          if (attempt === 0) {
+            attempted.push(`${step.provider}/${step.model}(无可用账号)`)
+            log(`[combo] ${name} 跳过 ${step.provider}/${step.model}：无可用账号`)
+          } else {
+            log(`[combo] ${name} 跳过 ${step.provider}/${step.model}：已试 ${attempt} 个账号，无更多可用`)
+          }
           break
         }
         tried.add(picked.account.id)
 
         try {
-          const response = await provider.chat(picked.credential, body, {
+          // ⚠️ 必须把 body.model 换成成员的真实模型 ID。
+          //
+          // 调用方传的是 `combo/deepseek_flash_4_1`，那是网关自己的命名空间，
+          // 上游不认识。之前直接透传 body，CodeBuddy 严格校验模型名，于是每个
+          // buddy 成员都报 `service info not found`；商汤那边校验宽松，碰巧能过。
+          // 结果就是「组合看起来能用，实际永远只走商汤」——而且日志里只有成功
+          // 那一条，看不出另一侧全在失败。
+          const memberBody = body !== null && typeof body === 'object'
+            ? { ...body, model: step.model }
+            : body
+          const response = await provider.chat(picked.credential, memberBody, {
             signal,
             timeoutMs: settings.upstreamTimeoutMs,
           })
@@ -292,6 +309,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           pool.release(picked.account.id)
           lastError = error
           attempted.push(`${step.provider}/${step.model}@${picked.account.nickname}(${error?.kind ?? 'error'})`)
+          log(`[combo] ${name} ${step.provider}/${step.model} 账号 ${picked.account.nickname} 失败：${error?.kind ?? 'error'} ${String(error?.message ?? '').slice(0, 80)}`)
 
           // 不可重试的错误（模板拦截等）换号也没意义，放弃整个渠道
           if (error?.retryable === false) break
