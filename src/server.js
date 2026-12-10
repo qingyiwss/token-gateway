@@ -36,6 +36,16 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
 const LOGIN_TTL_MS = 5 * 60 * 1000
 
+/**
+ * 网关对外声明的推理档位。
+ *
+ * 只列上游确实认的三个：low / medium / high。
+ * `max` 与 `minimal` 上游也接受，但前者是另一个生态的档位名、后者在
+ * reasoning_effort 里通常指「关掉思考」，两者都容易让用户误解，所以不声明。
+ * 底层不改写——客户端发什么就发什么，这里只影响选择器显示哪些选项。
+ */
+const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high'])
+
 export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
@@ -94,6 +104,27 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           context_window: model.contextWindow,
           max_output_tokens: model.maxOutputTokens,
           supports_reasoning: model.supportsReasoning,
+          // 推理强度：DSH 这类客户端要的是**结构化的档位清单**，只给一个
+          // `supports_reasoning: true` 它没法渲染选择器，于是「无法选择推理强度」。
+          //
+          // 上游（codebuddy / 商汤）都接受 `reasoning_effort`，实测档位越高
+          // 思考 token 越多（low 13 → max 33），说明这个字段真的生效而不是被忽略。
+          // 所以这里把三个档位声明出去。canonical 用官方常用名，
+          // 客户端发回来时就是 `reasoning_effort: "high"` 这种形式。
+
+          ...(model.supportsReasoning === true
+            ? {
+                reasoning: {
+                  efforts: REASONING_EFFORTS.map(id => ({
+                    id,
+                    name: id.charAt(0).toUpperCase() + id.slice(1),
+                    canonical: id,
+                  })),
+                  default: 'high',
+                  openai_efforts: [...REASONING_EFFORTS],
+                },
+              }
+            : {}),
           // 倍率：base 是上游标价，credits_rate 是**此刻实际生效**的（含促销）
           credits_rate: model.effectiveCreditsRate ?? model.creditsRate ?? null,
           base_credits_rate: model.creditsRate ?? null,
@@ -1823,34 +1854,6 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     collected.sort((a, b) =>
       String(a.provider).localeCompare(String(b.provider)) || String(a.id).localeCompare(String(b.id)))
 
-    // 组合也要出现在列表里，否则用户只能靠猜名字调用。
-    //
-    // 组合的服务端名字是 `combo/<name>`，若列表里只给 `<name>`，用户会直接
-    // 拿它去调然后 404（我自己就这么踩过）。所以明确给出 `combo/<name>`，
-    // 并在 description 里写清成员顺序。
-    if (comboStore !== null) {
-      try {
-        const comboState = await comboStore.read()
-        for (const combo of comboState.combos ?? []) {
-          if (combo.enabled === false) continue
-          const members = (combo.members ?? [])
-            .filter(m => m.enabled !== false)
-            .map(m => `${m.provider}/${m.model}`)
-            .join(' → ')
-          collected.push({
-            id: `combo/${combo.name}`,
-            name: combo.description || combo.name,
-            object: 'model',
-            owned_by: 'combo',
-            provider: 'combo',
-            isCombo: true,
-            description: members === '' ? '组合路由' : `组合：${members}`,
-          })
-        }
-      } catch (error) {
-        log(`[models] 读取组合失败：${error?.message ?? error}`)
-      }
-    }
 
     if (collected.length > 0) {
       modelsCache.value = collected
@@ -1890,6 +1893,10 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
             provider: 'combo',
             isCombo: true,
             description: members === '' ? '组合路由' : `组合：${members}`,
+            // 组合也要声明推理档位，否则在客户端里选不了强度。
+            // 判据是「全部主成员都支持」——混一个不支持的进来，抽到它时
+            // reasoning_effort 会被忽略，用户以为选了强度实际没生效。
+            supportsReasoning: comboSupportsReasoning(combo, list),
           })
         }
       } catch (error) {
@@ -1897,6 +1904,27 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       }
       return list
     }
+
+  /**
+   * 组合是否整体支持推理强度。
+   *
+   * 只有全部主成员（非兜底）都支持才算——混一个不支持的进来，
+   * 抽到它时 `reasoning_effort` 会被忽略，用户选了强度却没生效，
+   * 这比干脆不给选项更糟。
+   */
+  function comboSupportsReasoning(combo, catalog) {
+    const primary = (combo.members ?? [])
+      .filter(m => m !== null && typeof m === 'object' && m.enabled !== false && m.fallbackOnly !== true)
+    if (primary.length === 0) return false
+
+    return primary.every(member => {
+      const row = catalog.find(entry =>
+        String(entry.id) === String(member.model)
+        && String(entry.provider ?? '') === String(member.provider),
+      )
+      return row?.supportsReasoning === true
+    })
+  }
 
   // ── 工具 ──────────────────────────────────────────────────
 
