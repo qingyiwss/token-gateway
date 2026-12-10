@@ -569,13 +569,24 @@
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一步 · 确定渠道</h4>
               <p style="margin:0 0 8px">
-                请求带的模型 ID 决定走哪个渠道。同一个模型名在多个渠道都存在时
-                （如 <code>deepseek</code> 系列在 CodeBuddy 和商汤都有），
-                会按模型目录里出现的渠道依次尝试，<b>不会把商汤的模型发给 CodeBuddy 的账号</b>——
-                模型 ID 跨渠道不通用，发过去上游只会报 <code>service info not found</code>。
+                <b>模型 ID 决定渠道</b>，而且基本是一对一。CodeBuddy 与商汤的模型名<b>不重合</b>：
               </p>
+              <div class="guide-code" style="margin:8px 0">CodeBuddy:  deepseek-v4.1-flash   glm-5.3   kimi-k3.1-pro  …
+商汤:      sn-deepseek-v4-1-flash-1017   sn-glm-5-3   sn-kimi-k3-1-pro  …</div>
               <p style="margin:0 0 8px">
-                想人为控制渠道之间的比例，用 <b>组合路由</b>，不要靠改模型名。
+                名字看着像，但是<b>不同的模型</b>，各在各的渠道。所以现在
+                <code>deepseek-v4.1-flash</code> 只会发给 CodeBuddy 账号，
+                <code>sn-deepseek-v4-1-flash-1017</code> 只会发给商汤账号——
+                <b>绝不会把商汤的模型发给 CodeBuddy 的账号</b>（模型 ID 跨渠道不通用，
+                发过去上游只会报 <code>service info not found</code>）。
+              </p>
+              <div class="guide-note" style="margin:8px 0">
+                代码里确实支持「同一个 ID 在多个渠道时按渠道轮换」，但<b>目前一个同名 ID 都没有</b>。
+                这条能力要等两家上了完全同名的模型才会生效。
+              </div>
+              <p style="margin:0 0 8px">
+                想让一个请求在多个渠道之间分流，<b>唯一的办法是建组合路由</b>——
+                那是显式声明「这几个成员可以互换」。直接指定模型 ID 时不会跨渠道。
               </p>
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第二步 · 筛选候选账号</h4>
