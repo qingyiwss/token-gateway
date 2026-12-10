@@ -18,12 +18,18 @@ import {
   classifyError,
   UpstreamError,
   ENDPOINT,
+  API_DOMAIN,
   USER_AGENT,
 } from '../upstream.js'
 
 export const buddyProvider = {
   id: 'buddy',
   displayName: 'CodeBuddy',
+
+  // 签到接口用的产品标识。与对话请求同一套（上游对两者的校验一致）。
+  apiDomain: API_DOMAIN,
+  productCode: 'codebuddy',
+  deploymentType: 'SaaS',
   // 该渠道的模型 ID 不带统一前缀，靠模型目录判断归属，这里留空
   modelPrefixes: [],
   endpoint: ENDPOINT,

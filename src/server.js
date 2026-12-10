@@ -26,6 +26,10 @@ import { isComboModel, comboNameOf, planComboAttempts, validateCombo } from './c
 import { normalizeCombo } from './combo-store.js'
 import { getProvider, hasProvider, listProviders } from './providers/registry.js'
 import { classifyHighRisk, notifyWebhook } from './breaker.js'
+import {
+  fetchBuddyCheckinStatus, claimBuddyCheckin,
+  prepareRaccoonClaim, claimRaccoonPoints,
+} from './claim.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -1128,6 +1132,157 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         },
       })
       json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
+      return
+    }
+
+    // ── 每日签到 / 领取积分 ─────────────────────────────────
+    //
+    // 与续期一样：**串行**处理，账号之间留间隔。
+    // 签到是写操作，瞬时并发容易触发风控。
+    if (sub === '/claims/status' && method === 'GET') {
+      const state = await store.read()
+      const results = []
+
+      for (const account of state.accounts) {
+        if (account.enabled === false) continue
+        const providerId = String(account.provider ?? 'buddy')
+        if (!hasProvider(providerId)) continue
+
+        const provider = getProvider(providerId)
+        // 只有 buddy 有纯 API 的签到状态查询
+        if (providerId !== 'buddy') {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: false,
+            reason: '该渠道领取需要人机验证，暂不支持自动领取',
+          })
+          continue
+        }
+
+        try {
+          const status = await fetchBuddyCheckinStatus(account.credential, provider)
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: true,
+            ...(status === null
+              ? { ok: false, reason: '查询失败' }
+              : {
+                ok: true,
+                claimable: status.active && !status.todayCheckedIn,
+                todayCheckedIn: status.todayCheckedIn,
+                dailyCredit: status.dailyCredit,
+                streakDays: status.streakDays,
+                totalCredits: status.totalCredits,
+                activityName: status.activityName,
+                endTime: status.endTime,
+              }),
+          })
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: true,
+            ok: false,
+            reason: String(error?.message ?? error).slice(0, 150),
+          })
+        }
+        await new Promise(resolve => setTimeout(resolve, 300))
+      }
+
+      json(res, 200, { results })
+      return
+    }
+
+    if (sub === '/claims/run' && method === 'POST') {
+      const state = await store.read()
+      const results = []
+
+      for (const account of state.accounts) {
+        if (account.enabled === false) continue
+        const providerId = String(account.provider ?? 'buddy')
+        if (providerId !== 'buddy' || !hasProvider(providerId)) continue
+
+        try {
+          const outcome = await claimBuddyCheckin(account.credential, getProvider(providerId))
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            ...outcome,
+          })
+          if (outcome.kind === 'claimed') {
+            log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
+          }
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            kind: 'failed',
+            message: String(error?.message ?? error).slice(0, 150),
+          })
+        }
+        // 签到是写操作，账号之间留足够间隔
+        await new Promise(resolve => setTimeout(resolve, 800))
+      }
+
+      const claimed = results.filter(r => r.kind === 'claimed')
+      const totalCredit = claimed.reduce((sum, r) => sum + (r.credit ?? 0), 0)
+      log(`[claim] 签到完成：${claimed.length}/${results.length} 成功，共 ${totalCredit} credit`)
+      json(res, 200, { results, claimedCount: claimed.length, totalCredit })
+      return
+    }
+
+    // 商汤：只申请令牌，不领取（安全，不消耗额度）
+    const prepareMatch = /^\/claims\/prepare\/([^/]+)$/.exec(sub)
+    if (prepareMatch !== null && method === 'POST') {
+      const accountId = decodeURIComponent(prepareMatch[1])
+      const state = await store.read()
+      const account = state.accounts.find(a => a.id === accountId)
+      if (account === undefined) {
+        json(res, 404, { error: '账号不存在' })
+        return
+      }
+      if (account.provider !== 'raccoon') {
+        json(res, 400, { error: '该渠道不需要 prepare 步骤' })
+        return
+      }
+
+      const prepared = await prepareRaccoonClaim(account.credential, getProvider('raccoon'))
+      json(res, prepared.ok ? 200 : 502, prepared)
+      return
+    }
+
+    // 商汤：带滑块结果提交领取
+    if (sub === '/claims/raccoon' && method === 'POST') {
+      const body = await readJson(req)
+      if (body === null) {
+        json(res, 400, { error: '请求体不是合法 JSON' })
+        return
+      }
+      const accountId = String(body.accountId ?? '')
+      const state = await store.read()
+      const account = state.accounts.find(a => a.id === accountId)
+      if (account === undefined) {
+        json(res, 404, { error: '账号不存在' })
+        return
+      }
+
+      const outcome = await claimRaccoonPoints(account.credential, getProvider('raccoon'), {
+        claimToken: String(body.claimToken ?? ''),
+        captchaParam: String(body.captchaParam ?? ''),
+      })
+      if (outcome.kind === 'claimed') {
+        log(`[claim] ${account.nickname} 领到 ${outcome.points} points`)
+        // 余额变了，清缓存让下次查询拿到新值
+        pool.invalidateBalance(account.id)
+      }
+      json(res, outcome.kind === 'claimed' ? 200 : 400, outcome)
       return
     }
 

@@ -683,6 +683,13 @@ export const raccoonProvider = {
   endpoint: RACCOON_API_BASE,
   userAgent: RACCOON_USER_AGENT,
 
+  // 签到接口共用这套头构造——商汤对签到与对话的身份校验一致，
+  // 缺 X-Client-* 会被判非官方客户端。
+  headerBuilder: (credential) => {
+    const { Authorization: _ignored, ...rest } = authHeaders(credential)
+    return rest
+  },
+
   chat: raccoonChat,
   fetchModels: raccoonFetchModels,
   fetchBalance: raccoonFetchBalance,
