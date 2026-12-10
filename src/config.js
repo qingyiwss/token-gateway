@@ -39,7 +39,7 @@ export class Config {
       upstreamTimeoutMs: numberOr(env.CBG_UPSTREAM_TIMEOUT_MS, stored?.upstreamTimeoutMs, 300_000),
       maxRetries: numberOr(env.CBG_MAX_RETRIES, stored?.maxRetries, 3),
       logFile: String(env.CBG_LOG_FILE ?? stored?.logFile ?? ''),
-      // 企业微信「群机器人」webhook。为空则不推送。
+      // 企业微信「消息推送」webhook。为空则不推送。
       //
       // 环境变量优先于配置文件：容器部署时用 CBG_WECOM_WEBHOOK 更省事，
       // 也避免把 webhook key 写进挂载的 config.json。
