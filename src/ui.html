@@ -557,6 +557,134 @@
         <div class="view-head">
           <h2>账号</h2>
           <p>服务概览与每个账号的余额、今日消耗、限流状态。余额查询有 60 秒缓存。</p>
+
+          <details class="guide" style="margin-top:12px">
+            <summary>请求是怎么分到这些账号的（默认规则）</summary>
+            <div class="guide-body">
+
+              <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
+                <b>一句话</b>：每个请求先确定渠道（由模型决定），再在该渠道的账号里
+                按 <b>余额 → 在途数 → 最久未用</b> 三级排序取第一个。失败就换下一个号。
+              </div>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一步 · 确定渠道</h4>
+              <p style="margin:0 0 8px">
+                请求带的模型 ID 决定走哪个渠道。同一个模型名在多个渠道都存在时
+                （如 <code>deepseek</code> 系列在 CodeBuddy 和商汤都有），
+                会按模型目录里出现的渠道依次尝试，<b>不会把商汤的模型发给 CodeBuddy 的账号</b>——
+                模型 ID 跨渠道不通用，发过去上游只会报 <code>service info not found</code>。
+              </p>
+              <p style="margin:0 0 8px">
+                想人为控制渠道之间的比例，用 <b>组合路由</b>，不要靠改模型名。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第二步 · 筛选候选账号</h4>
+              <p style="margin:0 0 6px">以下账号<b>直接排除</b>，不参与本次选号：</p>
+              <ul style="margin:0 0 10px;padding-left:18px">
+                <li>已停用的（<span class="tag off">停用</span>）</li>
+                <li>需重新登录的、处于重新登录冷却期的</li>
+                <li>所属渠道被熔断的（渠道级风控触发后整体停用，需手动恢复）</li>
+                <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
+                <li>本次请求已经试过的</li>
+              </ul>
+              <p style="margin:0 0 10px">
+                剩下里再分两组：凭据在 <code>10 分钟</code> 内会过期的排到后面。
+                有好号时不用快过期的，全快过期时才用。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三步 · 三级排序</h4>
+              <p style="margin:0 0 8px">
+                <b>字典序</b>比较：只有前一档相同才比下一档。不是加权求和。
+              </p>
+              <table style="width:100%;font-size:12.5px;border-collapse:collapse;margin-bottom:10px">
+                <tr style="color:var(--text-dim)">
+                  <th style="text-align:left;padding:4px 8px 4px 0;font-weight:500">优先级</th>
+                  <th style="text-align:left;padding:4px 8px;font-weight:500">判据</th>
+                  <th style="text-align:left;padding:4px 8px;font-weight:500">为什么</th>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">1</td>
+                  <td style="padding:4px 8px"><b>余额档次</b><br>
+                    <span class="muted" style="font-size:11.5px">有 15 天内到期的 → 长期积分 → 读不到余额</span>
+                  </td>
+                  <td style="padding:4px 8px">快到期的积分不用就作废，优先烧掉</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">2</td>
+                  <td style="padding:4px 8px"><b>当前在途数</b><br>
+                    <span class="muted" style="font-size:11.5px">正在处理请求少的优先</span>
+                  </td>
+                  <td style="padding:4px 8px">并发请求不压到同一个账号上</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">3</td>
+                  <td style="padding:4px 8px"><b>最久未用</b><br>
+                    <span class="muted" style="font-size:11.5px">上次使用时间最早的优先</span>
+                  </td>
+                  <td style="padding:4px 8px">实现账号轮转，把负载摊开</td>
+                </tr>
+              </table>
+              <p style="margin:0 0 8px">
+                余额读不到时按「未知」处理排最后——不因为查不到就把它当没余额，也不假装它有钱。
+                余额缓存在 <b>60 秒</b>有效，所以刚消耗完的账号可能还显示旧档次。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第四步 · 失败后怎么办</h4>
+              <table style="width:100%;font-size:12.5px;border-collapse:collapse;margin-bottom:10px">
+                <tr style="color:var(--text-dim)">
+                  <th style="text-align:left;padding:4px 8px 4px 0;font-weight:500">上游报什么</th>
+                  <th style="text-align:left;padding:4px 8px;font-weight:500">网关怎么做</th>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">限流 / 额度用完</td>
+                  <td style="padding:4px 8px">给这个<b>账号 × 模型</b>打限流标记，<b>换下一个号</b>立即重试</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">鉴权失败</td>
+                  <td style="padding:4px 8px">标记需重新登录，<b>换下一个号</b></td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">服务端错误</td>
+                  <td style="padding:4px 8px">记一次失败，<b>换下一个号</b></td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">模板拦截等</td>
+                  <td style="padding:4px 8px"><b>不换号</b>，直接把错误返回——换号也是同样结果</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">高危错误<br>
+                    <span class="muted" style="font-size:11.5px">如账号被封</span>
+                  </td>
+                  <td style="padding:4px 8px">整个<b>渠道</b>熔断，所有账号停用，<b>需手动恢复</b></td>
+                </tr>
+              </table>
+              <p style="margin:0 0 8px">
+                最多重试 <code>3</code> 次。全部账号都失败时返回错误，不会偷偷换一个模型。
+              </p>
+
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">几个容易误解的点</h4>
+              <ul style="margin:0 0 8px;padding-left:18px">
+                <li>
+                  <b>不会跨渠道换模型。</b>调用方指定 <code>glm-5.3</code>，上游收到的就是
+                  <code>glm-5.3</code>。某个模型全池限流时返回 <code>429</code> + 解禁时间，
+                  而不是换一个能跑的。唯一例外是你显式选了组合路由。
+                </li>
+                <li>
+                  <b>余额档次优先于轮转。</b>如果某账号有即将到期的积分，它会连续被选中直到那部分烧完，
+                  这段时间内轮转不起作用。这是有意的。
+                </li>
+                <li>
+                  <b>限流是账号 × 模型。</b>某账号对 <code>glm-5.3</code> 限流，不影响它对
+                  <code>deepseek-v4-flash</code> 的使用。
+                </li>
+                <li>
+                  <b>「今日消耗」不等于是这个号烧的。</b>它统计的是这个账号今天的消耗，
+                  与选号顺序无关，只看历史。
+                </li>
+              </ul>
+
+            </div>
+          </details>
         </div>
         <div id="channelWarning" hidden></div>
         <div id="claimWarning" hidden></div>
