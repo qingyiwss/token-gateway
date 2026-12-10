@@ -242,6 +242,46 @@
   .empty { color: var(--muted); padding: 22px 0; text-align: center; font-size: 13px; }
   .empty a { color: var(--accent); }
 
+  /* 配置教程 */
+  .guide {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 10px 14px;
+    background: #12151b;
+  }
+  .guide summary {
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--accent);
+    user-select: none;
+  }
+  .guide summary:hover { text-decoration: underline; }
+  .guide-body { margin-top: 12px; font-size: 12.5px; line-height: 1.75; }
+  .guide-steps { margin: 0 0 14px; padding-left: 20px; }
+  .guide-steps li { margin-bottom: 12px; }
+  .guide-steps li b { color: var(--text); }
+  .guide-code {
+    background: #0c0e13;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin: 6px 0;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--text-dim);
+  }
+  .guide-note {
+    background: #171a21;
+    border-left: 3px solid var(--line-strong);
+    padding: 9px 12px;
+    margin-top: 10px;
+    border-radius: 0 6px 6px 0;
+    font-size: 12.5px;
+  }
+  .guide-note b { color: var(--text-dim); }
+
   /* 开关 */
   .switch-label {
     display: inline-flex;
@@ -536,7 +576,7 @@
           <div class="view-head" style="margin-bottom:12px">
             <h2 style="font-size:14px">定时签到</h2>
             <p style="font-size:12.5px">
-              codebuddy 每天领新积分；商汤把当天已发的积分有效期延到 7 天。两者都无需人工验证。
+              codebuddy 每天自动领取新积分。商汤已改为手动领取（上游有验证码），这里只检查状态并在未领时提醒。
             </p>
           </div>
           <div class="row" style="margin-bottom:14px">
@@ -556,6 +596,78 @@
             <span class="muted" id="schedNext" style="font-size:12px"></span>
           </div>
           <div id="schedHistory"></div>
+        </section>
+
+        <section class="panel">
+          <div class="view-head" style="margin-bottom:12px">
+            <h2 style="font-size:14px">通知</h2>
+            <p style="font-size:12.5px">
+              渠道熔断与商汤待领取会推到企业微信。不配置也不影响其它功能。
+            </p>
+          </div>
+
+          <div class="row" style="margin-bottom:12px">
+            <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微群机器人 Webhook 地址…"
+              autocomplete="off" spellcheck="false" aria-label="企业微信 Webhook 地址"
+              style="flex:1;min-width:280px">
+            <button id="btnSaveWecom" class="primary">保存</button>
+            <button id="btnTestWecom">发送测试</button>
+            <button id="btnClearWecom">清除</button>
+          </div>
+          <div id="wecomStatus" class="muted" style="font-size:12.5px;margin-bottom:14px"></div>
+
+          <details class="guide">
+            <summary>怎么拿到 Webhook 地址（4 步）</summary>
+            <div class="guide-body">
+              <ol class="guide-steps">
+                <li>
+                  <b>建一个群</b><br>
+                  在企业微信里新建群聊，建议叫「网关告警」之类的名字，只放这个机器人——
+                  熔断告警和日常聊天混在一起容易被忽略。
+                </li>
+                <li>
+                  <b>添加群机器人</b><br>
+                  打开这个群 → 右上角 <code>⋯</code> → <b>群机器人</b> → <b>添加机器人</b> →
+                  起个名字（如「Token Gateway」）→ 确认。
+                </li>
+                <li>
+                  <b>复制 Webhook 地址</b><br>
+                  建好后会显示一串地址，形如：
+                  <pre class="guide-code">https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</pre>
+                  点「复制」。
+                </li>
+                <li>
+                  <b>粘到上面的输入框，点「保存」</b><br>
+                  然后点「发送测试」——群里应该立刻收到一条消息。
+                  收不到就看下面的排查。
+                </li>
+              </ol>
+
+              <div class="guide-note">
+                <b>这个地址等同于凭据</b>：拿到它的人能往你群里发消息。
+                所以保存后页面只显示末尾 8 位，不会回显完整地址。
+                存在服务器的 <code>config.json</code> 里（权限 600），不会进 git。
+              </div>
+
+              <div class="guide-note">
+                <b>收不到消息时依次检查</b>
+                <ul style="margin:6px 0 0;padding-left:18px">
+                  <li>机器人是否还在群里（被移出就失效）</li>
+                  <li>地址是否完整（少一个字符都不行，注意别漏掉 <code>?key=</code>）</li>
+                  <li>服务器能否访问 <code>qyapi.weixin.qq.com</code>（在容器里 <code>curl</code> 一下）</li>
+                  <li>企微群是否设置了「机器人消息免打扰」</li>
+                </ul>
+              </div>
+
+              <div class="guide-note">
+                <b>会推送什么</b>
+                <ul style="margin:6px 0 0;padding-left:18px">
+                  <li><b>渠道熔断</b>：某个渠道触发高危错误、被整体停用时</li>
+                  <li><b>商汤待领取</b>：定时任务发现当天积分还没领时（每天最多一条）</li>
+                </ul>
+              </div>
+            </div>
+          </details>
         </section>
       </div>
 
@@ -800,6 +912,7 @@ async function enter(key) {
     await loadCombos()
     await loadUsage()
     await loadSchedule()
+    await loadNotifySettings()
     void refreshClaimStatus()
     paintNavCounts()
     // 渠道卡片是静态的，进后台时渲染一次即可
@@ -961,6 +1074,73 @@ async function fillNicknames() {
   } finally {
     button.disabled = false
     button.textContent = '回填昵称'
+  }
+}
+
+// ── 通知设置（企业微信）─────────────────────────────────
+
+async function loadNotifySettings() {
+  try {
+    const s = await api('/settings/notify')
+    const status = $('wecomStatus')
+    if (s.wecomConfigured) {
+      status.innerHTML = `<span class="tag ok">已配置</span> <span class="mono">${escapeHtml(s.wecomHint)}</span>`
+      // 不回填完整地址（含 key，等同凭据），放个占位提示
+      $('wecomUrl').placeholder = '已配置，粘贴新地址可替换…'
+    } else {
+      status.innerHTML = '<span class="tag off">未配置</span> 熔断与待领取通知不会推送'
+      $('wecomUrl').placeholder = '粘贴企微群机器人 Webhook 地址…'
+    }
+  } catch (error) {
+    $('wecomStatus').textContent = '读取失败：' + error.message
+  }
+}
+
+async function saveWecom() {
+  const raw = $('wecomUrl').value.trim()
+  if (raw === '') {
+    toast('请先粘贴地址，或用「清除」按钮', 'bad')
+    return
+  }
+  try {
+    const r = await api('/settings/notify', {
+      method: 'POST',
+      body: JSON.stringify({ wecomWebhookUrl: raw }),
+    })
+    $('wecomUrl').value = ''
+    await loadNotifySettings()
+    toast('已保存，可以点「发送测试」验证', 'ok')
+  } catch (error) {
+    toast('保存失败：' + error.message, 'bad')
+  }
+}
+
+async function testWecom() {
+  const button = $('btnTestWecom')
+  button.disabled = true
+  button.textContent = '发送中…'
+  try {
+    await api('/settings/notify/test', { method: 'POST' })
+    toast('测试消息已发出，去群里看看', 'ok')
+  } catch (error) {
+    toast(error.message, 'bad')
+  } finally {
+    button.disabled = false
+    button.textContent = '发送测试'
+  }
+}
+
+async function clearWecom() {
+  if (!confirm('清除 webhook 配置？之后熔断与待领取不会再推送。')) return
+  try {
+    await api('/settings/notify', {
+      method: 'POST',
+      body: JSON.stringify({ wecomWebhookUrl: '' }),
+    })
+    await loadNotifySettings()
+    toast('已清除', 'ok')
+  } catch (error) {
+    toast('清除失败：' + error.message, 'bad')
   }
 }
 
@@ -2488,6 +2668,9 @@ $('btnDailyClaim').onclick = dailyClaim
 $('btnSaveSchedule').onclick = saveSchedule
 $('btnRunSchedule').onclick = runScheduleNow
 $('btnRaccoonClaim').onclick = raccoonClaim
+$('btnSaveWecom').onclick = saveWecom
+$('btnTestWecom').onclick = testWecom
+$('btnClearWecom').onclick = clearWecom
 
 // 添加账号流程的按钮
 $('btnStartLogin').onclick = beginLogin
