@@ -160,46 +160,45 @@ export async function claimBuddyCheckin(credential, product) {
 }
 
 /**
- * 商汤的「每日签到」。
+ * 商汤的每日积分：**只能手动领取**。
  *
- * ## 它到底是什么
+ * ## 规则变更（2026-12-09 官方公告）
  *
- * 小浣熊的每日积分是**服务端每天 0 点自动发放**的，不需要"点领取"。
- * 网页原文：「每日积分每天 0 点发放，默认当天 24:00 失效；当天登录过，
- * 有效期延长到 7 天」。
+ * > 即日起，商汤小浣熊每日积分领取方式已调整为手动领取，每日积分额度保持不变，
+ * > 领取后仍可使用 7 天。
  *
- * 所以这里做的「签到」= 触发一次登录信号，把当天那笔积分的有效期从 1 天
- * 延到 7 天。**它不产生新积分**，但它是保住已有积分的唯一办法。
+ * 变更前是「每天 0 点服务端自动发放，当天登录过就把有效期延到 7 天」——
+ * 那时调一次 `user_info` 就算签到。现在不会自动发了，`user_info` 什么也不触发。
  *
- * ## 流程（照 dsh-model 的 xiaohuanxiongRunOne）
+ * ## 领取为什么不能自动
  *
+ * 领取三步：`prepare` 拿令牌 → 过阿里云验证码拿 `captcha_param` → 提交。
+ * 验证码类型是 **TRACELESS（无感验证）**，不弹滑块，靠浏览器指纹与行为特征
+ * 静默判定。
+ *
+ * 实测：无头 Chromium 能拿到格式完全合法的 `captcha_param`（1750 字节，
+ * 与真实浏览器同一结构），但提交被拒 `1000201 captcha_invalid`。
+ * 也就是说 TRACELESS 认出了无头环境。这条路不是工具问题，是对抗风控。
+ *
+ * ## 所以这里只做「查状态」，不做「领取」
+ *
+ * 定时任务读一次状态，没领就提醒。用户自己在浏览器里领——那一步本来
+ * 也只需点两下。
+ *
+ * ## 判据
+ *
+ * `GET /api/web/office/v3/setting_info` 的 `data.daily_point_claim`：
+ *
+ * ```json
+ * {"enabled": true, "status": "claimable" | "claimed", "points": 300,
+ *  "business_date_timestamp": 1796832000000}
  * ```
- * ① GET /points/v2/bills   签到前看一次
- * ② GET /auth/v1/user_info 这就是"当天登录"信号
- * ③ GET /points/v2/bills   签到后再看
- * ④ GET /points/v1/balance 顺带取余额
- * ```
  *
- * ## 「今天签过没」的判据
- *
- * 不是看有没有今天的 `daily_grant` —— 0 点自动发的那笔也有。要看它的
- * `expire_at` 有没有晚于今天 23:59:59.999。0 点刚发时是当天 24:00，
- * 续期后才会变成 7 天后。
- *
- * ## 为什么不用 /points/v2/daily-claim
- *
- * 那条路要真实的阿里云滑块产物（`captcha_param` 里的 certifyId + deviceToken
- * 需要真人鼠标轨迹）。实测 `captcha_param: "{}"` 返回 `1000201 captcha_invalid`。
- * 它只在「当天漏掉、想补领」时才有用，而 0 点已自动发放，不补也不会损失。
- * 所以签到走这条无需验证的路。
+ * 这是权威信号。`prepare` 不能用作判据——已领的账号它也返回令牌。
+ * `bills` 里的 `daily_grant` 也能判（有=已领），作为兜底。
  */
 
-/**
- * 北京时间日期键 YYYY-MM-DD。
- *
- * 非法日期返回空串而不是抛 RangeError——上游的 `grant_at` 偶尔会是空串或
- * 非 ISO 格式，那不该让整个签到流程崩掉。
- */
+/** 北京时间日期键 YYYY-MM-DD */
 export function beijingDayKey(date = new Date()) {
   const ms = date instanceof Date ? date.getTime() : Number.NaN
   if (!Number.isFinite(ms)) return ''
@@ -223,10 +222,9 @@ function billItems(body) {
 }
 
 /**
- * 看账单里今天的每日积分状态。
+ * 看账单里今天的每日积分状态（`setting_info` 不可用时的兜底判据）。
  *
  * 返回 `{ granted: false }` 或 `{ granted: true, extended, points, expireAt }`。
- * `extended === true` 表示有效期已延到明天之后 —— 即「今天签过了」。
  */
 export function todayGrantOf(items, now = new Date()) {
   const today = beijingDayKey(now)
@@ -245,7 +243,6 @@ export function todayGrantOf(items, now = new Date()) {
   const expireMs = Date.parse(String(grant.expire_at ?? ''))
   return {
     granted: true,
-    // 关键判据：有效期晚于今天 24:00 才算续上了
     extended: Number.isFinite(expireMs) && expireMs > dayEndMs(today),
     points: Math.abs(Number(grant.points ?? 0)) || 0,
     expireAt: String(grant.expire_at ?? ''),
@@ -269,102 +266,87 @@ async function raccoonGet(path, credential, timeoutMs = 25_000) {
   }
 }
 
-/** 读一次今天的账单条目。失败返回空数组（上层按「没记录」处理）。 */
-async function fetchRaccoonBills(credential) {
-  const result = await raccoonGet('/api/web/points/v2/bills?paging.limit=20&type=all', credential)
-  if (result.status !== 200) return []
-  return billItems(result.body)
-}
+/**
+ * 查商汤账号今天的领取状态。
+ *
+ * 返回：
+ * - `claimable: true`  今天还能领（`points` 是可领额度）
+ * - `claimable: false` 今天已领
+ * - `claimable: null`  查不到（token 失效或接口异常），附 `reason`
+ *
+ * 这是**只读**操作，可以放心地按任意频率调用。
+ */
+export async function fetchRaccoonClaimStatus(credential) {
+  // 主判据：setting_info
+  const setting = await raccoonGet('/api/web/office/v3/setting_info', credential)
 
-/** 读余额。失败返回 null。 */
-async function fetchRaccoonBalance(credential) {
-  const result = await raccoonGet('/api/web/points/v1/balance', credential)
-  if (result.status !== 200) return null
-  const data = result.body?.data
-  if (data === null || typeof data !== 'object') return null
-  const total = Number(data.available_points ?? data.total ?? 0)
-  return Number.isFinite(total) ? total : null
+  if (setting.status === 401 || setting.status === 403) {
+    return { claimable: null, reason: '登录已失效，请重新扫码' }
+  }
+
+  const claim = setting.body?.data?.daily_point_claim
+  if (setting.status === 200 && claim !== null && typeof claim === 'object') {
+    const status = String(claim.status ?? '')
+    const enabled = claim.enabled !== false
+    const points = Number(claim.points ?? 0) || 0
+
+    if (!enabled) {
+      return { claimable: false, enabled: false, points: 0, reason: '每日积分活动未开启' }
+    }
+    if (status === 'claimed') {
+      return { claimable: false, enabled: true, points: 0, claimedPoints: points }
+    }
+    if (status === 'claimable') {
+      return { claimable: true, enabled: true, points }
+    }
+    // 其它未知状态：不臆断
+    return { claimable: null, enabled, points, reason: `未知状态 ${status || '(空)'}` }
+  }
+
+  // 兜底：读 bills 看今天有没有 daily_grant
+  const bills = await raccoonGet('/api/web/points/v2/bills?paging.limit=10&type=all', credential)
+  if (bills.status !== 200) {
+    return { claimable: null, reason: `查询失败 HTTP ${bills.status}` }
+  }
+  const grant = todayGrantOf(billItems(bills.body))
+  return grant.granted
+    ? { claimable: false, enabled: true, points: 0, claimedPoints: grant.points, via: 'bills' }
+    : { claimable: true, enabled: true, points: 0, via: 'bills', reason: '未在账单中找到今日发放' }
 }
 
 /**
- * 商汤签到：一个账号跑一遍。
+ * 兼容旧调用点：原本的「商汤签到」。
  *
- * 返回 kind：
- * - `claimed`   续期成功（今天第一次签）
- * - `already`   今天已签过
- * - `no-task`   今天没有 daily_grant（账号当天才注册，或该类型不发每日积分）
- * - `not-yet`   已登录但明细里的有效期还没变（上游明细有延迟）
- * - `needs-login` token 失效
- * - `failed`    其它错误
+ * 新规则下签到不复存在（没有自动发放可续期），这里改为只查状态。
+ * 保留导出名是为了不让调用方改了又漏——实际语义已变成「检查」。
+ *
+ * @deprecated 用 fetchRaccoonClaimStatus
  */
 export async function signInRaccoon(credential) {
-  // ① 签到前
-  const beforeItems = await fetchRaccoonBills(credential)
-  const before = todayGrantOf(beforeItems)
+  const status = await fetchRaccoonClaimStatus(credential)
 
-  // ② 当天登录信号。这一步就是"签到动作"本身。
-  const user = await raccoonGet('/api/web/auth/v1/user_info', credential)
-  if (user.status === 401 || user.status === 403) {
-    return { kind: 'needs-login', message: '登录已失效，请重新扫码' }
+  if (status.claimable === null) {
+    return { kind: 'failed', message: status.reason ?? '查询失败' }
   }
-  if (user.status !== 200) {
-    return { kind: 'failed', message: `user_info 返回 HTTP ${user.status}` }
-  }
-
-  const nickname = String(user.body?.data?.name ?? user.body?.data?.user_name ?? '')
-
-  // ③ 签到后
-  const afterItems = await fetchRaccoonBills(credential)
-  const after = todayGrantOf(afterItems)
-
-  // ④ 余额
-  const balance = await fetchRaccoonBalance(credential)
-
-  const base = {
-    nickname,
-    ...(balance === null ? {} : { balance }),
-  }
-
-  if (!after.granted) {
-    // 今天没有 daily_grant：账号当天才注册，或该类型不发每日积分。
-    // 已登录这件事本身有价值（下次 0 点发的积分会因此存 7 天），所以不算失败。
-    return {
-      kind: 'no-task',
-      ...base,
-      message: '今天的每日积分还没出现在明细里（服务端 0 点发放），已登录',
-    }
-  }
-
-  if (before.granted && before.extended) {
+  if (status.claimable === false) {
     return {
       kind: 'already',
-      ...base,
-      points: before.points,
-      expireAt: before.expireAt,
-      message: `今天已签过，${before.points} 积分有效期已延长`,
+      points: status.claimedPoints ?? 0,
+      message: status.claimedPoints > 0
+        ? `今天已领取 ${status.claimedPoints} 积分`
+        : '今天已领取',
     }
   }
-
-  if (after.extended) {
-    return {
-      kind: 'claimed',
-      ...base,
-      points: after.points,
-      expireAt: after.expireAt,
-      message: `已签到，${after.points} 积分有效期延长到 7 天`,
-    }
-  }
-
+  // 可领但领不了——需要用户在浏览器里手动点
   return {
-    kind: 'not-yet',
-    ...base,
-    points: after.points,
-    expireAt: after.expireAt,
-    message: '已登录，但明细里的有效期还没变（上游有延迟），稍后再确认',
+    kind: 'needs-manual',
+    points: status.points,
+    message: `今日 ${status.points || 300} 积分待领取，需在浏览器中手动领取`,
   }
 }
 
 /**
+ * 商汤：申请领取令牌。/**
  * 商汤：申请领取令牌。
  *
  * 这一步**不需要人机验证**，可以安全调用——它只返回「今天能领多少」，
