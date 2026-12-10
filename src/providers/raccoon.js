@@ -44,7 +44,66 @@
 import crypto from 'node:crypto'
 
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
-export const RACCOON_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+/**
+ * 客户端身份。**全部来自真实抓包**（2026-12-10，mitmproxy 拦截官方客户端）。
+ *
+ * ## 怎么得到的
+ *
+ * 给客户端装 mitmproxy 根证书后抓到的埋点请求体里，客户端自己上报了它的 UA；
+ * 请求头里则有完整的 X-Client-* 系列。这是权威值，不是推测。
+ *
+ * ## 实测值
+ *
+ * ```
+ * X-Client-Platform: desktop-windows
+ * X-Client-Version:  1.3.0          ← 注意：没有 v 前缀
+ * X-Client-Name:     raccoon-work   ← 不是包名 @raccoonoffice-desktop
+ * X-Client-Page:     local-agent
+ * Origin:            raccoon-desktop://shell
+ * User-Agent:        商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36
+ * ```
+ *
+ * ## 之前哪三处是错的
+ *
+ * | 项 | 我原先写的 | 实测 |
+ * |---|---|---|
+ * | version | `v1.3.0` | `1.3.0`（无 v）|
+ * | name | `@raccoonoffice-desktop` | `raccoon-work` |
+ * | UA 内核 | `Chrome/126 Electron/31.2.1` | `Chrome/146 Electron/41.0.1` |
+ *
+ * 前两个来自读包名与读 app.getVersion 的**推断**，第三个是拿 Electron 依赖版本猜的
+ * ——三处都错。这就是为什么必须抓包而不是读代码。
+ */
+export const RACCOON_CLIENT = {
+  name: 'raccoon-work',
+  platform: 'desktop-windows',
+  version: '1.3.0',
+  page: 'local-agent',
+  origin: 'raccoon-desktop://shell',
+  /** 实测 UA 里的内核版本 */
+  chrome: '146.0.7680.72',
+  electron: '41.0.1',
+}
+
+export const RACCOON_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/${RACCOON_CLIENT.chrome} Electron/${RACCOON_CLIENT.electron} Safari/537.36`
+
+/**
+ * UA 的**线上形态**。
+ *
+ * HTTP 头按规范只能是 ByteString（每个字符 0-255），而真实 UA 里含中文
+ * 「商汤小浣熊」。官方客户端是 Electron，它把这个中文按 UTF-8 字节发出去；
+ * 我们用 `fetch` 时必须做同样的转换，否则：
+ *
+ * ```
+ * TypeError: Cannot convert argument to a ByteString because the character
+ *            at index 81 has a value of 21830 which is greater than 255.
+ * ```
+ *
+ * 转换方式：把整个 UA 按 UTF-8 编成字节，再按 latin1 读回成字符串。
+ * 这样 fetch 写头时逐字节输出，接收端按 UTF-8 解回来就是「商汤小浣熊」，
+ * 与客户端抓包里的字节完全一致。
+ */
+export const RACCOON_USER_AGENT_WIRE = Buffer.from(RACCOON_USER_AGENT, 'utf8').toString('latin1')
 
 const LLM_PREFIX = '/api/web/llm/v2'
 const QR_CREATE_PATH = '/api/iam/v1/auth/mp/qrcode'
@@ -74,16 +133,55 @@ export class RaccoonError extends Error {
 }
 
 /** 带鉴权的请求头。 */
+/**
+ * 带鉴权的请求头。
+ *
+ * 顺序与取值对齐官方客户端的拼装函数（见 RACCOON_CLIENT 的注释）。
+ * 客户端的规则是「有值才发」而不是「总是发空串」——除了 X-Org-Code，
+ * 那个对个人账号就是空串且总是发送。
+ */
+/**
+ * 带鉴权的请求头。字段与取值对齐官方客户端实测：
+ *
+ * ```
+ * Content-Type:       application/json
+ * Authorization:      Bearer <token>
+ * X-Client-Version:   1.3.0            （无 v 前缀）
+ * X-Client-Name:      raccoon-work
+ * X-Client-Platform:  desktop-windows
+ * X-Client-Page:      local-agent
+ * X-Org-Code:         （个人账号为空串，客户端总是发送）
+ * Origin:             raccoon-desktop://shell
+ * User-Agent:         商汤小浣熊/1.3.0 ...
+ * ```
+ *
+ * ⚠️ Origin 是自定义协议 `raccoon-desktop://shell`，不是 https。
+ * 这是 Electron 自定义 scheme 的典型特征，也是"我是官方客户端"最直接的证据。
+ */
 function authHeaders(credential, { stream = false } = {}) {
-  return {
-    Authorization: `Bearer ${credential.access_token}`,
-    Accept: stream ? 'text/event-stream' : 'application/json',
+  const headers = {
     'Content-Type': 'application/json',
-    'User-Agent': RACCOON_USER_AGENT,
-    Origin: RACCOON_API_BASE,
-    Referer: `${RACCOON_API_BASE}/`,
+    Accept: stream ? 'text/event-stream' : 'application/json',
+    Authorization: `Bearer ${credential.access_token}`,
+    'X-Client-Version': RACCOON_CLIENT.version,
+    'X-Client-Name': RACCOON_CLIENT.name,
+    'X-Client-Platform': RACCOON_CLIENT.platform,
+    'X-Client-Page': RACCOON_CLIENT.page,
+    // 个人账号为空串，但客户端总是发送该头
+    'X-Org-Code': credential.office_identity ?? '',
+    Origin: RACCOON_CLIENT.origin,
+    'User-Agent': RACCOON_USER_AGENT_WIRE,
   }
+
+  // 有设备 ID 才发——客户端拿不到时省略这个头，不是发空串
+  const deviceId = credential.client_device_id ?? credential.device_id
+  if (typeof deviceId === 'string' && deviceId !== '') {
+    headers['X-Client-Device-ID'] = deviceId
+  }
+
+  return headers
 }
+
 
 /**
  * 无鉴权请求头（登录相关）。
@@ -95,9 +193,11 @@ function anonHeaders() {
   return {
     Accept: 'application/json',
     'Content-Type': 'application/json',
-    'User-Agent': RACCOON_USER_AGENT,
-    Origin: RACCOON_API_BASE,
-    Referer: `${RACCOON_API_BASE}/login`,
+    'X-Client-Platform': RACCOON_CLIENT.platform,
+    'X-Client-Version': RACCOON_CLIENT.version,
+    'X-Client-Name': RACCOON_CLIENT.name,
+    'User-Agent': RACCOON_USER_AGENT_WIRE,
+    Origin: RACCOON_CLIENT.origin,
   }
 }
 
@@ -432,6 +532,14 @@ export async function raccoonPollLogin(code) {
   // 优先用 JWT 的 sub 兜底，它本身就是稳定的用户标识（pu-...）；
   // 再查 user_info 拿昵称与数字 id。
   credential.user_id = jwtSubject(accessToken)
+
+  // ⚠️ 每个账号生成**独立**的设备 ID。
+  //
+  // 客户端是「一台设备一个 ID」。但我们这里多个上游账号跑在同一台服务器上，
+  // 如果都报同一个 deviceId，上游很容易把它们关联成"同一台机器上的多个小号"——
+  // 这正是风控要找的模式。所以按账号派生：登录时生成一次，之后固定不变。
+  credential.client_device_id = crypto.randomUUID()
+
   try {
     const info = await raccoonFetchUserInfo(credential)
     if (info !== null) {
