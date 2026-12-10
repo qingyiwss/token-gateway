@@ -242,6 +242,21 @@
   .empty { color: var(--muted); padding: 22px 0; text-align: center; font-size: 13px; }
   .empty a { color: var(--accent); }
 
+  /* 开关 */
+  .switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .switch-label input[type=checkbox] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   /* 白名单选择器：按渠道分组 */
   .picker-channel { margin-bottom: 16px; }
   .picker-channel-head {
@@ -514,6 +529,32 @@
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
         </section>
+
+        <section class="panel">
+          <div class="view-head" style="margin-bottom:12px">
+            <h2 style="font-size:14px">定时签到</h2>
+            <p style="font-size:12.5px">
+              codebuddy 每天领新积分；商汤把当天已发的积分有效期延到 7 天。两者都无需人工验证。
+            </p>
+          </div>
+          <div class="row" style="margin-bottom:14px">
+            <label class="switch-label">
+              <input type="checkbox" id="schedEnabled">
+              <span>启用</span>
+            </label>
+            <label class="muted" style="font-size:12.5px">
+              每天
+              <select id="schedHour" aria-label="小时" style="width:auto;margin:0 4px"></select>
+              <span style="margin:0 2px">:</span>
+              <select id="schedMinute" aria-label="分钟" style="width:auto;margin:0 4px"></select>
+              执行（北京时间）
+            </label>
+            <button class="primary" id="btnSaveSchedule">保存</button>
+            <button id="btnRunSchedule">立即执行</button>
+            <span class="muted" id="schedNext" style="font-size:12px"></span>
+          </div>
+          <div id="schedHistory"></div>
+        </section>
       </div>
 
       <!-- 添加账号 -->
@@ -755,6 +796,7 @@ async function enter(key) {
     await loadTenants()
     await loadCombos()
     await loadUsage()
+    await loadSchedule()
     paintNavCounts()
     // 渠道卡片是静态的，进后台时渲染一次即可
     renderProviderCards()
@@ -879,6 +921,149 @@ async function fillNicknames() {
   } finally {
     button.disabled = false
     button.textContent = '回填昵称'
+  }
+}
+
+// ── 定时签到 ────────────────────────────────────────────
+
+/** 填充时刻下拉（00-23 / 00-59），只在首次渲染时做一次。 */
+function initScheduleSelects() {
+  const hourSel = $('schedHour')
+  const minSel = $('schedMinute')
+  if (hourSel.options.length === 0) {
+    for (let h = 0; h < 24; h += 1) {
+      hourSel.add(new Option(String(h).padStart(2, '0'), String(h)))
+    }
+    // 分钟只给 5 的倍数：签到不需要精确到分钟，少几个选项更好选
+    for (let m = 0; m < 60; m += 5) {
+      minSel.add(new Option(String(m).padStart(2, '0'), String(m)))
+    }
+  }
+}
+
+async function loadSchedule() {
+  initScheduleSelects()
+  try {
+    const payload = await api('/schedule')
+    const s = payload.schedule
+    $('schedEnabled').checked = s.enabled === true
+    $('schedHour').value = String(s.hour)
+    $('schedMinute').value = String(s.minute)
+    paintNextRun(payload.nextRunAt, s.enabled)
+    renderScheduleHistory(payload.history || [])
+  } catch (error) {
+    $('schedNext').textContent = '读取失败：' + error.message
+  }
+}
+
+function paintNextRun(nextRunAt, enabled) {
+  const el = $('schedNext')
+  if (!enabled) {
+    el.textContent = '未启用'
+    return
+  }
+  if (nextRunAt === null || nextRunAt === undefined) {
+    el.textContent = ''
+    return
+  }
+  el.textContent = '下次：' + new Date(nextRunAt).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+/**
+ * 执行记录。
+ *
+ * 每条记录展开成"每个账号一行"——只看"成功 3 个"不够，
+ * 用户要知道具体哪个号在什么状态。
+ */
+function renderScheduleHistory(history) {
+  const host = $('schedHistory')
+  if (history.length === 0) {
+    host.innerHTML = '<div class="empty" style="padding:12px 0">还没有执行记录</div>'
+    return
+  }
+
+  host.innerHTML = history.map(entry => {
+    const when = new Date(entry.at).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    const triggerLabel = entry.trigger === 'scheduled' ? '定时' : '手动'
+    const rows = (entry.results || []).map(r => {
+      const detail = describeClaimResult(r)
+      return `<div class="sched-row">
+        <span class="mono" style="font-size:11.5px">${escapeHtml(String(r.provider ?? ''))}</span>
+        <span>${escapeHtml(String(r.nickname || r.id || ''))}</span>
+        <span class="tag ${detail.tone}">${escapeHtml(detail.text)}</span>
+      </div>`
+    }).join('')
+
+    return `<div class="sched-entry">
+      <div class="sched-head">
+        <span class="tag ${entry.ok ? 'ok' : 'bad'}">${entry.ok ? '成功' : '失败'}</span>
+        <span class="muted">${when} · ${triggerLabel}</span>
+        <span class="muted" style="margin-left:auto;font-size:11.5px">${entry.ms ?? 0}ms</span>
+      </div>
+      ${entry.error ? `<div class="tag bad" style="margin:4px 0">${escapeHtml(entry.error)}</div>` : ''}
+      ${rows}
+    </div>`
+  }).join('')
+}
+
+/** 把一条签到结果翻译成可读文本 + 色调。 */
+function describeClaimResult(r) {
+  if (r.kind === 'claimed') {
+    // codebuddy 带回 credit，商汤带回 points
+    const amount = r.credit !== undefined ? `${r.credit} credit` : `${r.points ?? 0} 积分`
+    return { tone: 'ok', text: `+${amount}` }
+  }
+  if (r.kind === 'already') return { tone: 'info', text: '今天已签' }
+  if (r.kind === 'already-claimed') return { tone: 'info', text: '今天已领' }
+  if (r.kind === 'no-task') return { tone: 'off', text: '今日无发放' }
+  if (r.kind === 'not-yet') return { tone: 'warn', text: '明细延迟' }
+  if (r.kind === 'needs-login') return { tone: 'bad', text: '需重新登录' }
+  if (r.kind === 'inactive') return { tone: 'off', text: '无资格' }
+  return { tone: 'bad', text: r.message ? String(r.message).slice(0, 24) : '失败' }
+}
+
+async function saveSchedule() {
+  const body = {
+    enabled: $('schedEnabled').checked,
+    hour: Number($('schedHour').value),
+    minute: Number($('schedMinute').value),
+  }
+  try {
+    const r = await api('/schedule', { method: 'POST', body: JSON.stringify(body) })
+    paintNextRun(r.nextRunAt, r.schedule.enabled)
+    toast(r.schedule.enabled ? '已启用定时签到' : '已停用定时签到', 'ok')
+  } catch (error) {
+    toast('保存失败：' + error.message, 'bad')
+  }
+}
+
+async function runScheduleNow() {
+  const button = $('btnRunSchedule')
+  button.disabled = true
+  button.textContent = '执行中…'
+  try {
+    const entry = await api('/schedule/run', { method: 'POST' })
+    const claimed = (entry.results || []).filter(r => r.kind === 'claimed')
+    toast(claimed.length > 0 ? `完成：${claimed.length} 个账号有动作` : '完成，无新增积分', 'ok')
+    await loadSchedule()
+    await loadAccounts()
+  } catch (error) {
+    toast('执行失败：' + error.message, 'bad')
+  } finally {
+    button.disabled = false
+    button.textContent = '立即执行'
   }
 }
 
@@ -2127,6 +2312,8 @@ $('btnNewCombo').onclick = () => showComboForm(null)
 $('btnRefreshAll').onclick = refreshAllAccounts
 $('btnFillNicknames').onclick = fillNicknames
 $('btnDailyClaim').onclick = dailyClaim
+$('btnSaveSchedule').onclick = saveSchedule
+$('btnRunSchedule').onclick = runScheduleNow
 
 // 添加账号流程的按钮
 $('btnStartLogin').onclick = beginLogin

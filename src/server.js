@@ -28,7 +28,7 @@ import { getProvider, hasProvider, listProviders } from './providers/registry.js
 import { classifyHighRisk, notifyWebhook } from './breaker.js'
 import {
   fetchBuddyCheckinStatus, claimBuddyCheckin,
-  prepareRaccoonClaim, claimRaccoonPoints,
+  signInRaccoon, prepareRaccoonClaim, claimRaccoonPoints,
 } from './claim.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -36,7 +36,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
 const LOGIN_TTL_MS = 5 * 60 * 1000
 
-export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -1149,14 +1149,29 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         if (!hasProvider(providerId)) continue
 
         const provider = getProvider(providerId)
-        // 只有 buddy 有纯 API 的签到状态查询
+
+        // 商汤没有"状态查询"接口，它的签到是幂等的（跑一次就知道结果），
+        // 所以状态页只报"支持自动签到"，真实结果在点按钮后给出。
+        if (providerId === 'raccoon') {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: true,
+            claimable: true,
+            activityName: '每日积分续期',
+            note: '签到会把当天积分有效期延长到 7 天',
+          })
+          continue
+        }
+
         if (providerId !== 'buddy') {
           results.push({
             id: account.id,
             nickname: account.nickname,
             provider: providerId,
             supported: false,
-            reason: '该渠道领取需要人机验证，暂不支持自动领取',
+            reason: '该渠道暂不支持自动签到',
           })
           continue
         }
@@ -1202,21 +1217,28 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       const state = await store.read()
       const results = []
 
+      // 各渠道的签到语义不同，逐个分派。
+      // codebuddy 是"领新积分"，商汤是"续期已有的"——都归到 kind 里让前端统一展示。
       for (const account of state.accounts) {
         if (account.enabled === false) continue
         const providerId = String(account.provider ?? 'buddy')
-        if (providerId !== 'buddy' || !hasProvider(providerId)) continue
+        if (!hasProvider(providerId)) continue
 
         try {
-          const outcome = await claimBuddyCheckin(account.credential, getProvider(providerId))
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            ...outcome,
-          })
-          if (outcome.kind === 'claimed') {
-            log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
+          if (providerId === 'buddy') {
+            const outcome = await claimBuddyCheckin(account.credential, getProvider(providerId))
+            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+            if (outcome.kind === 'claimed') {
+              log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
+            }
+          } else if (providerId === 'raccoon') {
+            const outcome = await signInRaccoon(account.credential)
+            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+            if (outcome.kind === 'claimed') {
+              log(`[claim] ${account.nickname} 商汤签到：${outcome.points} 积分续期成功`)
+            } else if (outcome.kind !== 'already' && outcome.kind !== 'no-task') {
+              log(`[claim] ${account.nickname} 商汤签到：${outcome.message}`)
+            }
           }
         } catch (error) {
           results.push({
@@ -1283,6 +1305,53 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         pool.invalidateBalance(account.id)
       }
       json(res, outcome.kind === 'claimed' ? 200 : 400, outcome)
+      return
+    }
+
+    // ── 定时签到任务 ────────────────────────────────────────
+    if (sub === '/schedule' && method === 'GET') {
+      if (scheduler === null) {
+        json(res, 503, { error: '定时任务未启用' })
+        return
+      }
+      const state = await scheduler.read()
+      json(res, 200, {
+        schedule: state.schedule,
+        nextRunAt: await scheduler.nextRunAt(),
+        lastRunAt: state.lastRunAt,
+        history: state.history.slice(0, 10),
+      })
+      return
+    }
+
+    if (sub === '/schedule' && method === 'POST') {
+      if (scheduler === null) {
+        json(res, 503, { error: '定时任务未启用' })
+        return
+      }
+      const body = await readJson(req)
+      if (body === null) {
+        json(res, 400, { error: '请求体不是合法 JSON' })
+        return
+      }
+      const schedule = await scheduler.configure({
+        enabled: body.enabled,
+        hour: body.hour,
+        minute: body.minute,
+      })
+      log(`[scheduler] 配置更新：${schedule.enabled ? '启用' : '停用'}，每天 ${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}（北京时间）`)
+      json(res, 200, { schedule, nextRunAt: await scheduler.nextRunAt() })
+      return
+    }
+
+    if (sub === '/schedule/run' && method === 'POST') {
+      if (scheduler === null) {
+        json(res, 503, { error: '定时任务未启用' })
+        return
+      }
+      // 直接复用 scheduler 的 runNow，保证「立即执行」与定时执行走同一条路
+      const entry = await scheduler.runNow('manual')
+      json(res, 200, entry)
       return
     }
 

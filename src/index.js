@@ -15,7 +15,9 @@ import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
 import { ensureDefaultTenant } from './tenant.js'
 import { ComboStore } from './combo-store.js'
 import { ChannelStore } from './breaker.js'
-import { registerProvider, listProviders } from './providers/registry.js'
+import { CheckinScheduler } from './scheduler.js'
+import { claimBuddyCheckin, signInRaccoon } from './claim.js'
+import { registerProvider, listProviders, getProvider } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
 
@@ -116,12 +118,49 @@ async function main() {
     log('[tenant] 已用现有 accessKey 创建默认租户（旧 key 继续可用）')
   }
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, log })
+  // 定时签到。执行体放在这里而不是 server.js，因为它要读写账号池。
+  const scheduler = new CheckinScheduler({
+    file: path.join(dataDir, 'schedule.json'),
+    log,
+    run: async () => {
+      const state = await store.read()
+      const results = []
+
+      for (const account of state.accounts) {
+        if (account.enabled === false) continue
+        const providerId = String(account.provider ?? 'buddy')
+
+        try {
+          if (providerId === 'buddy') {
+            const outcome = await claimBuddyCheckin(account.credential, getProvider('buddy'))
+            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+          } else if (providerId === 'raccoon') {
+            const outcome = await signInRaccoon(account.credential)
+            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+          }
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            kind: 'failed',
+            message: String(error?.message ?? error).slice(0, 150),
+          })
+        }
+        // 账号之间留间隔，避免瞬时并发触发风控
+        await new Promise(resolve => setTimeout(resolve, 800))
+      }
+      return results
+    },
+  })
+
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, scheduler, log })
   primeKeys(settings)
   const address = await listen()
 
   // 启动后立刻预热余额缓存，让首次选号就能用上「优先烧快过期积分」的判据。
   // 失败不影响启动——余额只是辅助判据。
+  void scheduler.start().catch(error => log(`[scheduler] 启动失败：${error?.message ?? error}`))
   void pool.refreshTripped().catch(error => log(`[breaker] 刷新熔断状态失败：${error?.message ?? error}`))
   void pool.warmBalances().catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
 
