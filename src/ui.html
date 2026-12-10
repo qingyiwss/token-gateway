@@ -150,6 +150,20 @@
     </section>
 
     <section>
+      <h2>组合路由</h2>
+      <p class="muted" style="margin-top:0;font-size:12.5px">
+        把一个模型在多个渠道间分流。用 <code>combo/名称</code> 作为模型名调用。
+        <strong>建议成员指向同一个模型</strong>——不同模型的输出质量与上下文窗口不同，
+        同一会话混用会让行为不可复现。
+      </p>
+      <div class="row" style="margin-bottom:10px">
+        <button class="primary" id="btnNewCombo">+ 新建组合</button>
+        <span class="muted" id="combosHint"></span>
+      </div>
+      <div id="combos"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section>
       <h2>用量</h2>
       <div class="row" style="margin-bottom:10px">
         <label class="muted">范围
@@ -183,7 +197,7 @@
 
 <script>
 const $ = id => document.getElementById(id)
-const state = { adminKey: '', accounts: [], tenants: [], pollTimer: null, serviceEnabled: true }
+const state = { adminKey: '', accounts: [], tenants: [], combos: [], providers: [], pollTimer: null, serviceEnabled: true }
 
 function toast(message, kind) {
   const el = $('toast')
@@ -219,6 +233,9 @@ async function enter(key) {
     $('panel').style.display = 'contents'
     render()
     await loadModels()
+    await loadTenants()
+    await loadCombos()
+    await loadUsage()
   } catch (error) {
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
@@ -831,6 +848,178 @@ async function showModelPicker(tenant) {
   }
   m.footer.append(cancel, save)
 }
+// ── 组合路由 ────────────────────────────────────────────
+async function loadCombos() {
+  try {
+    const payload = await api('/combos')
+    state.combos = payload.combos || []
+    state.providers = payload.providers || []
+    renderCombos()
+  } catch (error) {
+    $('combos').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+  }
+}
+
+function renderCombos() {
+  const host = $('combos')
+  const list = state.combos || []
+  $('combosHint').textContent = `共 ${list.length} 个`
+  if (list.length === 0) {
+    host.innerHTML = '<div class="empty">还没有组合。点「+ 新建组合」创建。</div>'
+    return
+  }
+  const rows = list.map(c => {
+    const members = (c.members || []).map(m => {
+      const tags = [
+        `<span class="mono">${escapeHtml(m.provider)}/${escapeHtml(m.model)}</span>`,
+        m.weight > 1 ? `<span class="tag">x${m.weight}</span>` : '',
+        m.enabled === false ? '<span class="tag off">禁用</span>' : '',
+        m.fallbackOnly ? '<span class="tag warn">兜底</span>' : '',
+      ].filter(Boolean).join(' ')
+      return `<div style="line-height:1.7">${tags}</div>`
+    }).join('')
+    return `<tr>
+      <td>
+        <b class="mono">combo/${escapeHtml(c.name)}</b>
+        ${c.description ? `<div class="muted" style="font-size:11.5px">${escapeHtml(c.description)}</div>` : ''}
+      </td>
+      <td style="font-size:12px">${members}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button data-cact="edit" data-cname="${escapeHtml(c.name)}">编辑</button>
+        <button data-cact="delete" data-cname="${escapeHtml(c.name)}" class="danger">删除</button>
+      </td>
+    </tr>`
+  }).join('')
+
+  host.innerHTML = `<table>
+    <tr><th>组合</th><th>成员（渠道/模型）</th><th></th></tr>
+    ${rows}</table>`
+
+  host.querySelectorAll('button[data-cact]').forEach(btn => {
+    btn.onclick = () => handleComboAction(btn.dataset.cact, btn.dataset.cname)
+  })
+}
+
+async function handleComboAction(action, name) {
+  if (action === 'delete') {
+    if (!confirm(`删除组合 combo/${name}？`)) return
+    try {
+      await api(`/combos/${encodeURIComponent(name)}`, { method: 'DELETE' })
+      toast('已删除', 'ok')
+      await loadCombos()
+    } catch (error) {
+      toast(error.message, 'bad')
+    }
+    return
+  }
+  if (action === 'edit') {
+    const combo = (state.combos || []).find(c => c.name === name)
+    if (combo) showComboForm(combo)
+  }
+}
+
+/**
+ * 组合编辑弹层。
+ *
+ * 成员行的字段故意做得直白：渠道用下拉（避免拼错 provider id），
+ * 模型用文本框（渠道的模型清单还要再查一次上游，这里不阻塞）。
+ */
+function showComboForm(existing) {
+  const isEdit = existing !== undefined && existing !== null
+  const m = openModal(isEdit ? `编辑 combo/${existing.name}` : '新建组合',
+    '成员建议指向同一个模型的不同渠道——这才是「跨通道切换」的本意。')
+
+  const providerOptions = (state.providers || [])
+    .map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.displayName)}</option>`)
+    .join('') || '<option value="buddy">buddy</option>'
+
+  const memberRow = (member = {}) => `
+    <div class="row" data-member style="margin-bottom:8px;gap:6px;flex-wrap:nowrap">
+      <select data-m-provider style="flex:0 0 130px;font:inherit;padding:6px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
+        ${providerOptions}
+      </select>
+      <input data-m-model placeholder="模型 ID" value="${escapeHtml(member.model ?? '')}"
+        style="flex:1;min-width:0;font:inherit;padding:6px 9px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
+      <input data-m-weight type="number" min="1" max="100" value="${member.weight ?? 1}" title="权重"
+        style="flex:0 0 62px;font:inherit;padding:6px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
+      <label style="display:flex;gap:3px;align-items:center;font-size:11.5px;white-space:nowrap">
+        <input data-m-fallback type="checkbox" ${member.fallbackOnly ? 'checked' : ''}>兜底
+      </label>
+      <button data-m-del style="padding:4px 8px">×</button>
+    </div>`
+
+  m.body.innerHTML = `
+    <label style="display:block;margin-bottom:12px">
+      <div style="font-size:13px;margin-bottom:4px">组合名</div>
+      <input data-name value="${escapeHtml(existing?.name ?? '')}" ${isEdit ? 'disabled' : ''}
+        placeholder="如 deepseek-flash"
+        style="font:inherit;padding:8px 11px;border-radius:7px;width:100%;border:1px solid var(--line);background:#0c0e13;color:var(--text)">
+    </label>
+    <label style="display:block;margin-bottom:12px">
+      <div style="font-size:13px;margin-bottom:4px">说明（可选）</div>
+      <input data-desc value="${escapeHtml(existing?.description ?? '')}"
+        style="font:inherit;padding:8px 11px;border-radius:7px;width:100%;border:1px solid var(--line);background:#0c0e13;color:var(--text)">
+    </label>
+    <div style="font-size:13px;margin-bottom:6px">成员
+      <span class="muted" style="font-size:11.5px">（渠道 / 模型 / 权重 / 兜底）</span>
+    </div>
+    <div data-members>${(existing?.members ?? [{}]).map(memberRow).join('')}</div>
+    <button data-add style="margin-top:4px">+ 加一个成员</button>`
+
+  // 恢复每行已选的 provider（模板里固定第一个）
+  if (isEdit) {
+    const rows = [...m.body.querySelectorAll('[data-member]')]
+    ;(existing.members ?? []).forEach((member, i) => {
+      if (rows[i]) rows[i].querySelector('[data-m-provider]').value = member.provider
+    })
+  }
+
+  m.body.querySelector('[data-add]').onclick = () => {
+    const host = m.body.querySelector('[data-members]')
+    host.insertAdjacentHTML('beforeend', memberRow({}))
+    wireDeleteButtons()
+  }
+  const wireDeleteButtons = () => {
+    m.body.querySelectorAll('[data-m-del]').forEach(btn => {
+      btn.onclick = () => {
+        const rows = m.body.querySelectorAll('[data-member]')
+        if (rows.length <= 1) { toast('至少要留一个成员', 'bad'); return }
+        btn.closest('[data-member]').remove()
+      }
+    })
+  }
+  wireDeleteButtons()
+
+  const cancel = document.createElement('button')
+  cancel.textContent = '取消'
+  cancel.onclick = m.close
+  const save = document.createElement('button')
+  save.className = 'primary'
+  save.textContent = '保存'
+  save.onclick = async () => {
+    const name = m.body.querySelector('[data-name]').value.trim()
+    const members = [...m.body.querySelectorAll('[data-member]')].map(row => ({
+      provider: row.querySelector('[data-m-provider]').value,
+      model: row.querySelector('[data-m-model]').value.trim(),
+      weight: Number(row.querySelector('[data-m-weight]').value) || 1,
+      fallbackOnly: row.querySelector('[data-m-fallback]').checked,
+    }))
+    const payload = { name, description: m.body.querySelector('[data-desc]').value.trim(), members }
+    try {
+      if (isEdit) await api(`/combos/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(payload) })
+      else await api('/combos', { method: 'POST', body: JSON.stringify(payload) })
+      m.close()
+      toast('已保存', 'ok')
+      await loadCombos()
+    } catch (error) {
+      toast(error.message, 'bad')
+    }
+  }
+  m.footer.append(cancel, save)
+}
+
+$('btnNewCombo').onclick = () => showComboForm(null)
+
 // ── 用量 ────────────────────────────────────────────────
 function usageRangeMs() {
   const days = Number($('usageRange').value)
