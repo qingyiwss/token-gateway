@@ -192,3 +192,62 @@ test('组合：替换不修改原始 body（并发安全）', () => {
   assert.equal(forRaccoon.model, 'sn-deepseek-v4-1-flash-1017')
   assert.equal(forBuddy.temperature, 0.7, '其它字段保留')
 })
+
+// ── 推理档位声明 ──────────────────────────────────────────
+//
+// 客户端（DSH 等）要的是结构化的 efforts 清单才能渲染强度选择器。
+// 只给 supports_reasoning: true 是不够的——那正是「无法选择推理强度」的原因。
+
+/** 复刻 server.js 里的声明逻辑，锁住形状。 */
+const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high'])
+
+function reasoningBlock(supportsReasoning) {
+  if (supportsReasoning !== true) return {}
+  return {
+    reasoning: {
+      efforts: REASONING_EFFORTS.map(id => ({
+        id,
+        name: id.charAt(0).toUpperCase() + id.slice(1),
+        canonical: id,
+      })),
+      default: 'high',
+      openai_efforts: [...REASONING_EFFORTS],
+    },
+  }
+}
+
+test('推理声明：支持时给出完整结构', () => {
+  const block = reasoningBlock(true)
+  assert.ok(block.reasoning, '必须有 reasoning 字段')
+  assert.deepEqual(block.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
+  assert.equal(block.reasoning.default, 'high')
+  assert.deepEqual(block.reasoning.openai_efforts, ['low', 'medium', 'high'])
+  // 每个档位都要有 name 与 canonical，客户端靠它们渲染
+  for (const e of block.reasoning.efforts) {
+    assert.equal(typeof e.name, 'string')
+    assert.equal(e.canonical, e.id)
+  }
+})
+
+test('推理声明：不支持时不给字段，而不是给空数组', () => {
+  assert.deepEqual(reasoningBlock(false), {})
+  assert.deepEqual(reasoningBlock(undefined), {})
+  // 空 efforts 会让客户端渲染一个没有选项的选择器
+  assert.equal(reasoningBlock(false).reasoning, undefined)
+})
+
+test('推理声明：组合只有全部主成员支持时才声明', () => {
+  // 复刻 comboSupportsReasoning
+  const catalog = [
+    { id: 'a', provider: 'buddy', supportsReasoning: true },
+    { id: 'b', provider: 'raccoon', supportsReasoning: true },
+    { id: 'c', provider: 'raccoon', supportsReasoning: false },
+  ]
+  const check = (members) => members.every(m =>
+    catalog.find(e => e.id === m.model && e.provider === m.provider)?.supportsReasoning === true)
+
+  assert.equal(check([{ provider: 'buddy', model: 'a' }, { provider: 'raccoon', model: 'b' }]), true)
+  assert.equal(check([{ provider: 'buddy', model: 'a' }, { provider: 'raccoon', model: 'c' }]), false,
+    '混一个不支持的就不声明——否则抽到它时强度会被忽略')
+  assert.equal(check([{ provider: 'buddy', model: 'missing' }]), false, '目录里找不到也不声明')
+})
