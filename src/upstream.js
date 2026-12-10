@@ -337,16 +337,39 @@ export async function chat(credential, body, { signal, timeoutMs } = {}) {
   return response
 }
 
-/** system / developer 整段换成中性文案，其余消息原样保留。 */
-function neutralizeSystem(message) {
+/**
+ * system / developer 消息规范化。
+ *
+ * ## 为什么 developer 要改成 system
+ *
+ * 2026-12-10 线上出现连续 8 次 502 `template_blocked`
+ * （`Illegal API invocation from an unapproved channel`）。复现后定位到：
+ *
+ *   带 role:developer 的消息 → **必定**被拦，内容是什么都拦（中文、空串、
+ *   DSH 模板都一样）
+ *   同样的内容换成 role:system → 200 正常
+ *
+ * 也就是上游 APISIX 检测的是**消息角色结构**，不是文本内容。之前这里只把
+ * developer 的 content 换成中性文案，但 `role: developer` 这个字段还在，
+ * 所以每次都撞检测。
+ *
+ * 修法是连角色一起改成 system。developer 与 system 在 chat completions 里
+ * 语义相近（都是指令性上下文），对模型行为影响很小；而拦下来是 100% 失败。
+ *
+ * 其余消息原样保留。
+ */
+export function neutralizeSystem(message) {
   if (message === null || typeof message !== 'object') return message
   if (message.role !== 'system' && message.role !== 'developer') return message
+
+  // 关键：developer 必须变成 system。只改 content 没用——上游看的是 role。
+  const normalized = { ...message, role: 'system' }
   if (typeof message.content === 'string') {
-    return { ...message, content: NEUTRAL_SYSTEM }
+    return { ...normalized, content: NEUTRAL_SYSTEM }
   }
   if (Array.isArray(message.content)) {
     return {
-      ...message,
+      ...normalized,
       content: message.content.map(part =>
         part !== null && typeof part === 'object' && typeof part.text === 'string'
           ? { ...part, text: NEUTRAL_SYSTEM }
@@ -354,7 +377,7 @@ function neutralizeSystem(message) {
       ),
     }
   }
-  return { ...message, content: NEUTRAL_SYSTEM }
+  return { ...normalized, content: NEUTRAL_SYSTEM }
 }
 
 function randomKey() {

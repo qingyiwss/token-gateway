@@ -2006,7 +2006,7 @@ function renderAccounts() {
     return `<div class="channel-group${tripped ? ' tripped' : ''}">
       ${head}
       <table>
-        <tr><th>账号</th><th>状态</th><th>有效期</th><th>余额</th><th>今日消耗</th><th>限流</th><th>续期</th><th></th></tr>
+        <tr><th>账号</th><th>余额</th><th>今日消耗</th><th>状态</th><th>限流</th><th>有效期</th><th>续期</th><th></th></tr>
         ${rows}
       </table>
     </div>`
@@ -2048,11 +2048,11 @@ function accountRow(account) {
 
   return `<tr>
     <td><b>${escapeHtml(account.nickname)}</b><div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
-    <td>${tags.join(' ')}</td>
-    <td>${expiry}</td>
     <td>${balanceCell(account)}</td>
     <td>${spendCell(account)}</td>
+    <td>${tags.join(' ')}</td>
     <td>${limits || '<span class="muted">无</span>'}</td>
+    <td>${expiry}</td>
     <td class="muted" style="font-size:12px">${account.refreshable ? '可续期' : '不可续期'}</td>
     <td style="text-align:right;white-space:nowrap">
       <button data-act="toggle" data-id="${account.id}" data-enabled="${account.enabled}">
