@@ -431,8 +431,24 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       )
       return
     }
+    // 该模型归属哪些渠道：查模型目录。目录里没有时退回「所有渠道」，
+    // 让 pickForModel 自己去筛——这样即使目录拉取失败也不会彻底不可用。
+    const modelCatalog = await listModels().catch(() => [])
+    const channelsForModel = [...new Set(
+      modelCatalog.filter(m => String(m.id) === String(model)).map(m => String(m.provider ?? 'buddy')),
+    )]
+
     for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
-      const picked = await pool.pick(model, tried)
+      // ⚠️ 必须用 pickForModel 而不是 pick。
+      //
+      // pick(model, tried) 是全局混排，会让商汤的模型落到 CodeBuddy 账号上
+      // （模型 ID 跨渠道不通用，上游必然报 "service info not found"）。
+      // pickForModel 先按模型目录定渠道，再在渠道内选号。
+      const picked = await pool.pickForModel(
+        model,
+        tried,
+        channelsForModel.length > 0 ? channelsForModel : null,
+      )
       if (picked === null) break
       tried.add(picked.account.id)
 
