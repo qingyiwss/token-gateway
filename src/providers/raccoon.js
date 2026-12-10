@@ -316,75 +316,133 @@ export async function raccoonChat(credential, body, { signal, timeoutMs = REQUES
 }
 
 /**
- * 商汤没有公开的模型清单接口。
- *
- * 实测过这些路径全部 404：
- * `/api/web/desktop/v1/models`、`/api/web/llm/v2/models`、
- * `/api/web/desktop/v1/config`、`/api/web/llm/v2/config`。
- * 官网 `/work/home` 是 SSR，HTML 里不含模型列表；前端是懒加载的。
- *
- * 所以这份清单是**逐个发真实对话请求验证出来的**（2026-12-10）。
- * 未列出的 ID 上游返回 `400 / code 100004 param model unsupport`。
- * 上游增删模型时这份清单会过期——过期表现是「这个模型报 400」，
- * 而不是静默失败，所以可诊断。
- */
-const KNOWN_MODELS = [
-  { id: 'sn-sensenova-6-8-flash', name: 'SenseNova-6.8-Flash', free: true },
-  { id: 'sn-sensenova-6-8-flash-lite', name: 'SenseNova-6.8-Flash-Lite', free: true },
-  { id: 'sn-glm-5-3', name: 'GLM-5.3', multiplier: 0.75 },
-  { id: 'sn-glm-5-3-flash', name: 'GLM-5.3-Flash', multiplier: 0.2 },
-]
-
-/**
  * 拉模型目录。
  *
- * 先按内置清单返回；同时用凭据验证一次，把上游已下线的模型剔掉——
- * 这样清单不会长期停在过期状态。验证失败（网络/鉴权）时退回内置清单，
- * 不因为探测失败就让整个目录空掉。
+ * ## 接口
+ *
+ * `GET /api/web/llm/v2/model_catalog` —— 这个路径是**从 dsh-raccoon-connect
+ * 项目的实测文档里找到的**，我此前探的 `/api/web/desktop/v1/models`、
+ * `/api/web/llm/v2/models` 等全部 404，唯独漏了 `model_catalog` 这一个。
+ *
+ * ## 返回结构
+ *
+ * ```json
+ * {"code":0,"data":{"categories":[
+ *   {"type":"chat","default_model":"raccoon-090dd3","models":[
+ *     {"name":"sn-glm-5-3","description":"GLM-5.3","visible":true,
+ *      "tags":["general","code","vision"],
+ *      "params":{"context_window":1000000,"max_tokens":100000},
+ *      "billing_multiplier":0.75,"billing_effective_multiplier":0.75,
+ *      "billing_status":"normal"}
+ *   ]}]}}
+ * ```
+ *
+ * ## 过滤规则
+ *
+ * - 只取 `type === "chat"` 的类别
+ * - `visible === false` 的行丢弃：那是客户端内部 agent 的路由位
+ *   （`raccoon-xxxxxx` 这类名字，对话时用不了）
+ * - 解析后为空视为失败，退回内置清单——不能用空列表冒充目录
+ *
+ * ## 参考项目
+ *
+ * 模型目录路径与解析规则来自 https://github.com/zhlcba/dsh-raccoon-connect
+ * 的 `docs/upstream-protocol.md`（实测文档）。那个项目只做对话不做签到，
+ * 但它对模型目录、鉴权、刷新令牌的记录比我们自己摸的完整。
+ *
+ * 它还记录了一件事：客户端把登录态写成**普通 JSON** 文件
+ * `~/.box-agent/config/auth.json`（字段 `access_token` / `refresh_token` /
+ * `office_identity`）。本机这个文件不存在，所以没采用，但值得记着——
+ * 比从加密 cookie 里抠 token 干净得多。
+ *
+ * ## 能力字段的坑
+
+ *
+ * `tags` 里的 `vision` **不可信**。dsh-raccoon-connect 的实测记录写得很清楚：
+ * 它对 `sn-glm-5-3` 标了 vision 但实测看不见图，对 `sn-glm-5-3-flash` 没标
+ * 却能看图。所以这里只把 tags 当参考，不据此宣称支持图片。
  */
-export async function raccoonFetchModels(credential) {
-  const alive = []
 
-  for (const model of KNOWN_MODELS) {
-    try {
-      const response = await fetch(`${RACCOON_API_BASE}${LLM_PREFIX}/chat/completions`, {
-        method: 'POST',
-        headers: authHeaders(credential, { stream: true }),
-        body: JSON.stringify({
-          model: model.id,
-          messages: [{ role: 'user', content: 'hi' }],
-          stream: true,
-          max_tokens: 1,
-        }),
-        signal: AbortSignal.timeout(15_000),
-      })
+/** 目录解析失败时的兜底。这些是 2026-12-10 从真实目录里读到的值。 */
+const FALLBACK_MODELS = [
+  { id: 'sn-sensenova-6-8-flash', name: 'SenseNova-6.8-Flash', rate: 0, contextWindow: 256000, maxOutputTokens: 63999 },
+  { id: 'sn-sensenova-6-8-flash-lite', name: 'SenseNova-6.8-Flash-Lite', rate: 0, contextWindow: 256000, maxOutputTokens: 63999 },
+  { id: 'sn-qwen4-max', name: 'Qwen4-Max', rate: 0.75, contextWindow: 1000000, maxOutputTokens: 100000 },
+  { id: 'sn-minimax-m4', name: 'MiniMax-M4', rate: 0.8, contextWindow: 1000000, maxOutputTokens: 262144 },
+  { id: 'sn-glm-5-3', name: 'GLM-5.3', rate: 0.75, contextWindow: 1000000, maxOutputTokens: 100000 },
+  { id: 'sn-kimi-k3-1-pro', name: 'Kimi-K3.1-Pro', rate: 1, contextWindow: 1000000, maxOutputTokens: 100000 },
+  { id: 'sn-glm-5-3-flash', name: 'GLM-5.3-Flash', rate: 0.2, contextWindow: 1000000, maxOutputTokens: 100000 },
+  { id: 'sn-deepseek-v4-1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017', rate: 0.25, contextWindow: 1000000, maxOutputTokens: 100000 },
+]
 
-      if (response.ok) {
-        // 只要握手成功就说明模型可用，不必读完流
-        response.body?.cancel?.()
-        alive.push(model)
-      } else {
-        // 400 表示模型不支持 → 从目录里剔掉；其它状态码（401/5xx）不代表模型没了
-        if (response.status !== 400) alive.push(model)
-      }
-    } catch {
-      // 网络抖动不能证明模型下线，保守保留
-      alive.push(model)
-    }
-  }
+/** 把目录里的一个 model 行归一成我们的形状。 */
+function normalizeCatalogRow(row) {
+  const id = typeof row?.name === 'string' ? row.name : ''
+  if (id === '') return null
 
-  // 全都探测失败时退回完整清单：宁可多列几个，也不要给出空目录
-  const list = alive.length > 0 ? alive : KNOWN_MODELS
+  const params = row?.params ?? {}
+  const rawRate = Number(row?.billing_effective_multiplier ?? row?.billing_multiplier)
+  const rate = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : undefined
 
-  return list.map(m => ({
-    id: m.id,
-    name: m.free === true ? `${m.name} · 免费` : m.name,
-    supportsImages: true,
+  return {
+    id,
+    name: typeof row?.description === 'string' && row.description !== '' ? row.description : id,
+    contextWindow: Number.isFinite(params.context_window) ? params.context_window : undefined,
+    maxOutputTokens: Number.isFinite(params.max_tokens) ? params.max_tokens : undefined,
+    // ⚠️ 不据此声称支持图片：tags 里的 vision 实测两个方向都错过
+    supportsImages: undefined,
     supportsToolCall: true,
     supportsReasoning: true,
-    creditsRate: m.free === true ? 'x0' : (m.multiplier === undefined ? undefined : `x${m.multiplier}`),
+    creditsRate: rate === undefined ? undefined : `x${rate}`,
     vendor: 'sensenova',
-  }))
+  }
+}
+
+export async function raccoonFetchModels(credential) {
+  let response
+  try {
+    response = await fetch(`${RACCOON_API_BASE}${LLM_PREFIX}/model_catalog`, {
+      method: 'GET',
+      headers: authHeaders(credential),
+      signal: AbortSignal.timeout(30_000),
+    })
+  } catch {
+    return FALLBACK_MODELS.map(fromFallback)
+  }
+
+  if (!response.ok) return FALLBACK_MODELS.map(fromFallback)
+
+  const body = await response.json().catch(() => null)
+  if (body === null || Number(body.code ?? -1) !== 0) return FALLBACK_MODELS.map(fromFallback)
+
+  const categories = body?.data?.categories
+  if (!Array.isArray(categories)) return FALLBACK_MODELS.map(fromFallback)
+
+  const chatCategory = categories.find(c => c?.type === 'chat')
+  const rows = chatCategory?.models
+  if (!Array.isArray(rows)) return FALLBACK_MODELS.map(fromFallback)
+
+  const parsed = rows
+    // visible === false 是客户端内部 agent 的路由位（raccoon-xxxxxx），对话用不了
+    .filter(row => row?.visible !== false)
+    .map(normalizeCatalogRow)
+    .filter(row => row !== null)
+
+  // 解析后为空视为失败，不能拿空列表冒充目录
+  return parsed.length > 0 ? parsed : FALLBACK_MODELS.map(fromFallback)
+}
+
+function fromFallback(m) {
+  return {
+    id: m.id,
+    name: m.rate === 0 ? `${m.name} · 免费` : m.name,
+    contextWindow: m.contextWindow,
+    maxOutputTokens: m.maxOutputTokens,
+    supportsToolCall: true,
+    supportsReasoning: true,
+    creditsRate: `x${m.rate}`,
+    vendor: 'sensenova',
+  }
 }
 
 /**
