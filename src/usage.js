@@ -148,7 +148,52 @@ export function openUsageDb(file) {
     migrateToV2(db, file)
   }
 
+  // v3：记录上游额度百分比与渠道维度。
+  // 这一步**不回填**历史——usage 表从来没存过这两个字段，
+  // 从日志文本反推不可靠。从升级时刻起开始记。
+  if (current < 3) {
+    migrateToV3(db)
+  }
+
   return db
+}
+
+/**
+ * v2 → v3：加 provider 与 quota 三列。
+ *
+ * 为什么现在加 provider：二期要接商汤/豆包，届时再改表就要再做一次迁移 + 索引调整。
+ * 现在加一列几乎零成本（SQLite ADD COLUMN 是 O(1) 且可空）。
+ *
+ * 为什么不加索引：当前只有 buddy 一个值，索引没有选择性。等真有多渠道再加。
+ *
+ * quota 三列分开存而不是塞 JSON：percent 与 reset_at 可能要单独查询/排序。
+ */
+function migrateToV3(db) {
+  const hasColumn = (table, column) => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some(row => String(row.name) === column)
+  }
+
+  db.exec('BEGIN')
+  try {
+    if (!hasColumn('usage', 'provider')) {
+      db.exec("ALTER TABLE usage ADD COLUMN provider TEXT NOT NULL DEFAULT 'buddy'")
+    }
+    if (!hasColumn('usage', 'quota_model')) {
+      db.exec('ALTER TABLE usage ADD COLUMN quota_model TEXT')
+    }
+    if (!hasColumn('usage', 'quota_percent')) {
+      db.exec('ALTER TABLE usage ADD COLUMN quota_percent INTEGER')
+    }
+    if (!hasColumn('usage', 'quota_reset_at')) {
+      db.exec('ALTER TABLE usage ADD COLUMN quota_reset_at INTEGER')
+    }
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    throw new Error(`用量库升级到 v3 失败（已回滚）：${error?.message ?? error}`)
+  }
 }
 
 /**
@@ -252,6 +297,7 @@ export function recordUsage(db, row) {
     rid,
     tenantId,
     client = 'unknown',
+    provider = 'buddy',
     model,
     account,
     stream = false,
@@ -263,6 +309,10 @@ export function recordUsage(db, row) {
     cacheHitTokens = 0,
     credit = 0,
     errorKind = null,
+    // 上游下发的额度快照（只有免费模型会带）。语义未验证，先存不展示。
+    quotaModel = null,
+    quotaPercent = null,
+    quotaResetAt = null,
   } = row
 
   const day = shanghaiDay(new Date(ts))
@@ -270,15 +320,20 @@ export function recordUsage(db, row) {
   try {
     db.prepare(`
       INSERT INTO usage
-        (ts, rid, tenant_id, client, model, account, stream, ok, status, ms,
-         prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        (ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
+         prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
+         quota_model, quota_percent, quota_reset_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
-      ts, String(rid), String(tenantId), String(client), String(model), String(account),
+      ts, String(rid), String(tenantId), String(client), String(provider),
+      String(model), String(account),
       stream ? 1 : 0, ok ? 1 : 0, Number(status) || 0, Number(ms) || 0,
       Number(promptTokens) || 0, Number(completionTokens) || 0,
       Number(cacheHitTokens) || 0, Number(credit) || 0,
       errorKind === null ? null : String(errorKind),
+      quotaModel === null ? null : String(quotaModel),
+      quotaPercent === null || quotaPercent === undefined ? null : Math.round(Number(quotaPercent)),
+      quotaResetAt === null || quotaResetAt === undefined ? null : Number(quotaResetAt),
     )
 
     // 计入配额的量。
@@ -471,7 +526,12 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
   if (filter.failOnly === true) where.push('ok = 0')
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
 
-  const rows = db.prepare(`SELECT * FROM usage ${whereSql} ORDER BY id DESC LIMIT ?`)
+  const rows = db.prepare(`
+    SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
+           prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
+           quota_model, quota_percent, quota_reset_at
+    FROM usage ${whereSql} ORDER BY id DESC LIMIT ?
+  `)
     .all(...params, Math.min(Math.max(Number(limit) || 50, 1), 500))
 
   return rows.map(row => ({
@@ -491,6 +551,10 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
     cacheHitTokens: Number(row.cache_hit_tokens),
     credit: Number(row.credit),
     errorKind: row.error_kind === null ? null : String(row.error_kind),
+    provider: row.provider === undefined || row.provider === null ? 'buddy' : String(row.provider),
+    quotaModel: row.quota_model === null || row.quota_model === undefined ? null : String(row.quota_model),
+    quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
+    quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
   }))
 }
 
@@ -530,6 +594,64 @@ export function pruneUsage(db, maxRows = DEFAULT_MAX_ROWS) {
   db.prepare('DELETE FROM usage WHERE id IN (SELECT id FROM usage ORDER BY id ASC LIMIT ?)').run(toDelete)
   const remaining = Number(db.prepare('SELECT COUNT(*) n FROM usage').get()?.n ?? 0)
   return { pruned: toDelete, remaining }
+}
+
+/**
+ * 每个账号今天的消耗（按 shanghaiDay 口径）。
+ *
+ * 用途：管理台账号列表显示「今日消耗」，让人一眼看出哪个号在烧钱。
+ * 走 usage 明细表而不是 tenant_day —— 后者只有租户维度，没有账号维度。
+ *
+ * 数据量考虑：只查当天，有 idx_usage_ts 索引，实测毫秒级。
+ */
+export function todayCreditsByAccount(db, now = Date.now()) {
+  const day = shanghaiDay(new Date(now))
+  const startMs = Date.parse(`${day}T00:00:00+08:00`)
+  const endMs = startMs + 24 * 3600 * 1000
+
+  const rows = db.prepare(`
+    SELECT account,
+           SUM(credit) credit,
+           SUM(prompt_tokens + completion_tokens) tokens,
+           COUNT(*) requests,
+           SUM(1 - ok) failures
+    FROM usage
+    WHERE ts >= ? AND ts < ?
+    GROUP BY account
+  `).all(startMs, endMs)
+
+  const map = new Map()
+  for (const row of rows) {
+    map.set(String(row.account), {
+      credit: Number(row.credit ?? 0),
+      tokens: Number(row.tokens ?? 0),
+      requests: Number(row.requests ?? 0),
+      failures: Number(row.failures ?? 0),
+    })
+  }
+  return { day, byAccount: map }
+}
+
+/**
+ * 某账号最新的额度快照。
+ *
+ * ⚠️ 只返回数据，**不决定是否展示**：`quota.percent` 的语义（已用还是剩余）
+ * 尚未验证，当前前端不显示它（spec A1，用户决定先观察）。
+ */
+export function latestQuotaSnapshot(db, accountId) {
+  const row = db.prepare(`
+    SELECT quota_model, quota_percent, quota_reset_at, ts
+    FROM usage
+    WHERE account = ? AND quota_percent IS NOT NULL
+    ORDER BY id DESC LIMIT 1
+  `).get(String(accountId))
+  if (row === undefined) return null
+  return {
+    model: String(row.quota_model ?? ''),
+    percent: Number(row.quota_percent),
+    resetAt: row.quota_reset_at === null ? null : Number(row.quota_reset_at),
+    seenAt: Number(row.ts),
+  }
 }
 
 /** 当前总行数，给 /health 与设置页用。 */

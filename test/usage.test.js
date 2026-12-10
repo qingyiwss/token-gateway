@@ -13,6 +13,7 @@ import path from 'node:path'
 import {
   openUsageDb, closeUsageDb, recordUsage, getTenantSpend, queryUsage,
   latencyPercentiles, listRecent, pruneUsage, maybePrune, usageStats,
+  todayCreditsByAccount, latestQuotaSnapshot,
   shanghaiDay, nextDayStartMs, nextMonthStartMs, hashKey, generateKey,
 } from '../src/usage.js'
 import {
@@ -344,18 +345,18 @@ test('迁移：v1 老库升级后回填 tokens，且留备份', async () => {
   raw.close()
 
   const db = openUsageDb(file)
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '2')
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '3', 'v1 应一路升到最新版')
   assert.ok(fs.existsSync(`${file}.bak-v1`), '升级前应留备份')
   // 10 条 × (1000+500) = 15000
   assert.equal(getTenantSpend(db, 'old').todayTokens, 15000, '必须回填历史 tokens')
   closeUsageDb(db)
 })
 
-test('迁移幂等：对已是 v2 的库再开一次不出错', () => {
+test('迁移幂等：对已是最新版的库再开一次不出错', () => {
   const { db, file } = freshDb()
   closeUsageDb(db)
   const again = openUsageDb(file)
-  assert.equal(again.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '2')
+  assert.equal(again.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '3')
   closeUsageDb(again)
 })
 
@@ -437,5 +438,70 @@ test('非法配额被拒绝，不静默存 NaN', () => {
   assert.equal(updateTenant(db, 'v', { dailyTokens: 1000 }).dailyTokens, 1000)
   // null 表示不限
   assert.equal(updateTenant(db, 'v', { dailyTokens: null }).dailyTokens, null)
+  closeUsageDb(db)
+})
+// ── 额度快照与账号维度消耗（v3）────────────────────────────
+
+test('迁移到 v3：usage 加 provider 与 quota 三列', () => {
+  const { db } = freshDb()
+  const cols = db.prepare('PRAGMA table_info(usage)').all().map(r => r.name)
+  for (const col of ['provider', 'quota_model', 'quota_percent', 'quota_reset_at']) {
+    assert.ok(cols.includes(col), `usage 应有 ${col} 列`)
+  }
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '3')
+  closeUsageDb(db)
+})
+
+test('provider 默认 buddy，可为未来渠道指定', () => {
+  const { db } = freshDb()
+  recordUsage(db, { rid: 'r1', tenantId: 't', model: 'm', account: 'a', ok: true, status: 200, ms: 1 })
+  recordUsage(db, { rid: 'r2', tenantId: 't', model: 'm', account: 'a', provider: 'sensenova', ok: true, status: 200, ms: 1 })
+  const rows = listRecent(db, { limit: 5 })
+  assert.equal(rows[0].provider, 'sensenova')
+  assert.equal(rows[1].provider, 'buddy', '未指定时应默认 buddy')
+  closeUsageDb(db)
+})
+
+test('quota 快照入库但不影响配额计算', () => {
+  const { db } = freshDb()
+  const now = Date.now()
+  recordUsage(db, {
+    rid: 'r1', tenantId: 't', model: 'hy4flash-free', account: 'a',
+    ok: true, status: 200, ms: 1, promptTokens: 100, completionTokens: 50, credit: 0,
+    quotaModel: 'hy4flash-free', quotaPercent: 58, quotaResetAt: now + 3600000,
+  })
+  const snap = latestQuotaSnapshot(db, 'a')
+  assert.equal(snap.model, 'hy4flash-free')
+  assert.equal(snap.percent, 58)
+  assert.ok(snap.resetAt > now)
+  // 快照不参与配额：credit 仍为 0
+  assert.equal(getTenantSpend(db, 't').todayCredit, 0)
+  closeUsageDb(db)
+})
+
+test('今日按账号聚合：区分 credit 与 token 消耗', () => {
+  const { db } = freshDb()
+  const now = Date.now()
+  // 账号 A 花 credit，账号 B 只花 token（免费模型）
+  recordUsage(db, {
+    rid: 'r1', tenantId: 't', model: 'paid', account: 'A',
+    ok: true, status: 200, ms: 1, promptTokens: 100, completionTokens: 50, credit: 0.42,
+  })
+  recordUsage(db, {
+    rid: 'r2', tenantId: 't', model: 'free', account: 'B',
+    ok: true, status: 200, ms: 1, promptTokens: 1000, completionTokens: 500, credit: 0,
+  })
+  const { byAccount } = todayCreditsByAccount(db, now)
+  assert.equal(byAccount.get('A').credit, 0.42)
+  assert.equal(byAccount.get('A').tokens, 150)
+  assert.equal(byAccount.get('B').credit, 0)
+  assert.equal(byAccount.get('B').tokens, 1500, '免费模型的 token 也要记')
+  closeUsageDb(db)
+})
+
+test('额度快照只取非空记录，全空时返回 null', () => {
+  const { db } = freshDb()
+  recordUsage(db, { rid: 'r1', tenantId: 't', model: 'm', account: 'x', ok: true, status: 200, ms: 1, credit: 1 })
+  assert.equal(latestQuotaSnapshot(db, 'x'), null, '没有 quota 时应返回 null')
   closeUsageDb(db)
 })

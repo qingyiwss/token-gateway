@@ -15,6 +15,7 @@ import { chat, beginLogin, pollLogin, isFreeRate, UpstreamError, expiresAtMs, is
 import { toAccountEntry, newAccountId } from './store.js'
 import {
   recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, maybePrune,
+  todayCreditsByAccount, latestQuotaSnapshot,
   DEFAULT_MAX_ROWS,
 } from './usage.js'
 import {
@@ -161,6 +162,8 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
           rid: requestId,
           tenantId: tenant.id,
           client: clientName,
+          // 当前只有 buddy 一个渠道；二期接入后由账号的 provider 决定。
+          provider: fields.provider ?? 'buddy',
           model: model || '(none)',
           account: fields.account ?? '-',
           stream: body?.stream === true,
@@ -172,6 +175,9 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
           cacheHitTokens: fields.cacheHitTokens ?? 0,
           credit: fields.credit ?? 0,
           errorKind: fields.errorKind ?? null,
+          quotaModel: fields.quotaModel ?? null,
+          quotaPercent: fields.quotaPercent ?? null,
+          quotaResetAt: fields.quotaResetAt ?? null,
         })
         maybePrune(usageDb, DEFAULT_MAX_ROWS)
       } catch (error) {
@@ -287,11 +293,15 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
           ok: outcome.ok === true,
           status: 200,
           account: picked.account.nickname,
+          provider: 'buddy',
           promptTokens: outcome.promptTokens ?? 0,
           completionTokens: outcome.completionTokens ?? 0,
           cacheHitTokens: outcome.cacheHitTokens ?? 0,
           credit: outcome.credit ?? 0,
           errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+          quotaModel: outcome.quotaModel ?? null,
+          quotaPercent: outcome.quotaPercent ?? null,
+          quotaResetAt: outcome.quotaResetAt ?? null,
         })
         return
       } catch (error) {
@@ -528,7 +538,21 @@ export function createServer({ config, pool, store, usageDb, log = () => {} }) {
     const method = req.method ?? 'GET'
 
     if (sub === '/accounts' && method === 'GET') {
-      json(res, 200, { accounts: await pool.list() })
+      const accounts = await pool.list()
+      // 附上今日消耗（按账号）与最新额度快照。
+      // 额度快照只入库不展示（percent 语义未验证），这里照常返回供前端自行决定。
+      const today = todayCreditsByAccount(usageDb)
+      const enriched = accounts.map(account => {
+        const spend = today.byAccount.get(account.nickname) ?? null
+        return {
+          ...account,
+          todayCredit: spend === null ? 0 : spend.credit,
+          todayTokens: spend === null ? 0 : spend.tokens,
+          todayRequests: spend === null ? 0 : spend.requests,
+          quotaSnapshot: latestQuotaSnapshot(usageDb, account.nickname),
+        }
+      })
+      json(res, 200, { accounts: enriched, today: today.day })
       return
     }
 
@@ -1046,6 +1070,21 @@ function absorbUsage(bucket, usage) {
   bucket.completionTokens += Number(usage.completion_tokens ?? 0) || 0
   bucket.cacheHitTokens += Number(usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0) || 0
   bucket.credit += Number(usage.credit ?? 0) || 0
+
+  // 上游的额度快照：只有免费模型会下发非 null 的 quota，付费模型是 null。
+  // 形如 { model, percent, reset_at, shared_models }。
+  // ⚠️ percent 的语义（已用还是剩余）尚未验证，因此**只入库不展示**（spec A1）。
+  const quota = usage.quota
+  if (quota !== null && typeof quota === 'object') {
+    if (typeof quota.model === 'string' && quota.model !== '') bucket.quotaModel = quota.model
+    const percent = Number(quota.percent)
+    if (Number.isFinite(percent)) bucket.quotaPercent = percent
+    const resetAt = Number(quota.reset_at)
+    if (Number.isFinite(resetAt) && resetAt > 0) {
+      // 上游给的是 unix 秒
+      bucket.quotaResetAt = resetAt > 1e12 ? resetAt : resetAt * 1000
+    }
+  }
 }
 
 /** 从一坨 SSE 文本里找 in-band 错误帧。 */
