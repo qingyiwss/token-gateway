@@ -1015,14 +1015,149 @@
       <div class="view" id="view-access" hidden>
         <div class="view-head">
           <h2>接入方式</h2>
-          <p>把 Base URL 指向本服务，Key 用租户 key。</p>
+          <p>本服务提供 OpenAI 兼容接口，把 Base URL 指向它、Key 用租户 key 即可。</p>
         </div>
+
         <section class="panel">
           <table>
             <tr><th style="width:110px">Base URL</th><td class="mono" id="baseUrl"></td></tr>
             <tr><th>API Key</th><td class="muted">在「租户」页创建后仅显示一次</td></tr>
             <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap;line-height:1.7"></pre></td></tr>
           </table>
+        </section>
+
+        <section class="panel">
+          <div class="view-head" style="margin-bottom:14px">
+            <h2 style="font-size:14px">两种调用方式</h2>
+            <p style="font-size:12.5px">
+              <code>model</code> 字段填什么，决定了请求走哪条路。两种方式的差别不只是名字。
+            </p>
+          </div>
+
+          <table style="margin-bottom:18px">
+            <tr style="color:var(--text-dim)">
+              <th style="text-align:left;padding:6px 10px 6px 0;font-weight:500;width:130px"></th>
+              <th style="text-align:left;padding:6px 10px;font-weight:500">① 直接指定模型</th>
+              <th style="text-align:left;padding:6px 10px;font-weight:500">② 组合路由</th>
+            </tr>
+            <tr>
+              <td style="padding:6px 10px 6px 0"><b>model 填</b></td>
+              <td style="padding:6px 10px"><code>deepseek-v4.1-flash</code></td>
+              <td style="padding:6px 10px"><code>combo/deepseek_flash_4_1</code></td>
+            </tr>
+            <tr>
+              <td style="padding:6px 10px 6px 0"><b>走哪个渠道</b></td>
+              <td style="padding:6px 10px">固定一个（由模型 ID 决定）</td>
+              <td style="padding:6px 10px">按权重在多个渠道间随机</td>
+            </tr>
+            <tr>
+              <td style="padding:6px 10px 6px 0"><b>实际模型</b></td>
+              <td style="padding:6px 10px"><b>永远不变</b></td>
+              <td style="padding:6px 10px"><b>可能变</b>（取决于成员怎么配）</td>
+            </tr>
+            <tr>
+              <td style="padding:6px 10px 6px 0"><b>能分摊流量</b></td>
+              <td style="padding:6px 10px">不能</td>
+              <td style="padding:6px 10px">能</td>
+            </tr>
+            <tr>
+              <td style="padding:6px 10px 6px 0"><b>适用</b></td>
+              <td style="padding:6px 10px">要可复现、要确定模型</td>
+              <td style="padding:6px 10px">要多渠道扛量、能接受模型浮动</td>
+            </tr>
+          </table>
+
+          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">① 直接指定模型</h4>
+          <p style="font-size:12.5px;margin:0 0 8px">
+            把模型列表里的 ID 原样填进 <code>model</code>。请求只会走这个 ID 所属的渠道，
+            <b>不会跨渠道</b>——即使两个渠道有看起来同名的模型
+            （<code>glm-5.3-flash</code> 与 <code>sn-glm-5-3-flash</code> 都叫 GLM-5.3-Flash，但是不同的 ID）。
+          </p>
+          <pre class="guide-code" style="margin:0 0 10px">curl <span id="exBase1">…</span>/v1/chat/completions \
+  -H "Authorization: Bearer &lt;access-key&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash",
+    "messages": [{"role": "user", "content": "你好"}]
+  }'</pre>
+          <p style="font-size:12.5px;margin:0 0 6px">
+            响应里的 <code>model</code> 字段会回显你请求的那个 ID：
+          </p>
+          <pre class="guide-code" style="margin:0 0 16px">{"model": "deepseek-v4.1-flash", "choices": [...]}</pre>
+          <p style="font-size:12.5px;margin:0 0 16px;color:var(--muted)">
+            某个模型全部账号都限流时，返回 <code>429</code> 加解禁时间，
+            <b>不会偷偷换成另一个模型</b>。
+          </p>
+
+          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">② 组合路由</h4>
+          <p style="font-size:12.5px;margin:0 0 8px">
+            <code>model</code> 填 <code>combo/&lt;组合名&gt;</code>。网关把这次请求在组合的成员之间
+            按权重抽签，抽中的成员再按账号规则选一个号。
+          </p>
+          <div class="guide-note" style="margin:8px 0">
+            <b>注意前缀</b>：必须带 <code>combo/</code>。只写组合名（如
+            <code>deepseek_flash_4_1</code>）会返回 <code>404 model_not_found</code>——
+            那个名字不是上游模型 ID。模型列表里组合以 <code>combo/xxx</code> 形式出现，直接复制。
+          </div>
+          <pre class="guide-code" style="margin:0 0 10px">curl <span id="exBase2">…</span>/v1/chat/completions \
+  -H "Authorization: Bearer &lt;access-key&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<span id="exComboName">combo/&lt;组合名&gt;</span>",
+    "messages": [{"role": "user", "content": "你好"}]
+  }'</pre>
+          <p style="font-size:12.5px;margin:0 0 6px">
+            响应里的 <code>model</code> 是<b>实际使用</b>的成员模型，不是你请求的组合名：
+          </p>
+          <pre class="guide-code" style="margin:0 0 10px">这次走商汤 → {"model": "sn-deepseek-v4-1-flash-1017", "choices": [...]}
+这次走 CodeBuddy → {"model": "deepseek-v4.1-flash",      "choices": [...]}</pre>
+          <p style="font-size:12.5px;margin:0 0 10px">
+            想知道每次到底走了哪个渠道，看 <code>model</code> 字段；管理台「用量」页也会按真实渠道记录。
+          </p>
+
+          <div class="guide-note" style="border-left-color:var(--warn);background:#241c10;margin:12px 0">
+            <b>组合会把模型换掉吗？</b> 取决于你怎么配成员。
+            <ul style="margin:6px 0 0;padding-left:18px">
+              <li>
+                <b>同一模型的多个渠道</b>（如 <code>glm-5.3-flash</code> +
+                <code>sn-glm-5-3-flash</code>）→ 换的只是渠道，模型是同款，输出风格基本一致。
+                这是推荐的用法。
+              </li>
+              <li>
+                <b>不同模型混在一个组合里</b>（如 <code>deepseek-v4.1-flash</code> +
+                <code>sn-deepseek-v4-1-flash-1017</code>）→ 换渠道的同时也换了模型，
+                质量、上下文窗口、输出风格都可能不同。<b>同一会话里混用会让行为不可复现。</b>
+              </li>
+            </ul>
+          </div>
+
+          <h4 style="font-size:13px;margin:18px 0 8px;color:var(--text)">该选哪个</h4>
+          <ul style="font-size:12.5px;margin:0 0 16px;padding-left:18px;line-height:1.8">
+            <li>
+              <b>只想正常用某个模型</b> → 直接指定。最简单，行为最可预测。
+            </li>
+            <li>
+              <b>一个渠道额度不够、想两个渠道一起扛</b> → 用组合，成员配<b>同一个模型的两个 ID</b>。
+            </li>
+            <li>
+              <b>想在某模型挂掉时自动切到另一个</b> → 用组合，把备用的那个勾上<span class="tag warn">兜底</span>。
+              注意此时切过去就会换模型。
+            </li>
+          </ul>
+
+          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">在客户端里怎么配</h4>
+          <p style="font-size:12.5px;margin:0 0 8px">
+            任何支持「自定义 OpenAI 兼容端点」的客户端都可以：
+          </p>
+          <table style="font-size:12.5px">
+            <tr><th style="text-align:left;padding:4px 10px 4px 0;width:130px">Base URL</th><td class="mono" id="exBase3">—</td></tr>
+            <tr><th style="text-align:left;padding:4px 10px 4px 0">API Key</th><td>租户 key（在「租户」页创建）</td></tr>
+            <tr><th style="text-align:left;padding:4px 10px 4px 0">模型名</th><td>直接填 ID，或 <code>combo/名称</code></td></tr>
+          </table>
+          <p style="font-size:12.5px;margin:10px 0 0;color:var(--muted)">
+            注意有些客户端会在 Base URL 后面自动加 <code>/chat/completions</code>，
+            有些会加 <code>/v1/chat/completions</code>。按客户端的规则填，末尾别多写。
+          </p>
         </section>
 
       </div>
@@ -1982,6 +2117,7 @@ async function loadModels() {
     const payload = await api('/models')
     // 存下来供组合编辑的模型下拉使用
     state.models = payload.models || []
+    refreshAccessExamples()
     const models = state.models
     $('modelsHint').textContent = models.length ? `共 ${models.length} 个` : '没有可用模型（账号不可用？）'
 
@@ -2303,14 +2439,45 @@ $('btnModels').onclick = async () => {
   }
 }
 
+/**
+ * 刷新接入方式页里的示例。
+ *
+ * 示例用**真实的**第一个可用模型与第一个组合，不写死名字——写死的示例在别人的
+ * 部署里会直接 404，看起来像网关坏了。
+ *
+ * 单独成函数是因为它依赖两份异步数据（模型与组合），而 render() 在它们之前跑。
+ * 数据到了再刷一次，别留下「组合示例显示占位符」的半成品状态。
+ */
+function refreshAccessExamples() {
+  // 跳过 uto：它是上游的自动路由，用它做示例看不出『指定一个具体模型』的意思
+  const firstModel = (state.models || []).find(m => m.isCombo !== true && m.id !== 'auto')?.id
+  const firstCombo = (state.combos || [])[0]?.name
+
+  const curl = document.getElementById('curlExample')
+  if (curl) {
+    curl.textContent =
+      `curl ${location.origin}/v1/chat/completions \\\n` +
+      `  -H "Authorization: Bearer <access-key>" \\\n` +
+      `  -H "Content-Type: application/json" \\\n` +
+      `  -d '{"model":"${firstModel ?? '<模型 ID>'}","messages":[{"role":"user","content":"hi"}]}'`
+  }
+
+  // 组合示例：没有组合时给占位符，不假装存在
+  const comboEl = document.getElementById('exComboName')
+  if (comboEl) comboEl.textContent = firstCombo ? `combo/${firstCombo}` : 'combo/<组合名>'
+}
+
 function render() {
   const base = location.origin + '/v1'
   $('baseUrl').textContent = base
-  $('curlExample').textContent =
-    `curl ${location.origin}/v1/chat/completions \\\n` +
-    `  -H "Authorization: Bearer <access-key>" \\\n` +
-    `  -H "Content-Type: application/json" \\\n` +
-    `  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}'`
+
+  // 接入方式页里的示例也要用真实地址，别让用户去猜 origin
+  for (const id of ['exBase1', 'exBase2', 'exBase3']) {
+    const el = $(id)
+    if (el) el.textContent = id === 'exBase3' ? base : location.origin
+  }
+
+  refreshAccessExamples()
   loadServiceState()
 }
 
@@ -2719,6 +2886,7 @@ async function loadCombos() {
     state.combos = payload.combos || []
     state.providers = payload.providers || []
     renderCombos()
+    refreshAccessExamples()
   } catch (error) {
     $('combos').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
   }
