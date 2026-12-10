@@ -246,7 +246,9 @@ test('updateTenant 可改配额与白名单', () => {
   createTenant(db, { id: 'u' })
   const updated = updateTenant(db, 'u', { dailyCredit: 10, allowedModels: ['auto'] })
   assert.equal(updated.dailyCredit, 10)
-  assert.deepEqual(updated.allowedModels, ['auto'])
+  // 扁平数组写入后会被归一成按渠道分组的结构（'*' 表示对所有渠道生效）。
+  // 这是 v1.6 起的契约：白名单按渠道分组，旧格式在读取时仍兼容。
+  assert.deepEqual(updated.allowedModels, { '*': ['auto'] })
   // 置空表示不限
   const cleared = updateTenant(db, 'u', { allowedModels: [] })
   assert.equal(cleared.allowedModels, null)

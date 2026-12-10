@@ -59,7 +59,7 @@ const REQUEST_TIMEOUT_MS = 60_000
 const PHONE_CIPHER_SECRET = 'senseraccoon2023'
 
 export class RaccoonError extends Error {
-  constructor(message, { status = 0, code = 0, kind = 'unknown', retryable = false, resetAtMs = null } = {}) {
+  constructor(message, { status = 0, code = 0, kind = 'unknown', retryable = false, resetAtMs = null, rawBody = '' } = {}) {
     super(message)
     this.name = 'RaccoonError'
     this.status = status
@@ -67,6 +67,9 @@ export class RaccoonError extends Error {
     this.kind = kind
     this.retryable = retryable
     this.resetAtMs = resetAtMs
+    // 上游响应原文。上层用它做高危错误识别（风控文案、封停码），
+    // 也用于在管理台展示「到底上游说了什么」。
+    this.rawBody = rawBody
   }
 }
 
@@ -122,6 +125,7 @@ async function postJson(path, body, headers, { signal } = {}) {
  * - 其余 → 请求类，不换号
  */
 export function classifyRaccoonError(status, bodyText) {
+  const raw = String(bodyText ?? '').slice(0, 1000)
   let body = null
   try { body = JSON.parse(bodyText) } catch { /* 非 JSON */ }
 
@@ -137,6 +141,7 @@ export function classifyRaccoonError(status, bodyText) {
       kind: 'rate_limited',
       retryable: true,
       resetAtMs: Date.now() + 24 * 3600 * 1000,
+      rawBody: raw,
     })
   }
 
@@ -145,6 +150,7 @@ export function classifyRaccoonError(status, bodyText) {
       status, code,
       kind: status === 401 ? 'auth' : 'forbidden',
       retryable: true,
+      rawBody: raw,
     })
   }
 
@@ -164,6 +170,7 @@ export function classifyRaccoonError(status, bodyText) {
       retryable: true,
       // 上游没说具体多久，按 4 小时兜底：太短会反复撞墙，太长会误伤正常使用的号
       resetAtMs: Date.now() + 4 * 3600 * 1000,
+      rawBody: raw,
     })
   }
 
@@ -172,11 +179,12 @@ export function classifyRaccoonError(status, bodyText) {
     return new RaccoonError(message || 'HTTP 429', {
       status, code, kind: 'rate_limited', retryable: true,
       resetAtMs: Date.now() + 60_000,
+      rawBody: raw,
     })
   }
 
   if (status >= 500) {
-    return new RaccoonError(message || `upstream ${status}`, { status, code, kind: 'server', retryable: true })
+    return new RaccoonError(message || `upstream ${status}`, { status, code, kind: 'server', retryable: true, rawBody: raw })
   }
   return new RaccoonError(message || `HTTP ${status}`, { status, code, kind: 'request', retryable: false })
 }
@@ -570,6 +578,7 @@ export const raccoonProvider = {
   chat: raccoonChat,
   fetchModels: raccoonFetchModels,
   fetchBalance: raccoonFetchBalance,
+  fetchUserInfo: raccoonFetchUserInfo,
   beginLogin: raccoonBeginLogin,
   pollLogin: raccoonPollLogin,
   refreshCredential: raccoonRefreshCredential,

@@ -45,7 +45,24 @@ function parseAllowedModels(raw) {
   if (raw === null || raw === undefined || raw === '') return null
   try {
     const parsed = JSON.parse(String(raw))
-    return Array.isArray(parsed) ? parsed.map(String) : null
+
+    // 旧格式：扁平数组
+    if (Array.isArray(parsed)) return parsed.map(String)
+
+    // 新格式：按渠道分组的对象
+    //
+    // ⚠️ 必须认这种结构。只认数组的话，新格式会被解析成 null——
+    // 而 null 的语义是「不限」，于是白名单静默失效，任何模型都放行。
+    // 这是最糟的失败方向：不报错、不安全。
+    if (parsed !== null && typeof parsed === 'object') {
+      const out = {}
+      for (const [channel, models] of Object.entries(parsed)) {
+        if (Array.isArray(models)) out[channel] = models.map(String)
+      }
+      return Object.keys(out).length === 0 ? null : out
+    }
+
+    return null
   } catch {
     return null
   }
@@ -91,7 +108,7 @@ export function createTenant(db, {
     nullableNumber(monthlyCredit),
     nullableNumber(dailyTokens),
     nullableNumber(monthlyTokens),
-    Array.isArray(allowedModels) && allowedModels.length > 0 ? JSON.stringify(allowedModels.map(String)) : null,
+    serializeAllowedModels(allowedModels),
     Date.now(),
   )
   return { tenant: getTenant(db, tenantId), key }
@@ -136,11 +153,7 @@ export function updateTenant(db, id, patch = {}) {
   if (patch.monthlyTokens !== undefined) { sets.push('monthly_tokens = ?'); params.push(nullableNumber(patch.monthlyTokens)) }
   if (patch.allowedModels !== undefined) {
     sets.push('allowed_models = ?')
-    params.push(
-      Array.isArray(patch.allowedModels) && patch.allowedModels.length > 0
-        ? JSON.stringify(patch.allowedModels.map(String))
-        : null,
-    )
+    params.push(serializeAllowedModels(patch.allowedModels))
   }
   if (sets.length === 0) return tenant
 
@@ -203,7 +216,76 @@ export function checkModelAllowed(tenant, model) {
   if (tenant === null) return false
   const allowed = tenant.allowedModels
   if (allowed === null) return true
-  return allowed.includes(String(model))
+
+  const target = String(model)
+
+  if (Array.isArray(allowed)) {
+    // 旧格式：扁平列表，对所有渠道生效。`*` 表示全放行。
+    if (allowed.includes('*')) return true
+    return allowed.includes(target)
+  }
+
+  if (typeof allowed === 'object') {
+    // 新格式：按渠道分组的对象。任一渠道放行即可——
+    // 模型归属哪个渠道在上层已按模型目录确定，这里只判断"有没有被允许"。
+    for (const models of Object.values(allowed)) {
+      if (!Array.isArray(models)) continue
+      if (models.includes('*')) return true
+      if (models.includes(target)) return true
+    }
+    return false
+  }
+
+  return false
+}
+
+/**
+ * 把白名单归一化成按渠道分组的结构（只读用途，不改库）。
+ *
+ * 给 UI 与 API 用，让前端不用关心库里存的是哪种格式。
+ * 旧格式归一成 `{ '*': [...] }`。
+ */
+export function normalizeAllowedModels(allowedModels) {
+  if (allowedModels === null) return null
+  if (Array.isArray(allowedModels)) return { '*': allowedModels.map(String) }
+  if (typeof allowedModels === 'object') {
+    const out = {}
+    for (const [channel, models] of Object.entries(allowedModels)) {
+      if (Array.isArray(models)) out[channel] = models.map(String)
+    }
+    return out
+  }
+  return null
+}
+
+/**
+ * 把白名单序列化成库里存的字符串。
+ *
+ * 一律写成**按渠道分组**的结构。空列表一律存 null（表示不限），
+ * 避免"空数组"与"不限"两种语义在库里混淆。
+ */
+function serializeAllowedModels(value) {
+  if (value === null || value === undefined) return null
+
+  if (Array.isArray(value)) {
+    const list = value.map(String).filter(s => s !== '')
+    return list.length === 0 ? null : JSON.stringify({ '*': list })
+  }
+
+  if (typeof value === 'object') {
+    const out = {}
+    let total = 0
+    for (const [channel, models] of Object.entries(value)) {
+      if (!Array.isArray(models)) continue
+      const list = models.map(String).filter(s => s !== '')
+      if (list.length === 0) continue
+      out[String(channel)] = list
+      total += list.length
+    }
+    return total === 0 ? null : JSON.stringify(out)
+  }
+
+  return null
 }
 
 /**

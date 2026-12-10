@@ -25,13 +25,14 @@ import {
 import { isComboModel, comboNameOf, planComboAttempts, validateCombo } from './combo.js'
 import { normalizeCombo } from './combo-store.js'
 import { getProvider, hasProvider, listProviders } from './providers/registry.js'
+import { classifyHighRisk, notifyWebhook } from './breaker.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
 const LOGIN_TTL_MS = 5 * 60 * 1000
 
-export function createServer({ config, pool, store, usageDb, comboStore = null, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -479,6 +480,49 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       } catch (error) {
         lastError = error
         // 各渠道的错误类型不同（buddy 的 UpstreamError / raccoon 的 RaccoonError），
+        // ── 高危错误：先判断要不要熔断整条渠道 ──────────────
+        //
+        // 有些错误不是「这个号不行」，而是「这个渠道的协议特征被识破了」。
+        // 这时候换号继续试只会让更多号被封（实测商汤 200109 就是这样）。
+        // 所以先看是不是渠道级问题：是的话整条渠道停下来，等人处理。
+        const risk = classifyHighRisk(Number(error?.status ?? 0), String(error?.rawBody ?? error?.message ?? ''))
+        if (risk.highRisk && channelStore !== null) {
+          const channelId = String(picked.account.provider ?? 'buddy')
+          await channelStore.trip(channelId, {
+            reason: risk.reason,
+            errorCode: risk.code,
+            sample: String(error?.rawBody ?? error?.message ?? '').slice(0, 500),
+          }).catch(tripError => {
+            log(`[breaker] 写熔断状态失败：${tripError?.message ?? tripError}`)
+          })
+          await pool.refreshTripped().catch(() => null)
+
+          log(`[breaker] 渠道 ${channelId} 已熔断：${risk.reason}`)
+
+          // 推企业微信（未配置则静默跳过）
+          const settingsForNotify = await config.load().catch(() => ({}))
+          void notifyWebhook(settingsForNotify.wecomWebhookUrl, {
+            title: `渠道熔断：${channelId}`,
+            lines: [
+              `**原因**：${risk.reason.slice(0, 200)}`,
+              `**错误码**：${risk.code || '(无)'}`,
+              `**影响**：该渠道全部账号已停止使用`,
+              `**处理**：确认上游状态后到管理台手动解除`,
+            ],
+          })
+
+          track({
+            ok: false,
+            status: 502,
+            account: picked.account.nickname,
+            provider: channelId,
+            errorKind: 'channel_tripped',
+          })
+          openAiError(res, 502, 'channel_tripped',
+            `渠道 ${channelId} 触发高危错误已停止使用：${risk.reason.slice(0, 200)}`)
+          return
+        }
+
         // 不能只认一种。统一看 retryable 这个契约字段。
         if (error?.retryable !== true) break
         if (error.kind === 'rate_limited') {
@@ -1068,6 +1112,149 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         },
       })
       json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
+      return
+    }
+
+    // ── 渠道状态与熔断 ──────────────────────────────────────
+    if (sub === '/channels' && method === 'GET') {
+      const tripped = channelStore === null ? [] : await channelStore.list()
+      const state = await store.read()
+      const accountCount = new Map()
+      for (const account of state.accounts) {
+        const id = String(account.provider ?? 'buddy')
+        accountCount.set(id, (accountCount.get(id) ?? 0) + 1)
+      }
+      json(res, 200, {
+        channels: listProviders().map(provider => {
+          const hit = tripped.find(t => t.id === provider.id)
+          return {
+            id: provider.id,
+            displayName: provider.displayName,
+            accountCount: accountCount.get(provider.id) ?? 0,
+            disabled: hit !== undefined,
+            reason: hit?.reason ?? null,
+            errorCode: hit?.errorCode ?? null,
+            triggeredAt: hit?.triggeredAt ?? null,
+            sample: hit?.sample ?? null,
+            occurrences: hit?.occurrences ?? 0,
+          }
+        }),
+      })
+      return
+    }
+
+    const channelClearMatch = /^\/channels\/([^/]+)\/clear$/.exec(sub)
+    if (channelClearMatch !== null && method === 'POST') {
+      if (channelStore === null) {
+        json(res, 503, { error: '熔断功能未启用' })
+        return
+      }
+      const channelId = decodeURIComponent(channelClearMatch[1])
+      await channelStore.clear(channelId)
+      await pool.refreshTripped().catch(() => null)
+      log(`[breaker] 渠道 ${channelId} 已人工解除熔断`)
+      json(res, 200, { ok: true })
+      return
+    }
+
+    if (sub === '/channels/clear-all' && method === 'POST') {
+      if (channelStore === null) {
+        json(res, 503, { error: '熔断功能未启用' })
+        return
+      }
+      await channelStore.clearAll()
+      await pool.refreshTripped().catch(() => null)
+      log('[breaker] 全部渠道熔断已解除')
+      json(res, 200, { ok: true })
+      return
+    }
+
+    // ── 全局续期 ────────────────────────────────────────────
+    //
+    // 逐个账号续，**串行**且每个之间留间隔：并发续期等于对上游瞬时打一堆
+    // token 刷新请求，容易触发风控。
+    if (sub === '/accounts/refresh-all' && method === 'POST') {
+      const state = await store.read()
+      const candidates = state.accounts.filter(a => a.enabled !== false)
+      const results = []
+
+      for (const account of candidates) {
+        const providerId = String(account.provider ?? 'buddy')
+        try {
+          if (!isRefreshable(account.credential)) {
+            results.push({
+              id: account.id,
+              nickname: account.nickname,
+              provider: providerId,
+              ok: false,
+              reason: '没有 refresh_token，需要重新登录',
+            })
+            continue
+          }
+          if (!hasProvider(providerId)) {
+            results.push({
+              id: account.id,
+              nickname: account.nickname,
+              provider: providerId,
+              ok: false,
+              reason: `渠道 ${providerId} 未注册`,
+            })
+            continue
+          }
+          const fresh = await getProvider(providerId).refreshCredential(account.credential)
+          await pool.updateCredential(account.id, fresh)
+          results.push({ id: account.id, nickname: account.nickname, provider: providerId, ok: true })
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            ok: false,
+            reason: String(error?.message ?? error).slice(0, 200),
+          })
+        }
+        // 账号之间留间隔，避免瞬时并发刷新
+        await new Promise(resolve => setTimeout(resolve, 300))
+      }
+
+      const okCount = results.filter(r => r.ok).length
+      log(`[refresh] 全局续期完成：成功 ${okCount}/${results.length}`)
+      json(res, 200, { results, okCount, total: results.length })
+      return
+    }
+
+    // ── 回填昵称 ────────────────────────────────────────────
+    if (sub === '/accounts/fill-nicknames' && method === 'POST') {
+      const state = await store.read()
+      const targets = state.accounts.filter(a => {
+        const name = String(a.nickname ?? '').trim()
+        return a.enabled !== false && (name === '' || name === '未命名账号')
+      })
+      const results = []
+
+      for (const account of targets) {
+        const providerId = String(account.provider ?? 'buddy')
+        try {
+          const provider = hasProvider(providerId) ? getProvider(providerId) : null
+          if (provider === null || typeof provider.fetchUserInfo !== 'function') {
+            results.push({ id: account.id, ok: false, reason: '该渠道不支持查询昵称' })
+            continue
+          }
+          const info = await provider.fetchUserInfo(account.credential)
+          if (info === null || String(info.nickname ?? '') === '') {
+            results.push({ id: account.id, ok: false, reason: '上游没有返回昵称' })
+            continue
+          }
+          await pool.renameAccount(account.id, info.nickname)
+          results.push({ id: account.id, ok: true, nickname: info.nickname })
+        } catch (error) {
+          results.push({ id: account.id, ok: false, reason: String(error?.message ?? error).slice(0, 150) })
+        }
+        await new Promise(resolve => setTimeout(resolve, 300))
+      }
+
+      log(`[nickname] 回填完成：${results.filter(r => r.ok).length}/${results.length}`)
+      json(res, 200, { results })
       return
     }
 
