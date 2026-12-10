@@ -144,6 +144,7 @@
       <h2>租户</h2>
       <div class="row" style="margin-bottom:10px">
         <button class="primary" id="btnNewTenant">+ 新建租户</button>
+        <button id="btnRefreshTenants">刷新</button>
         <span class="muted" id="tenantsHint"></span>
       </div>
       <div id="tenants"><div class="empty">加载中…</div></div>
@@ -1019,6 +1020,7 @@ function showComboForm(existing) {
 }
 
 $('btnNewCombo').onclick = () => showComboForm(null)
+$('btnRefreshTenants').onclick = () => loadTenants()
 
 // ── 用量 ────────────────────────────────────────────────
 function usageRangeMs() {
