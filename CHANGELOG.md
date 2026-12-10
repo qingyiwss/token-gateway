@@ -7,6 +7,35 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-10
+
+显示每个账号的**真实积分余额**，并按到期紧迫度决定先烧哪个号。
+
+Accounts now show their real credit balance, and selection burns the
+soonest-expiring credits first.
+
+### Added / 新增
+
+- 账号余额：查询上游积分包，显示可用总量与即将过期部分 · Per-account balance from the upstream credit packages, showing total and the expiring portion
+- 余额分级选号：15 天内到期的积分优先消耗，避免作废 · Expiry-aware selection: credits expiring within 15 days are burned first
+- 账号今日消耗：credit 与 token 双口径，能看出免费模型在烧量而非花钱 · Per-account daily spend in both credit and token
+- 上游额度快照入库（`quota_model` / `quota_percent` / `quota_reset_at`）· Upstream quota snapshots are recorded
+- `usage` 表新增 `provider` 列，为多渠道铺路 · `usage` gains a `provider` column ahead of multi-channel support
+
+### Changed / 变更
+
+- 选号判据从「最久未用」升级为「余额分级 → 在途数 → 最久未用」· Selection now ranks by balance tier, then in-flight count, then last used
+
+### Fixed / 修复
+
+- 余额查询不得插在选号的关键路径上 —— 会破坏并发占位，实测 9 并发全落同一账号 · Balance lookups are kept out of the selection path; awaiting one there let 9 concurrent picks land on the same account
+
+### Security / 安全
+
+- 余额接口照官方客户端补齐请求头（`X-Product` / `X-Product-Code` / `X-User-Id` 等）· Balance requests mirror the official client headers
+
+---
+
 ## [1.3.0] - 2026-12-08
 
 配额支持按 token 计。免费模型的 credit 恒为 0，此前完全不受约束。
