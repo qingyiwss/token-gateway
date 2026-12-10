@@ -28,7 +28,7 @@ import { getProvider, hasProvider, listProviders } from './providers/registry.js
 import { classifyHighRisk, notifyWebhook } from './breaker.js'
 import {
   fetchBuddyCheckinStatus, claimBuddyCheckin,
-  signInRaccoon, prepareRaccoonClaim, claimRaccoonPoints,
+  signInRaccoon, fetchRaccoonClaimStatus, prepareRaccoonClaim, claimRaccoonPoints,
 } from './claim.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -1150,18 +1150,37 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
         const provider = getProvider(providerId)
 
-        // 商汤没有"状态查询"接口，它的签到是幂等的（跑一次就知道结果），
-        // 所以状态页只报"支持自动签到"，真实结果在点按钮后给出。
+        // 商汤：读 setting_info 的 daily_point_claim，只报告状态不尝试领取。
+        // 领取要过阿里云 TRACELESS 验证码，无头环境会被拒，只能人工在浏览器完成。
         if (providerId === 'raccoon') {
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            supported: true,
-            claimable: true,
-            activityName: '每日积分续期',
-            note: '签到会把当天积分有效期延长到 7 天',
-          })
+          try {
+            const status = await fetchRaccoonClaimStatus(account.credential)
+            results.push({
+              id: account.id,
+              nickname: account.nickname,
+              provider: providerId,
+              supported: true,
+              manualOnly: true,
+              ok: status.claimable !== null,
+              claimable: status.claimable === true,
+              points: status.points ?? 0,
+              claimedPoints: status.claimedPoints ?? 0,
+              ...(status.reason === undefined ? {} : { reason: status.reason }),
+              note: '领取需在浏览器中手动完成（上游有验证码）',
+            })
+          } catch (error) {
+            results.push({
+              id: account.id,
+              nickname: account.nickname,
+              provider: providerId,
+              supported: true,
+              manualOnly: true,
+              ok: false,
+              claimable: null,
+              reason: String(error?.message ?? error).slice(0, 120),
+            })
+          }
+          await new Promise(resolve => setTimeout(resolve, 300))
           continue
         }
 
@@ -1232,12 +1251,17 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
               log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
             }
           } else if (providerId === 'raccoon') {
-            const outcome = await signInRaccoon(account.credential)
+            // 商汤不能自动领，只查状态。可领时把「待领取」记进结果，
+            // 让前端能提醒用户去浏览器点一下。
+            const status = await fetchRaccoonClaimStatus(account.credential)
+            const outcome = status.claimable === true
+              ? { kind: 'needs-manual', points: status.points, message: `今日 ${status.points || 300} 积分待手动领取` }
+              : status.claimable === false
+                ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
+                : { kind: 'failed', message: status.reason ?? '查询失败' }
             results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-            if (outcome.kind === 'claimed') {
-              log(`[claim] ${account.nickname} 商汤签到：${outcome.points} 积分续期成功`)
-            } else if (outcome.kind !== 'already' && outcome.kind !== 'no-task') {
-              log(`[claim] ${account.nickname} 商汤签到：${outcome.message}`)
+            if (outcome.kind === 'needs-manual') {
+              log(`[claim] ${account.nickname} 商汤：${outcome.message}`)
             }
           }
         } catch (error) {

@@ -519,6 +519,7 @@
           <p>服务概览与每个账号的余额、今日消耗、限流状态。余额查询有 60 秒缓存。</p>
         </div>
         <div id="channelWarning" hidden></div>
+        <div id="claimWarning" hidden></div>
         <section class="panel">
           <div class="kpi" id="kpi" style="margin-bottom:16px"></div>
           <div class="row" style="margin-bottom:14px">
@@ -799,6 +800,7 @@ async function enter(key) {
     await loadCombos()
     await loadUsage()
     await loadSchedule()
+    void refreshClaimStatus()
     paintNavCounts()
     // 渠道卡片是静态的，进后台时渲染一次即可
     renderProviderCards()
@@ -839,6 +841,42 @@ async function loadChannels() {
  * 熔断意味着「整条渠道停了」，这是用户必须立刻知道的状态——
  * 藏在账号列表里某个小标签是不够的。
  */
+/**
+ * 「商汤待领取」横幅。
+ *
+ * 商汤的每日积分只能手动领（上游有验证码，无头环境会被拒），所以这里
+ * 主动把"今天还有几个账号没领"摆出来，而不是假装能自动签。
+ */
+function paintClaimWarning(statusResults) {
+  const host = $('claimWarning')
+  if (!host) return
+
+  const pending = (statusResults || []).filter(r => r.provider === 'raccoon' && r.claimable === true)
+  if (pending.length === 0) {
+    host.hidden = true
+    host.innerHTML = ''
+    return
+  }
+
+  const names = pending.map(r => escapeHtml(r.nickname || r.id)).join('、')
+  const total = pending.reduce((sum, r) => sum + (Number(r.points) || 300), 0)
+  host.hidden = false
+  host.innerHTML = `
+    <div class="danger-banner" style="border-left-color:var(--warn);background:#241c10" role="alert">
+      <div style="flex:1;min-width:0">
+        <b>商汤有 ${pending.length} 个账号今日积分待领取（共 ${total} 积分）</b>
+        <div style="font-size:12.5px;margin-top:4px">${names}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px">
+          上游已改为手动领取，需过验证码，无法自动完成。领取后可用 7 天。
+        </div>
+      </div>
+      <button id="btnClaimNow">去领取</button>
+    </div>`
+
+  const btn = document.getElementById('btnClaimNow')
+  if (btn) btn.onclick = () => raccoonClaim()
+}
+
 function paintChannelWarning() {
   const host = $('channelWarning')
   if (!host) return
@@ -1027,7 +1065,8 @@ function describeClaimResult(r) {
     const amount = r.credit !== undefined ? `${r.credit} credit` : `${r.points ?? 0} 积分`
     return { tone: 'ok', text: `+${amount}` }
   }
-  if (r.kind === 'already') return { tone: 'info', text: '今天已签' }
+  if (r.kind === 'needs-manual') return { tone: 'warn', text: `${r.points || 300} 待手动领` }
+  if (r.kind === 'already') return { tone: 'info', text: r.points > 0 ? `已领 ${r.points}` : '今天已领' }
   if (r.kind === 'already-claimed') return { tone: 'info', text: '今天已领' }
   if (r.kind === 'no-task') return { tone: 'off', text: '今日无发放' }
   if (r.kind === 'not-yet') return { tone: 'warn', text: '明细延迟' }
@@ -1165,6 +1204,7 @@ async function runScheduleNow() {
     toast(claimed.length > 0 ? `完成：${claimed.length} 个账号有动作` : '完成，无新增积分', 'ok')
     await loadSchedule()
     await loadAccounts()
+    void refreshClaimStatus()
   } catch (error) {
     toast('执行失败：' + error.message, 'bad')
   } finally {
@@ -1195,16 +1235,27 @@ async function dailyClaim() {
       return
     }
 
+    // 商汤只能手动领，单独提醒
+    const manualPending = list.filter(r => r.provider === 'raccoon' && r.claimable === true)
+
     if (claimable.length === 0) {
-      // 今天都不用领，把状态说清楚就够了
       const done = list.filter(r => r.todayCheckedIn === true).length
       showResultModal('今日签到状态', list, (r) => {
+        if (r.provider === 'raccoon') {
+          if (r.claimable === true) return `${r.points || 300} 待手动领`
+          if (r.claimable === false) return r.claimedPoints > 0 ? `已领 ${r.claimedPoints}` : '今天已领'
+          return r.reason || '查询失败'
+        }
         if (r.supported === false) return r.reason || '该渠道需人工领取'
         if (r.ok === false) return r.reason || '查询失败'
         if (r.todayCheckedIn) return `已领（连续 ${r.streakDays} 天）`
         return '当前不可领取'
       })
-      toast(done > 0 ? `${done} 个账号今天已领过` : '当前没有可领取的账号', 'ok')
+      if (manualPending.length > 0) {
+        toast(`商汤有 ${manualPending.length} 个账号待领取，需在浏览器手动操作`, 'bad')
+      } else {
+        toast(done > 0 ? `${done} 个账号今天已领过` : '当前没有可领取的账号', 'ok')
+      }
       return
     }
 
@@ -1266,6 +1317,22 @@ function showResultModal(title, results, describe) {
   close.textContent = '关闭'
   close.onclick = m.close
   m.footer.append(close)
+}
+
+/**
+ * 查一次签到状态并刷新横幅。
+ *
+ * 与 loadAccounts 分开：状态查询要打上游，不该拖慢账号列表渲染。
+ */
+async function refreshClaimStatus() {
+  try {
+    const payload = await api('/claims/status')
+    paintClaimWarning(payload.results || [])
+  } catch {
+    // 查不到就藏起来，不因为状态查询失败而报错
+    const host = $('claimWarning')
+    if (host) host.hidden = true
+  }
 }
 
 async function loadAccounts() {

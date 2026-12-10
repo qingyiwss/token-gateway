@@ -16,7 +16,8 @@ import { ensureDefaultTenant } from './tenant.js'
 import { ComboStore } from './combo-store.js'
 import { ChannelStore } from './breaker.js'
 import { CheckinScheduler } from './scheduler.js'
-import { claimBuddyCheckin, signInRaccoon } from './claim.js'
+import { notifyWebhook } from './breaker.js'
+import { claimBuddyCheckin, fetchRaccoonClaimStatus } from './claim.js'
 import { registerProvider, listProviders, getProvider } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
@@ -135,7 +136,12 @@ async function main() {
             const outcome = await claimBuddyCheckin(account.credential, getProvider('buddy'))
             results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
           } else if (providerId === 'raccoon') {
-            const outcome = await signInRaccoon(account.credential)
+            const status = await fetchRaccoonClaimStatus(account.credential)
+            const outcome = status.claimable === true
+              ? { kind: 'needs-manual', points: status.points, message: `今日 ${status.points || 300} 积分待手动领取` }
+              : status.claimable === false
+                ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
+                : { kind: 'failed', message: status.reason ?? '查询失败' }
             results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
           }
         } catch (error) {
@@ -150,6 +156,26 @@ async function main() {
         // 账号之间留间隔，避免瞬时并发触发风控
         await new Promise(resolve => setTimeout(resolve, 800))
       }
+
+      // 商汤只能手动领，有待领取时推一条企微提醒。
+      // 推送失败不影响签到本身——它只是通知。
+      const pendingRaccoon = results.filter(r => r.provider === 'raccoon' && r.kind === 'needs-manual')
+      if (pendingRaccoon.length > 0) {
+        const settings = await config.load().catch(() => ({}))
+        const total = pendingRaccoon.reduce((sum, r) => sum + (Number(r.points) || 300), 0)
+        void notifyWebhook(settings.wecomWebhookUrl, {
+          title: '商汤积分待领取',
+          lines: [
+            `**账号**：${pendingRaccoon.map(r => r.nickname || r.id).join('、')}`,
+            `**合计**：${total} 积分`,
+            `**说明**：上游已改为手动领取，需过验证码，无法自动完成`,
+            // 不写死地址：这个仓库是公开的，部署域名不该出现在代码里。
+            // 提醒只说"去管理台"，用户自己知道地址。
+            `**操作**：打开管理台 → 账号 → 补领商汤积分`,
+          ],
+        })
+      }
+
       return results
     },
   })
