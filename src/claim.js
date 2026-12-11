@@ -213,10 +213,11 @@ function dayEndMs(dayKey) {
 }
 
 /** 从 bills 响应里取出条目。上游在不同版本里用过 items / bills / 裸数组。 */
-function billItems(body) {
+export function billItems(body) {
   const data = body?.data
   if (Array.isArray(data?.items)) return data.items
   if (Array.isArray(data?.bills)) return data.bills
+  if (Array.isArray(body)) return body
   if (Array.isArray(data)) return data
   return []
 }

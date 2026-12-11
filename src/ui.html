@@ -2041,11 +2041,14 @@ function spendCell(account) {
   const credit = Number(account.todayCredit ?? 0)
   const tokens = Number(account.todayTokens ?? 0)
   const requests = Number(account.todayRequests ?? 0)
-  if (requests === 0) return '<span class="muted">今日无调用</span>'
+  if (requests === 0 && credit === 0) return '<span class="muted">今日无调用</span>'
   const parts = []
-  if (credit > 0) parts.push(`<span class="mono">${credit.toFixed(2)}</span> credit`)
-  else parts.push('<span class="tag ok">0 credit</span>')
-  parts.push(`<span class="muted" style="font-size:11.5px">${fmtTokens(tokens)} · ${requests} 次</span>`)
+  if (credit > 0) {
+    const unit = account.todayCreditSource === 'bills' ? '积分（账单）' : 'credit'
+    parts.push(`<span class="mono">${credit.toFixed(2)}</span> ${unit}`)
+  } else parts.push('<span class="tag ok">0 credit</span>')
+  const activity = requests > 0 ? `${fmtTokens(tokens)} · ${requests} 次` : '账单扣分已记录'
+  parts.push(`<span class="muted" style="font-size:11.5px">${activity}</span>`)
   return `<div style="line-height:1.5">${parts.join('<br>')}</div>`
 }
 
