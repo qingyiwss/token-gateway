@@ -15,7 +15,7 @@ import { UpstreamError } from './upstream.js'
 import { toAccountEntry, newAccountId } from './store.js'
 import {
   recordUsage, queryUsage, latencyPercentiles, listRecent, usageStats, maybePrune,
-  todayCreditsByAccount, latestQuotaSnapshot,
+  todayCreditsByAccount, todayAccountKey, latestQuotaSnapshot, flowEvents,
   DEFAULT_MAX_ROWS,
 } from './usage.js'
 import {
@@ -861,7 +861,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       const raw = (await store.read()).accounts
       const balances = await pool.balances(raw.filter(a => a.enabled !== false))
       const enriched = accounts.map(account => {
-        const spend = today.byAccount.get(account.nickname) ?? null
+        const spend = today.byAccount.get(todayAccountKey(account.provider, account.nickname)) ?? null
         const balance = balances.get(account.id) ?? null
         return {
           ...account,
@@ -1208,6 +1208,16 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         },
       })
       json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
+      return
+    }
+
+    if (sub === '/flow/events' && method === 'GET') {
+      const cursorParam = url.searchParams.get('cursor')
+      const result = flowEvents(usageDb, {
+        cursor: cursorParam === 'latest' ? 'latest' : (cursorParam !== null ? Number(cursorParam) : 0),
+        limit: Number(url.searchParams.get('limit') ?? 50),
+      })
+      json(res, 200, result)
       return
     }
 
