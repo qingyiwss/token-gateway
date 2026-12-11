@@ -7,6 +7,35 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - 2026-12-11
+
+接入 DSH 时暴露的两个问题：推理强度选不了，以及带 developer 消息的请求被上游拦下。
+
+### Added / 新增
+
+- 模型接口声明推理档位（low / medium / high），客户端可选择推理强度
+  · Models declare reasoning efforts so clients can offer a strength picker
+- 组合路由同样声明推理档位（仅当全部主成员都支持推理时）
+  · Combos declare reasoning efforts when all primary members support reasoning
+
+### Fixed / 修复
+
+- 修复 DSH 请求返回 502 `template_blocked`：上游按消息角色拦截，任何
+  `developer` 消息都会被拒。现将 developer 消息转为 system
+  · Fixed 502 template_blocked from DSH: the upstream rejects any `developer`
+  message by role, so developer messages are converted to system
+- 商汤余额正确区分即将过期的每日积分与长期奖励积分，账号页可见过期额度
+  · Raccoon balances now separate expiring daily points from long-lived rewards,
+  so the account page shows what is at risk
+
+### Changed / 变更
+
+- 账号列表列顺序调整为：账号、余额、今日消耗、状态、限流、有效期、续期、按钮
+  · Account table reordered to account, balance, today's spend, status, limits,
+  expiry, renewal, actions
+
+---
+
 ## [1.7.0] - 2026-12-10
 
 组合路由从「能用」做到「用对」，账号与模型的展示也补上了辨识信息。
