@@ -7,6 +7,24 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.10.0] - 2026-12-11
+
+### Changed / 变更
+
+- 商汤账号的今日消耗改从上游账单读取，并在管理台标注为「积分（账单）」
+  · Raccoon daily spend now comes from upstream bills and is labeled as bill credits in the admin console
+- 账单查询带 60 秒缓存和同账号在途去重，避免刷新管理台时反复请求上游
+  · Bill queries are cached for 60 seconds and deduplicated per account to avoid repeated upstream requests
+
+### Fixed / 修复
+
+- 商汤账号即使本地没有 usage 记录，也能在账号页显示当天真实账单消耗
+  · Raccoon accounts without local usage records now show real daily bill spend on the accounts page
+- CodeBuddy 账号仍按原有 credit 展示消耗，不会被商汤账单逻辑覆盖
+  · CodeBuddy accounts keep showing their original credit spend and are not overridden by Raccoon bill data
+
+---
+
 ## [1.9.0] - 2026-12-11
 
 管理台新增「流转」视图：在已有 admin key 鉴权下查看每个请求穿过调用端、闸门、调度、模型、账号与计量的过程。
