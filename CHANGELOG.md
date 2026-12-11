@@ -7,6 +7,25 @@ All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.9.0] - 2026-12-11
+
+管理台新增「流转」视图：在已有 admin key 鉴权下查看每个请求穿过调用端、闸门、调度、模型、账号与计量的过程。
+
+### Added / 新增
+
+- 管理台导航新增「流转」入口；展示全部账号（含停用账号）、动态模型通道与六阶段流转动画
+  · Added a protected Flow view to the admin console: every account, live model channels, and a six-stage request animation
+- 新增受 admin key 保护的 `/admin/api/flow/events`，以 usage id 游标增量返回有界事件页；支持 `cursor=latest` 首帧对齐，避免回放历史
+  · Added `/admin/api/flow/events` behind the admin key, with bounded id-cursor pagination and `cursor=latest` bootstrap to avoid replaying history
+- 流转计量直接取 usage summary/groups（含失败），并显示在线/降级/停滞状态
+  · Flow meters read usage summary/groups (including failures) and show online/degraded/stale status
+- 流转视图把业务失败请求与查询异常分开显示，阶段/账号/模型高亮支持多事件重叠
+  · Flow view separates failed requests from query errors; stage/account/model highlights support overlapping events
+- 今日请求数按渠道与账号区分，避免同名账号互相串数
+  · Today's request count is keyed by provider and account so duplicate nicknames stay separate
+
+---
+
 ## [1.8.0] - 2026-12-11
 
 接入 DSH 时暴露的两个问题：推理强度选不了，以及带 developer 消息的请求被上游拦下。
