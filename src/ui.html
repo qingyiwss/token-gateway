@@ -123,6 +123,31 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* 流转大屏：账号织位、阶段流、动态计量 */
+  .flow-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 8px; }
+  .flow-card {
+    padding: 9px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--panel-2); min-width: 0;
+  }
+  .flow-card.active { border-color: var(--accent); background: #1d2735; }
+  .flow-card .name { font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .flow-card .meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .flow-stages { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .flow-stage {
+    padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--panel-2); font-size: 12px; color: var(--muted); transition: background .18s, color .18s;
+  }
+  .flow-stage.active { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .flow-arrow { color: var(--muted); font-size: 12px; }
+  .flow-meter { margin-top: 10px; }
+  .flow-meter .bar { height: 6px; border-radius: 999px; overflow: hidden; background: var(--panel-3); margin-top: 5px; }
+  .flow-meter .bar > i { display: block; height: 100%; background: var(--accent); }
+  .flow-log { max-height: 220px; overflow: auto; font-size: 11.5px; color: var(--muted); }
+  .flow-log div { padding: 2px 0; border-bottom: 1px solid var(--line); }
+  .flow-status.online { color: #4ade80; }
+  .flow-status.degraded { color: #fbbf24; }
+  .flow-status.stale { color: #f87171; }
+
   .sidebar-foot {
     padding: 12px var(--space);
     border-top: 1px solid var(--line);
@@ -518,6 +543,7 @@
       <button data-view="tenants">租户 <span class="count" id="navTenants"></span></button>
       <button data-view="combos">组合路由 <span class="count" id="navCombos"></span></button>
       <button data-view="usage">用量</button>
+      <button data-view="flow">流转</button>
       <button data-view="models">模型</button>
       <button data-view="access">接入方式</button>
     </nav>
@@ -525,6 +551,7 @@
     <div class="sidebar-foot">
       <button id="btnRefresh">刷新数据</button>
       <button id="btnStop">停用服务</button>
+      <button id="btnLeave">退出</button>
     </div>
   </aside>
 
@@ -989,6 +1016,49 @@
         </section>
       </div>
 
+      <!-- 流转大屏 -->
+      <div class="view" id="view-flow" hidden>
+        <div class="view-head">
+          <h2>流转</h2>
+          <p>实时展示每个请求穿过调用端、闸门、调度、模型、账号与计量的过程。计量口径：usage 记录（含失败）。</p>
+        </div>
+        <section class="panel" style="margin-bottom:12px">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <div>状态：<span class="flow-status online" id="flowStatus">未连接</span>
+              <span class="muted" id="flowStatusNote" style="margin-left:8px"></span></div>
+            <span class="muted" id="flowTruncated" style="display:none">本次拉取已截断</span>
+          </div>
+        </section>
+        <section class="panel" style="margin-bottom:12px">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">六阶段流转</h3>
+          <div class="flow-stages" id="flowStages">
+            <span class="flow-stage" data-stage="client">调用端</span><span class="flow-arrow">→</span>
+            <span class="flow-stage" data-stage="gate">闸门</span><span class="flow-arrow">→</span>
+            <span class="flow-stage" data-stage="schedule">调度</span><span class="flow-arrow">→</span>
+            <span class="flow-stage" data-stage="model">模型</span><span class="flow-arrow">→</span>
+            <span class="flow-stage" data-stage="account">账号</span><span class="flow-arrow">→</span>
+            <span class="flow-stage" data-stage="usage">计量</span>
+          </div>
+        </section>
+        <section class="panel" style="margin-bottom:12px">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">账号织位 · 全部账号</h3>
+          <div class="flow-grid" id="flowAccounts"><div class="empty">加载中…</div></div>
+        </section>
+        <section class="panel" style="margin-bottom:12px">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">模型通道</h3>
+          <div class="flow-grid" id="flowModels"></div>
+        </section>
+        <section class="panel" style="margin-bottom:12px">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">计量 · usage 记录（含失败）</h3>
+          <div class="kpi" id="flowKpi"></div>
+          <div id="flowBars"></div>
+        </section>
+        <section class="panel">
+          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">最近流转</h3>
+          <div class="flow-log" id="flowLog" aria-live="polite"></div>
+        </section>
+      </div>
+
       <!-- 模型 -->
       <div class="view" id="view-models" hidden>
         <div class="view-head">
@@ -1174,7 +1244,7 @@
 const $ = id => document.getElementById(id)
 // ── 视图切换 ────────────────────────────────────────────
 // 用 hash 记录当前视图，刷新后停在原处。
-const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'models', 'access']
+const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access']
 
 function showView(name, { focus = false } = {}) {
   const target = VIEWS.includes(name) ? name : 'accounts'
@@ -1211,7 +1281,17 @@ function paintNavCounts() {
   $('navCombos').textContent = (state.combos || []).length > 0 ? String(state.combos.length) : ''
 }
 
-const state = { adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [], pollTimer: null, serviceEnabled: true }
+const state = {
+  adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [],
+  pollTimer: null, serviceEnabled: true,
+  flow: {
+    accounts: [], models: [], summary: null, groupsByAccount: [], groupsByModel: [],
+    cursor: 0, latestId: 0, status: 'online', successStreak: 0,
+    lastSuccessAt: null, lagMs: null, failedCount: 0, queryErrorCount: 0, truncated: false,
+    log: [], stageTimers: new Map(), stageHolders: new Map(), bootstrapped: false,
+    activeAccounts: new Map(), activeModels: new Map(), meterTimer: null, meterLoading: false,
+  },
+}
 
 function toast(message, kind) {
   const el = $('toast')
@@ -1249,6 +1329,7 @@ async function enter(key) {
     $('panel').hidden = false
     // 恢复上次所在视图，否则刷新后总跳回概览
     showView((location.hash || '').replace('#', '') || 'accounts')
+    startFlowPolling()
     render()
     await loadModels()
     await loadTenants()
@@ -1261,9 +1342,21 @@ async function enter(key) {
     // 渠道卡片是静态的，进后台时渲染一次即可
     renderProviderCards()
   } catch (error) {
+    stopFlowPolling()
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
   }
+}
+
+/** 显式退出：清除本地凭证并停止所有轮询，避免退出后仍读到受保护数据。 */
+function leave() {
+  stopFlowPolling()
+  state.adminKey = ''
+  localStorage.removeItem('cbg.adminKey')
+  $('panel').hidden = true
+  $('authGate').hidden = false
+  $('adminKey').value = ''
+  $('adminKey').focus()
 }
 
 $('btnAuth').onclick = () => enter($('adminKey').value.trim())
@@ -3215,6 +3308,283 @@ function renderRecent(rows) {
 }
 
 $('btnUsage').onclick = () => loadUsage()
+$('btnLeave').onclick = () => leave()
+
+// ── 流转大屏 ────────────────────────────────────────────
+const FLOW_STAGES = ['client', 'gate', 'schedule', 'model', 'account', 'usage']
+const FLOW_STAGE_MS = 400
+const FLOW_METER_MS = 5000
+
+function flowAccountKey(account) {
+  return String(account?.id ?? account?.nickname ?? '')
+}
+
+function flowEventMatchAccount(ev, account) {
+  if (!ev || !account) return false
+  const nickname = account.nickname || flowAccountKey(account)
+  if (ev.account !== nickname) return false
+  if (!ev.provider || !account.provider) return true
+  return ev.provider === account.provider
+}
+
+function flowClientLabel(client) {
+  if (client === 'codex') return 'Codex'
+  if (client === 'claude') return 'Claude'
+  if (client === 'cursor') return 'Cursor'
+  if (client === 'openclaw') return 'OpenClaw'
+  return client ? String(client) : '未识别'
+}
+
+function accountStatus(account) {
+  if (account?.needsRelogin) return '需重新登录'
+  if (account?.expired) return '已过期'
+  if (account?.enabled === false) return '停用'
+  return '正常'
+}
+
+function flowBar(label, count, max) {
+  const width = max > 0 ? Math.round((count / max) * 100) : 0
+  return `<div class="flow-meter"><div>${escapeHtml(label)} · ${count}</div><div class="bar"><i style="width:${width}%"></i></div></div>`
+}
+
+function renderFlowAccounts() {
+  const items = state.flow.accounts
+  state.flow.models = [...new Set([
+    ...items.flatMap(a => (Array.isArray(a?.models) ? a.models : [])).filter(Boolean),
+    ...state.flow.groupsByModel.map(g => g.key),
+    ...state.flow.log.map(e => e.model).filter(Boolean),
+  ])].sort()
+  $('flowAccounts').innerHTML = items.length === 0
+    ? '<div class="empty">没有账号</div>'
+    : items.map(a => {
+      const key = flowAccountKey(a)
+      const active = state.flow.activeAccounts.has(key)
+      return `<div class="flow-card${active ? ' active' : ''}" data-account="${escapeHtml(key)}">
+        <div class="name">${escapeHtml(a.nickname || key)}</div>
+        <div class="meta">${escapeHtml(a.provider || 'buddy')} · ${escapeHtml(flowAccountKey(a))} · ${escapeHtml(accountStatus(a))} · ${Number(a.todayRequests ?? 0)} 次</div>
+      </div>`
+    }).join('')
+  $('flowModels').innerHTML = state.flow.models.length === 0
+    ? '<div class="empty">暂无模型通道</div>'
+    : state.flow.models.map(m => {
+      const active = state.flow.activeModels.has(m)
+      return `<div class="flow-card${active ? ' active' : ''}" data-model="${escapeHtml(m)}">
+        <div class="name mono">${escapeHtml(m)}</div>
+        <div class="meta">${active ? '命中' : '待命'}</div>
+      </div>`
+    }).join('')
+}
+
+function renderFlowMeters() {
+  const s = state.flow.summary || {}
+  const max = Math.max(1, ...state.flow.groupsByAccount.map(g => g.requests), ...state.flow.groupsByModel.map(g => g.requests))
+  $('flowKpi').innerHTML = `
+    <div><b>${s.requests ?? 0}</b><span>请求（含失败）</span></div>
+    <div><b>${s.ok ?? 0}</b><span>成功</span></div>
+    <div><b>${s.failed ?? 0}</b><span>失败</span></div>`
+  $('flowBars').innerHTML = [
+    ...state.flow.groupsByAccount.map(g => flowBar(g.key, g.requests, max)),
+    ...state.flow.groupsByModel.map(g => flowBar(g.key, g.requests, max)),
+  ].join('') || '<div class="empty">暂无计量记录</div>'
+}
+
+function renderFlowStatus() {
+  const f = state.flow
+  const el = $('flowStatus')
+  el.className = 'flow-status ' + f.status
+  el.textContent = f.status === 'online' ? '在线' : f.status === 'degraded' ? '降级' : '数据停滞'
+  const note = [
+    f.lastSuccessAt ? '最近成功 ' + new Date(f.lastSuccessAt).toLocaleTimeString('zh-CN') : '尚未拉取',
+    f.lagMs === null ? '无记录' : '落后 ' + Math.round(f.lagMs / 1000) + 's',
+    '失败请求数（本次拉取）' + f.failedCount,
+    '查询异常 ' + f.queryErrorCount,
+  ].join(' · ')
+  $('flowStatusNote').textContent = note
+  $('flowTruncated').style.display = f.truncated ? '' : 'none'
+}
+
+function renderFlow() {
+  renderFlowAccounts()
+  renderFlowMeters()
+  renderFlowStatus()
+  $('flowLog').innerHTML = state.flow.log.slice(0, 12).map(e => {
+    const stage = FLOW_STAGES[e.activeStage ?? e.stage] || ''
+    const result = e.ok ? '<span class="tag ok">成功</span>' : `<span class="tag bad">${escapeHtml(e.errorKind || e.status)}</span>`
+    return `<div>${escapeHtml(flowClientLabel(e.client))} → ${escapeHtml(stage)} → ${escapeHtml(e.model)} → ${escapeHtml(e.account)} ${result}</div>`
+  }).join('') || '<div class="empty">等待新请求…</div>'
+}
+
+function paintFlowStage(stage, active) {
+  const el = document.querySelector(`#flowStages [data-stage="${stage}"]`)
+  if (el) el.classList.toggle('active', active)
+}
+
+function holdFlowStage(stage, eventId, active) {
+  const f = state.flow
+  let holders = f.stageHolders.get(stage)
+  if (!holders) { holders = new Set(); f.stageHolders.set(stage, holders) }
+  if (active) holders.add(eventId)
+  else holders.delete(eventId)
+  paintFlowStage(stage, holders.size > 0)
+}
+
+function holdAccount(key, eventId, active) {
+  const map = state.flow.activeAccounts
+  let holders = map.get(key)
+  if (!holders) { holders = new Set(); map.set(key, holders) }
+  if (active) holders.add(eventId)
+  else holders.delete(eventId)
+  if (holders.size === 0) map.delete(key)
+  renderFlowAccounts()
+}
+
+function holdModel(model, eventId, active) {
+  const map = state.flow.activeModels
+  let holders = map.get(model)
+  if (!holders) { holders = new Set(); map.set(model, holders) }
+  if (active) holders.add(eventId)
+  else holders.delete(eventId)
+  if (holders.size === 0) map.delete(model)
+  renderFlowAccounts()
+}
+
+function playFlowEvent(ev) {
+  const f = state.flow
+  ev.activeStage = 0
+  FLOW_STAGES.forEach((stage, i) => {
+    const timer = setTimeout(() => {
+      ev.activeStage = i
+      ev.stage = i
+      holdFlowStage(stage, ev.id, true)
+      if (stage === 'account') {
+        const account = f.accounts.find(a => flowEventMatchAccount(ev, a))
+        if (account) holdAccount(flowAccountKey(account), ev.id, true)
+      }
+      if (stage === 'usage') {
+        const model = ev.model
+        if (model) holdModel(model, ev.id, true)
+        renderFlow()
+      }
+      const off = setTimeout(() => {
+        holdFlowStage(stage, ev.id, false)
+        f.stageTimers.delete(`${ev.id}:${stage}`)
+        f.stageTimers.delete(`${ev.id}:${stage}:off`)
+        if (stage === 'account') {
+          const account = f.accounts.find(a => flowEventMatchAccount(ev, a))
+          if (account) holdAccount(flowAccountKey(account), ev.id, false)
+        }
+        if (stage === 'usage') {
+          if (ev.model) holdModel(ev.model, ev.id, false)
+          ev.activeStage = null
+          renderFlow()
+        }
+      }, FLOW_STAGE_MS)
+      f.stageTimers.set(`${ev.id}:${stage}:off`, off)
+    }, i * FLOW_STAGE_MS)
+    state.flow.stageTimers.set(`${ev.id}:${stage}`, timer)
+  })
+}
+
+function setFlowStatus(ok) {
+  const f = state.flow
+  if (ok) {
+    f.successStreak += 1
+    if (f.successStreak >= 3) { f.status = 'online'; f.successStreak = 3 }
+  } else {
+    f.status = 'degraded'
+    f.successStreak = 0
+  }
+}
+
+async function pollFlow() {
+  const f = state.flow
+  try {
+    const data = await api('/flow/events?cursor=' + encodeURIComponent(f.cursor) + '&limit=50')
+    setFlowStatus(true)
+    f.lastSuccessAt = data.lastSuccessAt || null
+    f.lagMs = data.lagMs
+    f.failedCount = data.failedCount || 0
+    f.queryErrorCount = 0
+    f.truncated = data.truncated === true
+    f.latestId = data.latestId || f.latestId
+    // 首帧兜底：无论 bootstrap 是否成功，第一次响应都把游标对齐到最新 id，
+    // 历史行不进播放队列——绝不把旧请求当成当前实时流量。
+    if (!f.bootstrapped) {
+      f.cursor = data.latestId || f.cursor
+      f.bootstrapped = true
+      f.lagMs = data.lagMs
+      renderFlow()
+      return
+    }
+    for (const row of data.rows || []) {
+      f.cursor = Math.max(f.cursor, row.id)
+      const entry = { ...row, stage: 0, activeStage: null }
+      f.log.unshift(entry)
+      playFlowEvent(f.log[0])
+    }
+    f.log = f.log.slice(0, 40)
+    if (f.lagMs !== null && f.lagMs >= 600000 && f.status === 'online') f.status = 'stale'
+    if (f.lagMs !== null && f.lagMs < 600000 && f.status === 'stale') f.status = 'online'
+    renderFlow()
+  } catch (error) {
+    setFlowStatus(false)
+    state.flow.queryErrorCount += 1
+    renderFlowStatus()
+    if (/密钥|admin key|HTTP 401/i.test(error.message)) leave()
+  }
+}
+
+async function loadFlowMeters() {
+  const f = state.flow
+  if (f.meterLoading) return
+  f.meterLoading = true
+  try {
+    const [a, m] = await Promise.all([
+      api('/usage?groupBy=account'),
+      api('/usage?groupBy=model'),
+    ])
+    f.summary = a.summary || null
+    f.groupsByAccount = a.groups || []
+    f.groupsByModel = m.groups || []
+    renderFlowMeters()
+    renderFlowAccounts()
+  } catch { /* 计量失败不阻断流转动画 */ }
+  finally { f.meterLoading = false }
+}
+
+async function startFlowPolling() {
+  stopFlowPolling()
+  state.flow.accounts = state.accounts.slice()
+  // bootstrap：先把游标对齐最新 usage id，历史行不进播放队列。
+  try {
+    const boot = await api('/flow/events?cursor=latest&limit=1')
+    if (!state.adminKey) return // 等待期间用户已退出
+    state.flow.cursor = boot.latestId || 0
+    state.flow.latestId = boot.latestId || 0
+    state.flow.bootstrapped = true
+  } catch { /* 首帧 pollFlow 有兜底 bootstrap */ }
+  if (!state.adminKey) return
+  loadFlowMeters()
+  void pollFlow()
+  state.flow.pollTimer = setInterval(() => void pollFlow(), 2000)
+  state.flow.meterTimer = setInterval(() => void loadFlowMeters(), FLOW_METER_MS)
+}
+
+function stopFlowPolling() {
+  const f = state.flow
+  if (f.pollTimer) clearInterval(f.pollTimer)
+  f.pollTimer = null
+  if (f.meterTimer) clearInterval(f.meterTimer)
+  f.meterTimer = null
+  for (const timer of f.stageTimers.values()) clearTimeout(timer)
+  f.stageTimers.clear()
+  f.stageHolders.clear()
+  f.activeAccounts.clear()
+  f.activeModels.clear()
+  f.bootstrapped = false
+  document.querySelectorAll('#flowStages .flow-stage').forEach(el => el.classList.remove('active'))
+}
+
 $('btnExport').onclick = () => {
   const params = new URLSearchParams()
   const range = usageRangeMs()

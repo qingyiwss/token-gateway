@@ -14,6 +14,7 @@ import {
   openUsageDb, closeUsageDb, recordUsage, getTenantSpend, queryUsage,
   latencyPercentiles, listRecent, pruneUsage, maybePrune, usageStats,
   todayCreditsByAccount, latestQuotaSnapshot,
+  todayAccountKey,
   shanghaiDay, nextDayStartMs, nextMonthStartMs, hashKey, generateKey,
 } from '../src/usage.js'
 import {
@@ -494,10 +495,32 @@ test('今日按账号聚合：区分 credit 与 token 消耗', () => {
     ok: true, status: 200, ms: 1, promptTokens: 1000, completionTokens: 500, credit: 0,
   })
   const { byAccount } = todayCreditsByAccount(db, now)
-  assert.equal(byAccount.get('A').credit, 0.42)
-  assert.equal(byAccount.get('A').tokens, 150)
-  assert.equal(byAccount.get('B').credit, 0)
-  assert.equal(byAccount.get('B').tokens, 1500, '免费模型的 token 也要记')
+  const keyA = todayAccountKey('buddy', 'A')
+  const keyB = todayAccountKey('buddy', 'B')
+  assert.equal(byAccount.get(keyA).credit, 0.42)
+  assert.equal(byAccount.get(keyA).tokens, 150)
+  assert.equal(byAccount.get(keyB).credit, 0)
+  assert.equal(byAccount.get(keyB).tokens, 1500, '免费模型的 token 也要记')
+  closeUsageDb(db)
+})
+
+test('今日按账号聚合：同昵称不同渠道必须分开', () => {
+  const { db } = freshDb()
+  const now = Date.now()
+  const a = todayAccountKey('buddy', 'same')
+  const b = todayAccountKey('raccoon', 'same')
+  recordUsage(db, {
+    rid: 'r1', tenantId: 't', model: 'm', account: 'same', provider: 'buddy',
+    ok: true, status: 200, ms: 1, credit: 2,
+  })
+  recordUsage(db, {
+    rid: 'r2', tenantId: 't', model: 'm', account: 'same', provider: 'raccoon',
+    ok: true, status: 200, ms: 1, credit: 5,
+  })
+  const { byAccount } = todayCreditsByAccount(db, now)
+  assert.equal(byAccount.get(a).credit, 2)
+  assert.equal(byAccount.get(b).credit, 5)
+  assert.notEqual(a, b)
   closeUsageDb(db)
 })
 
@@ -507,4 +530,3 @@ test('额度快照只取非空记录，全空时返回 null', () => {
   assert.equal(latestQuotaSnapshot(db, 'x'), null, '没有 quota 时应返回 null')
   closeUsageDb(db)
 })
-

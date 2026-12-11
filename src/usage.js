@@ -610,19 +610,19 @@ export function todayCreditsByAccount(db, now = Date.now()) {
   const endMs = startMs + 24 * 3600 * 1000
 
   const rows = db.prepare(`
-    SELECT account,
+    SELECT provider, account,
            SUM(credit) credit,
            SUM(prompt_tokens + completion_tokens) tokens,
            COUNT(*) requests,
            SUM(1 - ok) failures
     FROM usage
     WHERE ts >= ? AND ts < ?
-    GROUP BY account
+    GROUP BY provider, account
   `).all(startMs, endMs)
 
   const map = new Map()
   for (const row of rows) {
-    map.set(String(row.account), {
+    map.set(todayAccountKey(row.provider, row.account), {
       credit: Number(row.credit ?? 0),
       tokens: Number(row.tokens ?? 0),
       requests: Number(row.requests ?? 0),
@@ -630,6 +630,11 @@ export function todayCreditsByAccount(db, now = Date.now()) {
     })
   }
   return { day, byAccount: map }
+}
+
+/** 今日按账号聚合的复合键：同昵称不同渠道必须分开。 */
+export function todayAccountKey(provider, account) {
+  return `${String(provider || 'buddy')}\u0000${String(account ?? '')}`
 }
 
 /**
@@ -651,6 +656,69 @@ export function latestQuotaSnapshot(db, accountId) {
     percent: Number(row.quota_percent),
     resetAt: row.quota_reset_at === null ? null : Number(row.quota_reset_at),
     seenAt: Number(row.ts),
+  }
+}
+
+/**
+ * 流转大屏的实时事件页：id 游标向前增量，不复用 listRecent 的「beforeId 向后翻页」语义。
+ *
+ * 每行 camelCase 形状与 listRecent 保持一致，前端只认一种事件结构。
+ * `lagMs` 以服务端时钟为准，前端不依赖本机时间差。
+ * `failedCount` 取本次返回行里的业务失败数（429/401/5xx 等 usage 行），
+ * 不额外扫全表。`errorCount` 固定为 0：成功响应里没有查询错误；查询异常由
+ * 前端 catch 分支自行累计，避免把业务失败误报成服务端故障。
+ * `cursor='latest'` 用于 bootstrap：只取游标不返回历史行。
+ */
+export function flowEvents(db, { cursor = 0, limit = 50, now = Date.now() } = {}) {
+  const requested = Number(limit)
+  const size = Math.min(Math.max(Number.isFinite(requested) ? Math.trunc(requested) : 50, 1), 200)
+  const tail = db.prepare('SELECT MAX(id) id, MAX(ts) ts FROM usage').get()
+  const latestId = Number(tail?.id ?? 0)
+  const newestAt = tail?.ts === null || tail?.ts === undefined ? null : Number(tail.ts)
+  const fromId = cursor === 'latest' ? latestId : Math.max(0, Number(cursor) || 0)
+
+  const fetched = db.prepare(`
+    SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
+           prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
+           quota_model, quota_percent, quota_reset_at
+    FROM usage WHERE id > ? ORDER BY id ASC LIMIT ?
+  `).all(fromId, size + 1)
+
+  const truncated = fetched.length > size
+  const rows = fetched.slice(0, size)
+
+  const mapped = rows.map(row => ({
+    id: Number(row.id),
+    ts: Number(row.ts),
+    rid: String(row.rid),
+    tenantId: String(row.tenant_id),
+    client: String(row.client),
+    model: String(row.model),
+    account: String(row.account),
+    stream: Number(row.stream) === 1,
+    ok: Number(row.ok) === 1,
+    status: Number(row.status),
+    ms: Number(row.ms),
+    promptTokens: Number(row.prompt_tokens),
+    completionTokens: Number(row.completion_tokens),
+    cacheHitTokens: Number(row.cache_hit_tokens),
+    credit: Number(row.credit),
+    errorKind: row.error_kind === null ? null : String(row.error_kind),
+    provider: row.provider === undefined || row.provider === null ? 'buddy' : String(row.provider),
+    quotaModel: row.quota_model === null || row.quota_model === undefined ? null : String(row.quota_model),
+    quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
+    quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
+  }))
+
+  return {
+    rows: mapped,
+    nextCursor: mapped.length > 0 ? mapped[mapped.length - 1].id : fromId,
+    latestId,
+    truncated,
+    failedCount: mapped.reduce((n, r) => n + (r.ok ? 0 : 1), 0),
+    errorCount: 0,
+    lastSuccessAt: new Date(now).toISOString(),
+    lagMs: newestAt === null ? null : Math.max(0, Number(now) - newestAt),
   }
 }
 
