@@ -28,8 +28,76 @@ import { getProvider, hasProvider, listProviders } from './providers/registry.js
 import { classifyHighRisk, notifyWebhook } from './breaker.js'
 import {
   fetchBuddyCheckinStatus, claimBuddyCheckin,
-  signInRaccoon, fetchRaccoonClaimStatus, prepareRaccoonClaim, claimRaccoonPoints,
+  signInRaccoon, fetchRaccoonClaimStatus, prepareRaccoonClaim, claimRaccoonPoints, billItems,
 } from './claim.js'
+
+/** 账单页的 TTL：管理台一次刷新最多打一次上游，避免反复点击把共享账号打风控。 */
+const RACCOON_SPEND_TTL_MS = 60 * 1000
+const RACCOON_SPEND_ERROR_TTL_MS = 5 * 1000
+const RACCOON_BILLS_PATH = '/api/web/points/v1/bills?paging.limit=50&paging.offset=0&type=all'
+
+// 账单消耗只给管理台展示；缓存与在途去重确保一次刷新最多打每个账号一次上游。
+const raccoonSpendCache = new Map()
+const raccoonSpendInflight = new Map()
+
+/**
+ * 商汤账单里的「今日消耗」= 北京时间当天、负 points 的绝对值之和。
+ * daily_grant 等正向入账不算消耗；rate-limited 被拒的请求本来也扣 0 分，不会出现在账单里。
+ */
+export function todaySpendFromBills(body, day, now = Date.now()) {
+  const startMs = Date.parse(`${day}T00:00:00+08:00`)
+  const endMs = startMs + 24 * 3600 * 1000
+  let spend = 0
+  for (const item of billItems(body)) {
+    if (item === null || typeof item !== 'object') continue
+    const points = Number(item.points ?? 0)
+    if (!Number.isFinite(points) || points >= 0) continue
+    const createdMs = Date.parse(String(item.created_at ?? ''))
+    if (!Number.isFinite(createdMs) || createdMs < startMs || createdMs >= endMs) continue
+    spend += -points
+  }
+  return Math.round(spend * 100) / 100
+}
+
+/**
+ * 单个商汤账号的今日账单消耗，带缓存与在途去重；失败不抛，管理台仍能显示本地 usage。
+ */
+async function raccoonTodaySpend(account, day, now) {
+  const cached = raccoonSpendCache.get(account.id)
+  if (cached && cached.day === day && now - cached.at < (cached.error ? RACCOON_SPEND_ERROR_TTL_MS : RACCOON_SPEND_TTL_MS)) {
+    return cached.value ?? 0
+  }
+  if (raccoonSpendInflight.has(account.id)) return raccoonSpendInflight.get(account.id)
+  const pending = (async () => {
+    const credential = account.credential
+    const provider = getProvider('raccoon')
+    const headers = {
+      ...provider.headerBuilder(credential),
+      Authorization: `Bearer ${credential.access_token}`,
+      Accept: 'application/json',
+    }
+    if (credential.user_id) headers['X-User-Id'] = credential.user_id
+    try {
+      const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      })
+      const body = response.ok ? await response.json() : null
+      const value = response.ok && body?.code === 0 ? todaySpendFromBills(body, day, now) : 0
+      raccoonSpendCache.set(account.id, { at: now, day, value, error: false })
+      return value
+    } catch {
+      raccoonSpendCache.set(account.id, { at: now, day, value: 0, error: true })
+      return 0
+    }
+  })()
+  raccoonSpendInflight.set(account.id, pending)
+  try {
+    return await pending
+  } finally {
+    raccoonSpendInflight.delete(account.id)
+  }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -860,12 +928,28 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       const today = todayCreditsByAccount(usageDb)
       const raw = (await store.read()).accounts
       const balances = await pool.balances(raw.filter(a => a.enabled !== false))
+      // 只有商汤的 SSE usage 不带 credit；这里按需向权威账单取今日真实扣分。
+      const billSpendById = new Map()
+      const needsBills = raw.filter(account => {
+        if (account.provider !== 'raccoon' || account.enabled === false) return false
+        const spend = today.byAccount.get(todayAccountKey('raccoon', account.nickname))
+        return !spend || spend.credit === 0
+      })
+      await Promise.all(needsBills.map(async account => {
+        billSpendById.set(account.id, await raccoonTodaySpend(account, today.day, Date.now()))
+      }))
       const enriched = accounts.map(account => {
         const spend = today.byAccount.get(todayAccountKey(account.provider, account.nickname)) ?? null
         const balance = balances.get(account.id) ?? null
+        const credit = spend?.credit || 0
+        // 本地已上报 credit 时不覆盖；只给 0 的商汤账号用账单扣分兜底。
+        const todayCredit = credit === 0 && account.provider === 'raccoon'
+          ? billSpendById.get(account.id) ?? 0
+          : credit
         return {
           ...account,
-          todayCredit: spend === null ? 0 : spend.credit,
+          todayCredit,
+          todayCreditSource: credit === 0 && account.provider === 'raccoon' && todayCredit > 0 ? 'bills' : 'usage',
           todayTokens: spend === null ? 0 : spend.tokens,
           todayRequests: spend === null ? 0 : spend.requests,
           quotaSnapshot: latestQuotaSnapshot(usageDb, account.nickname),
