@@ -761,7 +761,7 @@ export async function raccoonPollLogin(code) {
  * 查用户信息（昵称、手机号）。
  *
  * 实测：`GET /api/web/auth/v1/user_info`
- * → `{"code":0,"data":{"name":"RaccoonBenjamin","phone":"13383313311","id":"7633808",...}}`
+ * → `{"code":0,"data":{"name":"示例用户","phone":"13800000000","id":"0000000",...}}`
  *
  * access_token 是纯 JWT，payload 里**没有**昵称或手机号（只有 sid/sub/jti），
  * 所以必须查这个接口才能给出可读的账号名。查不到时返回空串，
@@ -798,7 +798,7 @@ export async function raccoonFetchUserInfo(credential) {
   }
 }
 
-/** 手机号打码：13383313311 → 133****3311。 */
+/** 手机号打码：13800000000 → 138****0000。 */
 function maskPhone(phone) {
   if (typeof phone !== 'string') return ''
   const digits = phone.trim()
