@@ -19,9 +19,8 @@ import { normalizeCombo } from '../combo-store.js'
 import { getProvider, hasProvider, listProviders } from '../providers/registry.js'
 import { isRefreshable } from '../upstream.js'
 import { notifyWebhook } from '../breaker.js'
-import {
-  claimBuddyCheckin, prepareRaccoonClaim, claimRaccoonPoints,
-} from '../claim.js'
+import { claimBuddyCheckin } from '../claim/buddy.js'
+import { prepareRaccoonClaim, claimRaccoonPoints } from '../claim/raccoon.js'
 import { corsHeaders, json, readJson } from '../shared/http.js'
 import { maskWebhook } from '../shared/webhook.js'
 import { identityOf } from '../shared/identity.js'

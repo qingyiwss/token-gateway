@@ -1,5 +1,6 @@
 import { getProvider, hasProvider } from '../providers/registry.js'
-import { fetchBuddyCheckinStatus, fetchRaccoonClaimStatus } from '../claim.js'
+import { fetchBuddyCheckinStatus } from '../claim/buddy.js'
+import { fetchRaccoonClaimStatus } from '../claim/raccoon.js'
 
 /**
  * 逐个账号查签到状态。

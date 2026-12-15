@@ -4,7 +4,7 @@
  * 拆到这里是因为它们不需要网络、不需要实例状态，单独测试最省事。
  */
 
-import { billItems } from './claim.js'
+import { billItems } from './claim/raccoon.js'
 
 /**
  * 商汤账单里的「今日消耗」= 北京时间当天、负 points 的绝对值之和。

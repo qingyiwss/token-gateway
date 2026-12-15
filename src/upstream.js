@@ -13,6 +13,9 @@
  * 超时/断连/换号这些用真账号代价太高的路径）和极端情况下的备用入口。
  * 生产不设这个变量时行为与硬编码完全一致。
  */
+import { jwtPayload, maskPhone, phoneFromCredential } from './shared/identity.js'
+export { jwtPayload, maskPhone, phoneFromCredential } from './shared/identity.js'
+
 export const ENDPOINT = (() => {
   const override = String(process.env.CBG_UPSTREAM_BASE ?? '').trim()
   return override === '' ? 'https://www.codebuddy.cn' : override.replace(/\/+$/, '')
@@ -130,17 +133,6 @@ export function expiresAtMs(credential) {
   return Number.isNaN(parsed) ? undefined : parsed
 }
 
-/** 从 JWT 里取工整的载荷；失败返回 undefined（不抛）。 */
-export function jwtPayload(token) {
-  if (typeof token !== 'string') return undefined
-  const parts = token.split('.')
-  if (parts.length < 2) return undefined
-  try {
-    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
-  } catch {
-    return undefined
-  }
-}
 
 export function isRefreshable(credential) {
   return typeof credential?.refresh_token === 'string' && credential.refresh_token.length > 0
@@ -172,35 +164,7 @@ export function nicknameOf(credential) {
   return ''
 }
 
-/**
- * 从凭据或 JWT 里找手机号。只认中国大陆手机号形态——
- * `preferred_username` 有时放邮箱，那种情况不能当手机号用。
- */
-export function phoneFromCredential(credential, payload = jwtPayload(credential?.access_token)) {
-  const candidates = [
-    payload?.preferred_username,
-    payload?.phone_number,
-    credential?.phone,
-    credential?.mobile,
-    credential?.phone_number,
-  ]
-  for (const candidate of candidates) {
-    if (typeof candidate !== 'string') continue
-    const trimmed = candidate.trim()
-    if (/^1[3-9]\d{9}$/.test(trimmed)) return trimmed
-    // 带国家码的也收下，去掉 +86 再判断一次
-    if (/^\+?861[3-9]\d{9}$/.test(trimmed)) return trimmed.replace(/^\+?86/, '')
-  }
-  return ''
-}
 
-/** 手机号打码：13800000000 → 138****0000。非手机号原样返回。 */
-export function maskPhone(value) {
-  if (typeof value !== 'string') return ''
-  const digits = value.trim()
-  if (!/^1[3-9]\d{9}$/.test(digits)) return digits
-  return `${digits.slice(0, 3)}****${digits.slice(-4)}`
-}
 
 /**
  * 上游结构化错误的统一形状。

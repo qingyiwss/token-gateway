@@ -44,6 +44,7 @@
 import crypto from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { jwtPayload, maskPhone } from '../shared/identity.js'
 
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
 /**
@@ -926,15 +927,6 @@ export async function raccoonFetchUserInfo(credential) {
   }
 }
 
-/** 手机号打码：13800000000 → 138****0000。 */
-function maskPhone(phone) {
-  if (typeof phone !== 'string') return ''
-  const digits = phone.trim()
-  // 只认中国大陆手机号。非手机号返回空串，调用方据此退回昵称；
-  // 若返回原值，`maskPhone(phone) !== ''` 会恒真，昵称永远用不上。
-  if (!/^1[3-9]\d{9}$/.test(digits)) return ''
-  return `${digits.slice(0, 3)}****${digits.slice(-4)}`
-}
 
 /** 用 refresh_token 换新凭据。 */
 export async function raccoonRefreshCredential(credential) {
@@ -984,16 +976,6 @@ export function encryptRaccoonPhone(phone, iv) {
   return Buffer.concat([nonce, ciphertext]).toString('base64').replace(/=+$/, '')
 }
 
-function jwtPayload(token) {
-  if (typeof token !== 'string') return undefined
-  const parts = token.split('.')
-  if (parts.length < 2) return undefined
-  try {
-    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
-  } catch {
-    return undefined
-  }
-}
 
 function jwtExpiryMs(token) {
   const payload = jwtPayload(token)
