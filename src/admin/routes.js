@@ -1,0 +1,911 @@
+/**
+ * 管理接口的路由表。
+ *
+ * 每个分支只做「解析参数 → 调对应模块 → 回 JSON」。其中「串行 + 间隔」的
+ * 处理（续期、签到、查状态）是刻意的：这些请求打到共享账号上，瞬时并发
+ * 会被上游判成异常调用。
+ */
+
+import {
+  queryUsage, latencyPercentiles, listRecent, usageStats, flowEvents,
+} from '../usage.js'
+import {
+  listTenants, createTenant, getTenant, rotateKey, setTenantEnabled, updateTenant,
+  deleteTenant, TenantError,
+} from '../tenant.js'
+import { validateCombo } from '../combo.js'
+import { toAccountEntry } from '../store.js'
+import { normalizeCombo } from '../combo-store.js'
+import { getProvider, hasProvider, listProviders } from '../providers/registry.js'
+import { isRefreshable } from '../upstream.js'
+import { notifyWebhook } from '../breaker.js'
+import {
+  claimBuddyCheckin, prepareRaccoonClaim, claimRaccoonPoints,
+} from '../claim.js'
+import { corsHeaders, json, readJson } from '../shared/http.js'
+import { maskWebhook } from '../shared/webhook.js'
+import { identityOf } from '../shared/identity.js'
+import { accounts } from './accounts.js'
+import { collectClaimStatus } from './claims.js'
+
+/** 登录会话多久后过期（毫秒）。上游没给有效期时也用这个值。 */
+export const LOGIN_TTL_MS = 5 * 60 * 1000
+
+export async function handleAdmin(ctx, req, res, sub, url) {
+  const method = req.method ?? 'GET'
+  const {
+    config, pool, store, usageDb, comboStore, channelStore, scheduler, log, modelsCache,
+    runtime, loginSessions, claimStatusCache, models, billing,
+  } = ctx
+  const { listModels } = models
+  const { raccoonTodaySpend } = billing
+  // 签到状态查询很慢（逐账号串行 + 间隔），但结果在几分钟内不会变：
+  // 缓存 30 秒，并发请求合并成一次；force=1 绕过缓存。
+  const CLAIM_STATUS_TTL_MS = 30_000
+
+  if (sub === '/accounts' && method === 'GET') {
+    await accounts(ctx, req, res)
+    return
+  }
+
+if (sub === '/accounts/import' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  // 接受三种形态：单条凭据、{ accounts: [...] }、或裸数组。
+  const items = Array.isArray(body) ? body : Array.isArray(body?.accounts) ? body.accounts : [body]
+  const added = []
+  const updated = []
+  for (const item of items) {
+    const credential = item?.credential ?? item
+    if (typeof credential?.access_token !== 'string' || credential.access_token === '') {
+      continue
+    }
+    // 去重：同一个上游账号（按 user_id，缺失时退到 access_token）重复导入
+    // 应该**更新**已有条目，而不是再加一条。否则同一账号在池里出现两次，
+    // pick() 会把它当成两个独立账号交替使用，等于对上游把并发翻倍；
+    // 重新登录一个已 needsRelogin 的账号也会留下永久死条目。
+    const identity = identityOf(credential, providerId)
+    const existing = await pool.findByIdentity(identity)
+    if (existing !== null) {
+      await pool.replaceCredential(existing.id, credential)
+      updated.push({ id: existing.id, nickname: existing.nickname })
+      continue
+    }
+    const entry = toAccountEntry(credential, { nickname: item?.nickname })
+    await pool.add(entry)
+    added.push({ id: entry.id, nickname: entry.nickname })
+  }
+  json(res, 200, { imported: added.length, updated: updated.length, accounts: [...added, ...updated] })
+  return
+}
+
+const enableMatch = /^\/accounts\/([^/]+)\/enabled$/.exec(sub)
+if (enableMatch !== null && method === 'POST') {
+  const body = await readJson(req)
+  const enabled = body?.enabled === true
+  const ok = await pool.setEnabled(enableMatch[1], enabled)
+  json(res, ok ? 200 : 404, ok ? { ok: true, enabled } : { error: '账号不存在' })
+  return
+}
+
+const deleteMatch = /^\/accounts\/([^/]+)$/.exec(sub)
+if (deleteMatch !== null && method === 'DELETE') {
+  const ok = await pool.remove(deleteMatch[1])
+  json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '账号不存在' })
+  return
+}
+
+const resetMatch = /^\/accounts\/([^/]+)\/reset-auth$/.exec(sub)
+if (resetMatch !== null && method === 'POST') {
+  const ok = await pool.resetAuth(resetMatch[1])
+  json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '账号不存在' })
+  return
+}
+
+const refreshMatch = /^\/accounts\/([^/]+)\/refresh$/.exec(sub)
+if (refreshMatch !== null && method === 'POST') {
+  // 手动续期：用户看到「可续期」就想自己点一下，不等定时巡检。
+  const account = (await pool.list()).find(entry => entry.id === refreshMatch[1])
+  if (account === undefined) {
+    json(res, 404, { error: '账号不存在' })
+    return
+  }
+  if (!account.refreshable) {
+    json(res, 400, { error: '这个账号没有 refresh_token，无法续期，请重新登录' })
+    return
+  }
+  try {
+    const credential = await pool.forceRefresh(refreshMatch[1])
+    if (credential === null) {
+      // forceRefresh 返回 null 表示续期没成功（冷却中 / 上游失败 / 已判需重登）。
+      const latest = (await pool.list()).find(entry => entry.id === refreshMatch[1])
+      json(res, 502, {
+        error: latest?.lastError ?? '续期失败，上游没有返回新的凭证',
+        needsRelogin: latest?.needsRelogin === true,
+      })
+      return
+    }
+    const after = (await pool.list()).find(entry => entry.id === refreshMatch[1])
+    log(`[admin] 手动续期成功：${account.nickname}`)
+    json(res, 200, {
+      ok: true,
+      expiresAt: after?.expiresAt ?? null,
+      expiresInMs: after?.expiresInMs ?? null,
+    })
+  } catch (error) {
+    json(res, 502, { error: String(error?.message ?? error) })
+  }
+  return
+}
+
+if (sub === '/login/start' && method === 'POST') {
+  // 登录要指定渠道：每个渠道的登录流程完全不同（buddy 是 OAuth 回调，
+  // raccoon 是自生成二维码）。默认 buddy 保持旧调用方无需改动。
+  const body = await readJson(req)
+  const providerId = String(body?.provider ?? 'buddy')
+
+  if (!hasProvider(providerId)) {
+    json(res, 400, {
+      error: `不支持的渠道：${providerId}`,
+      providers: listProviders().map(p => ({ id: p.id, displayName: p.displayName })),
+    })
+    return
+  }
+
+  try {
+    const provider = getProvider(providerId)
+    const started = await provider.beginLogin()
+    // 会话里记住渠道——轮询时要用同一个适配器去问结果，
+    // 否则拿 raccoon 的 code 去问 buddy 会一直是 pending。
+    loginSessions.set(started.state, { at: Date.now(), done: false, provider: providerId })
+    for (const [key, value] of loginSessions) {
+      if (Date.now() - value.at > LOGIN_TTL_MS) loginSessions.delete(key)
+    }
+    json(res, 200, {
+      state: started.state,
+      authUrl: started.authUrl,
+      provider: providerId,
+      // 上游若明确告知有效期与轮询节奏就透传，否则用我们的默认值。
+      // 商汤会说 expires_in=300 / poll_interval=2，buddy 不说。
+      expiresInMs: started.expiresInMs ?? LOGIN_TTL_MS,
+      pollIntervalMs: started.pollIntervalMs ?? null,
+    })
+  } catch (error) {
+    json(res, 502, { error: String(error?.message ?? error) })
+  }
+  return
+}
+
+if (sub === '/login/poll' && method === 'GET') {
+  const state = url.searchParams.get('state') ?? ''
+  const session = loginSessions.get(state)
+  if (session === undefined) {
+    json(res, 404, { error: '登录会话不存在或已过期，请重新点击登录' })
+    return
+  }
+  if (Date.now() - session.at > LOGIN_TTL_MS) {
+    loginSessions.delete(state)
+    json(res, 410, { error: '登录超时（5 分钟），请重新点击登录' })
+    return
+  }
+  try {
+    // 用发起时记录的渠道去轮询，而不是硬编码某个适配器。
+    const providerId = session.provider ?? 'buddy'
+    if (!hasProvider(providerId)) {
+      loginSessions.delete(state)
+      json(res, 400, { error: `登录会话对应的渠道 ${providerId} 已不可用` })
+      return
+    }
+    const provider = getProvider(providerId)
+    const credential = await provider.pollLogin(state)
+    if (credential === null) {
+      json(res, 200, { done: false })
+      return
+    }
+    // 账号要记到对应渠道上，否则会全部变成 buddy 号
+    const entry = toAccountEntry(credential, {
+      nickname: credential.nickname,
+      provider: providerId,
+    })
+    // 与导入路径同一去重规则：重新登录一个已有的上游账号应更新原条目。
+    const identity = identityOf(credential)
+    const existing = await pool.findByIdentity(identity)
+    let accountId
+    let nickname
+    if (existing !== null) {
+      await pool.replaceCredential(existing.id, credential)
+      accountId = existing.id
+      nickname = credential.nickname || existing.nickname
+    } else {
+      await pool.add(entry)
+      accountId = entry.id
+      nickname = entry.nickname
+    }
+    loginSessions.delete(state)
+    log(`[login] 新账号已入库：${nickname}（${accountId}）`)
+    json(res, 200, { done: true, account: { id: accountId, nickname } })
+  } catch (error) {
+    loginSessions.delete(state)
+    json(res, 502, { done: false, error: String(error?.message ?? error) })
+  }
+  return
+}
+
+  // ── 服务开关 ─────────────────────────────────────────────
+if (sub === '/service/enabled' && method === 'POST') {
+  const body = await readJson(req)
+  runtime.enabled = body?.enabled === true
+  log(`[admin] 服务已${runtime.enabled ? '启用' : '停用'}`)
+  json(res, 200, { ok: true, enabled: runtime.enabled })
+  return
+}
+
+if (sub === '/service/state' && method === 'GET') {
+  json(res, 200, { enabled: runtime.enabled })
+  return
+}
+
+  // ── 模型目录 ─────────────────────────────────────────────
+if (sub === '/models' && method === 'GET') {
+  const models = await listModels()
+  json(res, 200, { models })
+  return
+}
+
+if (sub === '/models/refresh' && method === 'POST') {
+  modelsCache.at = 0
+  modelsCache.value = null
+  // 024：按渠道缓存一并清空，强制重新拉取。
+  modelsCache.byProvider = {}
+  const models = await listModels()
+  json(res, 200, { ok: true, count: models.length })
+  return
+}
+
+  // ── 租户 ────────────────────────────────────────────────
+if (sub === '/tenants' && method === 'GET') {
+  json(res, 200, { tenants: listTenants(usageDb) })
+  return
+}
+
+if (sub === '/tenants' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  try {
+    // 返回的 key 是明文，**只有这一次**。之后只能轮换不能查回。
+    const created = createTenant(usageDb, body)
+    log(`[tenant] 已创建租户 ${created.tenant.id}`)
+    json(res, 201, { tenant: created.tenant, key: created.key })
+  } catch (error) {
+    json(res, error instanceof TenantError ? error.status : 500, {
+      error: String(error?.message ?? error),
+      code: error instanceof TenantError ? error.code : 'server_error',
+    })
+  }
+  return
+}
+
+const tenantKeyMatch = /^\/tenants\/([^/]+)\/rotate-key$/.exec(sub)
+if (tenantKeyMatch !== null && method === 'POST') {
+  try {
+    const rotated = rotateKey(usageDb, decodeURIComponent(tenantKeyMatch[1]))
+    log(`[tenant] 已轮换租户 ${tenantKeyMatch[1]} 的 key`)
+    json(res, 200, { tenant: rotated.tenant, key: rotated.key })
+  } catch (error) {
+    json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+  }
+  return
+}
+
+const tenantEnableMatch = /^\/tenants\/([^/]+)\/enabled$/.exec(sub)
+if (tenantEnableMatch !== null && method === 'POST') {
+  const body = await readJson(req)
+  try {
+    const tenant = setTenantEnabled(usageDb, decodeURIComponent(tenantEnableMatch[1]), body?.enabled === true)
+    json(res, 200, { ok: true, tenant })
+  } catch (error) {
+    json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+  }
+  return
+}
+
+const tenantMatch = /^\/tenants\/([^/]+)$/.exec(sub)
+if (tenantMatch !== null) {
+  const id = decodeURIComponent(tenantMatch[1])
+  if (method === 'GET') {
+    const tenant = getTenant(usageDb, id)
+    json(res, tenant === null ? 404 : 200, tenant === null ? { error: '租户不存在' } : { tenant })
+    return
+  }
+  if (method === 'PATCH') {
+    const body = await readJson(req)
+    try {
+      json(res, 200, { tenant: updateTenant(usageDb, id, body ?? {}) })
+    } catch (error) {
+      json(res, error instanceof TenantError ? error.status : 500, { error: String(error?.message ?? error) })
+    }
+    return
+  }
+  if (method === 'DELETE') {
+    try {
+      deleteTenant(usageDb, id)
+      json(res, 200, { ok: true })
+    } catch (error) {
+      json(res, error instanceof TenantError ? error.status : 500, {
+        error: String(error?.message ?? error),
+        code: error instanceof TenantError ? error.code : 'server_error',
+      })
+    }
+    return
+  }
+}
+
+  // ── 用量 ────────────────────────────────────────────────
+if (sub === '/usage' && method === 'GET') {
+  const filter = {
+    tenantId: url.searchParams.get('tenant') ?? undefined,
+    model: url.searchParams.get('model') ?? undefined,
+    account: url.searchParams.get('account') ?? undefined,
+    client: url.searchParams.get('client') ?? undefined,
+    from: url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined,
+    to: url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined,
+    groupBy: url.searchParams.get('groupBy') ?? undefined,
+    failOnly: url.searchParams.get('failOnly') === '1',
+  }
+  const result = queryUsage(usageDb, filter)
+  json(res, 200, {
+    ...result,
+    latency: latencyPercentiles(usageDb, filter),
+    storage: usageStats(usageDb),
+  })
+  return
+}
+
+if (sub === '/usage/recent' && method === 'GET') {
+  const rows = listRecent(usageDb, {
+    limit: Number(url.searchParams.get('limit') ?? 50),
+    beforeId: url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null,
+    filter: {
+      tenantId: url.searchParams.get('tenant') ?? undefined,
+      model: url.searchParams.get('model') ?? undefined,
+      failOnly: url.searchParams.get('failOnly') === '1',
+    },
+  })
+  json(res, 200, { rows, nextCursor: rows.length > 0 ? rows[rows.length - 1].id : null })
+  return
+}
+
+if (sub === '/flow/events' && method === 'GET') {
+  const cursorParam = url.searchParams.get('cursor')
+  const result = flowEvents(usageDb, {
+    cursor: cursorParam === 'latest' ? 'latest' : (cursorParam !== null ? Number(cursorParam) : 0),
+    limit: Number(url.searchParams.get('limit') ?? 50),
+  })
+  json(res, 200, result)
+  return
+}
+
+  // ── 每日签到 / 领取积分 ─────────────────────────────────
+  //
+  // 与续期一样：**串行**处理，账号之间留间隔。
+  // 签到是写操作，瞬时并发容易触发风控。
+if (sub === '/claims/status' && method === 'GET') {
+  const force = url.searchParams.get('force') === '1'
+  const cached = claimStatusCache
+  if (!force && Date.now() - cached.at < CLAIM_STATUS_TTL_MS && (cached.value !== null || cached.pending !== null)) {
+    // 缓存或上一次仍在查：都不再多打一轮上游
+    json(res, 200, cached.value ?? await cached.pending)
+    return
+  }
+  const pendingClaim = collectClaimStatus(ctx)
+  cached.pending = pendingClaim
+  const payload = await pendingClaim.finally(() => {
+    if (cached.pending === pendingClaim) cached.pending = null
+  })
+  cached.at = Date.now()
+  cached.value = payload
+  json(res, 200, payload)
+  return
+}
+
+if (sub === '/claims/run' && method === 'POST') {
+  const state = await store.read()
+  const results = []
+
+  // 各渠道的签到语义不同，逐个分派。
+  // codebuddy 是"领新积分"，商汤是"续期已有的"——都归到 kind 里让前端统一展示。
+  for (const account of state.accounts) {
+    if (account.enabled === false) continue
+    const providerId = String(account.provider ?? 'buddy')
+    if (!hasProvider(providerId)) continue
+
+    try {
+      if (providerId === 'buddy') {
+        const outcome = await claimBuddyCheckin(account.credential, getProvider(providerId))
+        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+        if (outcome.kind === 'claimed') {
+          log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
+        }
+      } else if (providerId === 'raccoon') {
+        // 商汤不能自动领，只查状态。可领时把「待领取」记进结果，
+        // 让前端能提醒用户去浏览器点一下。
+        const status = await fetchRaccoonClaimStatus(account.credential)
+        const outcome = status.claimable === true
+          ? { kind: 'needs-manual', points: status.points, message: `今日 ${status.points || 300} 积分待手动领取` }
+          : status.claimable === false
+            ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
+            : { kind: 'failed', message: status.reason ?? '查询失败' }
+        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+        if (outcome.kind === 'needs-manual') {
+          log(`[claim] ${account.nickname} 商汤：${outcome.message}`)
+        }
+      }
+    } catch (error) {
+      results.push({
+        id: account.id,
+        nickname: account.nickname,
+        provider: providerId,
+        kind: 'failed',
+        message: String(error?.message ?? error).slice(0, 150),
+      })
+    }
+    // 签到是写操作，账号之间留足够间隔
+    await new Promise(resolve => setTimeout(resolve, 800))
+  }
+
+  const claimed = results.filter(r => r.kind === 'claimed')
+  const totalCredit = claimed.reduce((sum, r) => sum + (r.credit ?? 0), 0)
+  log(`[claim] 签到完成：${claimed.length}/${results.length} 成功，共 ${totalCredit} credit`)
+  json(res, 200, { results, claimedCount: claimed.length, totalCredit })
+  return
+}
+
+const prepareMatch = /^\/claims\/prepare\/([^/]+)$/.exec(sub)
+if (prepareMatch !== null && method === 'POST') {
+  const accountId = decodeURIComponent(prepareMatch[1])
+  const state = await store.read()
+  const account = state.accounts.find(a => a.id === accountId)
+  if (account === undefined) {
+    json(res, 404, { error: '账号不存在' })
+    return
+  }
+  if (account.provider !== 'raccoon') {
+    json(res, 400, { error: '该渠道不需要 prepare 步骤' })
+    return
+  }
+
+  const prepared = await prepareRaccoonClaim(account.credential, getProvider('raccoon'))
+  json(res, prepared.ok ? 200 : 502, prepared)
+  return
+}
+
+if (sub === '/claims/raccoon' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  const accountId = String(body.accountId ?? '')
+  const state = await store.read()
+  const account = state.accounts.find(a => a.id === accountId)
+  if (account === undefined) {
+    json(res, 404, { error: '账号不存在' })
+    return
+  }
+
+  const outcome = await claimRaccoonPoints(account.credential, getProvider('raccoon'), {
+    claimToken: String(body.claimToken ?? ''),
+    captchaParam: String(body.captchaParam ?? ''),
+  })
+  if (outcome.kind === 'claimed') {
+    log(`[claim] ${account.nickname} 领到 ${outcome.points} points`)
+    // 余额变了，清缓存让下次查询拿到新值
+    pool.invalidateBalance(account.id)
+  }
+  json(res, outcome.kind === 'claimed' ? 200 : 400, outcome)
+  return
+}
+
+  // ── 通知设置（企业微信）─────────────────────────────────
+if (sub === '/settings/notify' && method === 'GET') {
+  const settings = await config.load()
+  json(res, 200, {
+    // 不回显完整 webhook：它含 key，等同于凭据。
+    // 只给是否已配置 + 打码后的尾巴，够用户确认配的是哪一条。
+    wecomConfigured: typeof settings.wecomWebhookUrl === 'string' && settings.wecomWebhookUrl !== '',
+    wecomHint: maskWebhook(settings.wecomWebhookUrl),
+  })
+  return
+}
+
+if (sub === '/settings/notify' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+
+  const raw = String(body.wecomWebhookUrl ?? '').trim()
+
+  // 空串 = 清空配置。
+  // 非空时必须是企微官方域名 —— 这个字段会被 POST，不做校验等于开了个
+  // SSRF 口子：谁都能让网关往任意地址发请求。
+  if (raw !== '' && !/^https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=[A-Za-z0-9-]+$/.test(raw)) {
+    json(res, 400, {
+      error: '地址格式不对。应以 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key= 开头',
+    })
+    return
+  }
+
+  await config.patch({ wecomWebhookUrl: raw })
+  log(raw === '' ? '[notify] 已清空企微 webhook' : '[notify] 企微 webhook 已更新')
+  json(res, 200, { ok: true, wecomConfigured: raw !== '', wecomHint: maskWebhook(raw) })
+  return
+}
+
+  // 发一条测试消息，确认地址与网络都通
+if (sub === '/settings/notify/test' && method === 'POST') {
+  const settings = await config.load()
+  if (typeof settings.wecomWebhookUrl !== 'string' || settings.wecomWebhookUrl === '') {
+    json(res, 400, { error: '还没配置 webhook' })
+    return
+  }
+  const ok = await notifyWebhook(settings.wecomWebhookUrl, {
+    title: 'Token Gateway 测试消息',
+    lines: [
+      '**来源**：管理台手动测试',
+      '**含义**：收到这条说明 webhook 地址与网络都正常',
+      '**接下来**：渠道熔断与商汤待领取会推到这里',
+    ],
+  })
+  log(`[notify] 测试推送${ok ? '成功' : '失败'}`)
+  json(res, ok ? 200 : 502, ok
+    ? { ok: true }
+    : { error: '推送失败。检查 webhook 地址是否有效、该消息推送是否还在群里' })
+  return
+}
+
+  // ── 定时签到任务 ────────────────────────────────────────
+if (sub === '/schedule' && method === 'GET') {
+  if (scheduler === null) {
+    json(res, 503, { error: '定时任务未启用' })
+    return
+  }
+  const state = await scheduler.read()
+  json(res, 200, {
+    schedule: state.schedule,
+    nextRunAt: await scheduler.nextRunAt(),
+    lastRunAt: state.lastRunAt,
+    history: state.history.slice(0, 10),
+  })
+  return
+}
+
+if (sub === '/schedule' && method === 'POST') {
+  if (scheduler === null) {
+    json(res, 503, { error: '定时任务未启用' })
+    return
+  }
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  const schedule = await scheduler.configure({
+    enabled: body.enabled,
+    hour: body.hour,
+    minute: body.minute,
+  })
+  log(`[scheduler] 配置更新：${schedule.enabled ? '启用' : '停用'}，每天 ${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}（北京时间）`)
+  json(res, 200, { schedule, nextRunAt: await scheduler.nextRunAt() })
+  return
+}
+
+if (sub === '/schedule/run' && method === 'POST') {
+  if (scheduler === null) {
+    json(res, 503, { error: '定时任务未启用' })
+    return
+  }
+  // 直接复用 scheduler 的 runNow，保证「立即执行」与定时执行走同一条路
+  const entry = await scheduler.runNow('manual')
+  json(res, 200, entry)
+  return
+}
+
+  // ── 渠道状态与熔断 ──────────────────────────────────────
+if (sub === '/channels' && method === 'GET') {
+  const tripped = channelStore === null ? [] : await channelStore.list()
+  const state = await store.read()
+  const accountCount = new Map()
+  for (const account of state.accounts) {
+    const id = String(account.provider ?? 'buddy')
+    accountCount.set(id, (accountCount.get(id) ?? 0) + 1)
+  }
+  json(res, 200, {
+    channels: listProviders().map(provider => {
+      const hit = tripped.find(t => t.id === provider.id)
+      return {
+        id: provider.id,
+        displayName: provider.displayName,
+        accountCount: accountCount.get(provider.id) ?? 0,
+        disabled: hit !== undefined,
+        reason: hit?.reason ?? null,
+        errorCode: hit?.errorCode ?? null,
+        triggeredAt: hit?.triggeredAt ?? null,
+        sample: hit?.sample ?? null,
+        occurrences: hit?.occurrences ?? 0,
+        until: Number(hit?.until ?? 0) || null,
+        autoPaused: Number(hit?.until ?? 0) > 0,
+      }
+    }),
+  })
+  return
+}
+
+const channelClearMatch = /^\/channels\/([^/]+)\/clear$/.exec(sub)
+if (channelClearMatch !== null && method === 'POST') {
+  if (channelStore === null) {
+    json(res, 503, { error: '熔断功能未启用' })
+    return
+  }
+  const channelId = decodeURIComponent(channelClearMatch[1])
+  await channelStore.clear(channelId)
+  await pool.refreshTripped().catch(() => null)
+  log(`[breaker] 渠道 ${channelId} 已人工解除熔断`)
+  json(res, 200, { ok: true })
+  return
+}
+
+if (sub === '/channels/clear-all' && method === 'POST') {
+  if (channelStore === null) {
+    json(res, 503, { error: '熔断功能未启用' })
+    return
+  }
+  await channelStore.clearAll()
+  await pool.refreshTripped().catch(() => null)
+  log('[breaker] 全部渠道熔断已解除')
+  json(res, 200, { ok: true })
+  return
+}
+
+  // ── 全局续期 ────────────────────────────────────────────
+  //
+  // 逐个账号续，**串行**且每个之间留间隔：并发续期等于对上游瞬时打一堆
+  // token 刷新请求，容易触发风控。
+if (sub === '/accounts/refresh-all' && method === 'POST') {
+  const state = await store.read()
+  const candidates = state.accounts.filter(a => a.enabled !== false)
+  const results = []
+
+  for (const account of candidates) {
+    const providerId = String(account.provider ?? 'buddy')
+    try {
+      if (!isRefreshable(account.credential)) {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          ok: false,
+          reason: '没有 refresh_token，需要重新登录',
+        })
+        continue
+      }
+      if (!hasProvider(providerId)) {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          ok: false,
+          reason: `渠道 ${providerId} 未注册`,
+        })
+        continue
+      }
+      const fresh = await getProvider(providerId).refreshCredential(account.credential)
+      await pool.updateCredential(account.id, fresh)
+      results.push({ id: account.id, nickname: account.nickname, provider: providerId, ok: true })
+    } catch (error) {
+      results.push({
+        id: account.id,
+        nickname: account.nickname,
+        provider: providerId,
+        ok: false,
+        reason: String(error?.message ?? error).slice(0, 200),
+      })
+    }
+    // 账号之间留间隔，避免瞬时并发刷新
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+
+  const okCount = results.filter(r => r.ok).length
+  log(`[refresh] 全局续期完成：成功 ${okCount}/${results.length}`)
+  json(res, 200, { results, okCount, total: results.length })
+  return
+}
+
+  // ── 回填昵称 ────────────────────────────────────────────
+if (sub === '/accounts/fill-nicknames' && method === 'POST') {
+  const state = await store.read()
+  // 不只看空昵称：展示名改成手机号优先后，已存的英文昵称也该刷新。
+  // 停用的账号也要处理——它在列表里照样显示，名字错了同样看不懂。
+  // 用户手改过的名字也一并刷新：这个接口由用户主动点按钮触发。
+  const targets = state.accounts
+  const results = []
+
+  for (const account of targets) {
+    const providerId = String(account.provider ?? 'buddy')
+    try {
+      const provider = hasProvider(providerId) ? getProvider(providerId) : null
+      if (provider === null || typeof provider.fetchUserInfo !== 'function') {
+        results.push({ id: account.id, ok: false, reason: '该渠道不支持查询昵称' })
+        continue
+      }
+      const info = await provider.fetchUserInfo(account.credential)
+      if (info === null || String(info.nickname ?? '') === '') {
+        results.push({ id: account.id, ok: false, reason: '上游没有返回昵称' })
+        continue
+      }
+      await pool.renameAccount(account.id, info.nickname)
+      results.push({ id: account.id, ok: true, nickname: info.nickname })
+    } catch (error) {
+      results.push({ id: account.id, ok: false, reason: String(error?.message ?? error).slice(0, 150) })
+    }
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+
+  log(`[nickname] 回填完成：${results.filter(r => r.ok).length}/${results.length}`)
+  json(res, 200, { results })
+  return
+}
+
+  // ── 组合路由 ────────────────────────────────────────────
+if (sub === '/combos' && method === 'GET') {
+  if (comboStore === null) {
+    json(res, 200, { combos: [], providers: [] })
+    return
+  }
+  const state = await comboStore.read()
+  json(res, 200, {
+    combos: state.combos,
+    // 顺带返回已注册渠道，前端配成员时用
+    providers: listProviders().map(p => ({ id: p.id, displayName: p.displayName })),
+  })
+  return
+}
+
+if (sub === '/combos' && method === 'POST') {
+  if (comboStore === null) {
+    json(res, 503, { error: '组合路由未启用' })
+    return
+  }
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  const errors = validateCombo(body)
+  if (errors.length > 0) {
+    json(res, 400, { error: errors.join('；'), errors })
+    return
+  }
+
+  const combo = normalizeCombo(body)
+  const state = await comboStore.read()
+  if (state.combos.some(c => c.name === combo.name)) {
+    json(res, 409, { error: `组合 ${combo.name} 已存在` })
+    return
+  }
+  await comboStore.mutate(s => ({ ...s, combos: [...s.combos, combo] }))
+  log(`[combo] 已创建 ${combo.name}（${combo.members.length} 个成员）`)
+  json(res, 201, { combo })
+  return
+}
+
+const comboMatch = /^\/combos\/([^/]+)$/.exec(sub)
+if (comboMatch !== null) {
+  if (comboStore === null) {
+    json(res, 503, { error: '组合路由未启用' })
+    return
+  }
+  const name = decodeURIComponent(comboMatch[1])
+
+  if (method === 'GET') {
+    const state = await comboStore.read()
+    const combo = state.combos.find(c => c.name === name)
+    json(res, combo === undefined ? 404 : 200,
+      combo === undefined ? { error: '组合不存在' } : { combo })
+    return
+  }
+
+  if (method === 'PUT') {
+    const body = await readJson(req)
+    if (body === null) {
+      json(res, 400, { error: '请求体不是合法 JSON' })
+      return
+    }
+    const errors = validateCombo({ ...body, name })
+    if (errors.length > 0) {
+      json(res, 400, { error: errors.join('；'), errors })
+      return
+    }
+    const combo = normalizeCombo({ ...body, name })
+    const state = await comboStore.mutate(s => {
+      const idx = s.combos.findIndex(c => c.name === name)
+      if (idx === -1) return undefined
+      const next = [...s.combos]
+      next[idx] = combo
+      return { ...s, combos: next }
+    })
+    const found = state.combos.some(c => c.name === name)
+    json(res, found ? 200 : 404, found ? { combo } : { error: '组合不存在' })
+    return
+  }
+
+  if (method === 'DELETE') {
+    const before = (await comboStore.read()).combos.length
+    const state = await comboStore.mutate(s => {
+      const next = s.combos.filter(c => c.name !== name)
+      return next.length === s.combos.length ? undefined : { ...s, combos: next }
+    })
+    const deleted = state.combos.length < before
+    log(`[combo] ${deleted ? '已删除' : '删除失败'} ${name}`)
+    json(res, deleted ? 200 : 404, deleted ? { ok: true } : { error: '组合不存在' })
+    return
+  }
+}
+
+if (sub === '/usage/export' && method === 'GET') {
+  const filter = {
+    tenantId: url.searchParams.get('tenant') ?? undefined,
+    model: url.searchParams.get('model') ?? undefined,
+    from: url.searchParams.has('from') ? Number(url.searchParams.get('from')) : undefined,
+    to: url.searchParams.has('to') ? Number(url.searchParams.get('to')) : undefined,
+  }
+  // ⚠️ 导出必须能覆盖全部匹配行，否则对账会丢数据。
+  // 用游标翻页把所有页取完；上限 20 页（1 万行）是为了防单次请求失控，
+  // 超出时在响应里明确告知，而不是静默截断。
+  const PAGE = 500
+  const MAX_PAGES = 20
+  const rows = []
+  let cursor = null
+  let truncated = false
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const batch = listRecent(usageDb, { limit: PAGE, beforeId: cursor, filter })
+    rows.push(...batch)
+    if (batch.length < PAGE) break
+    cursor = batch[batch.length - 1].id
+    if (page === MAX_PAGES - 1) truncated = true
+  }
+
+  const header = 'ts,rid,tenant,client,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind'
+  const csv = [header]
+  for (const row of rows) {
+    csv.push([
+      new Date(row.ts).toISOString(), row.rid, row.tenantId, row.client, row.model, row.account,
+      row.stream ? 1 : 0, row.ok ? 1 : 0, row.status, row.ms,
+      row.promptTokens, row.completionTokens, row.cacheHitTokens, row.credit,
+      row.errorKind ?? '',
+    ].map(value => {
+      const text = String(value)
+      return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+    }).join(','))
+  }
+  res.writeHead(200, {
+    'content-type': 'text/csv; charset=utf-8',
+    'content-disposition': 'attachment; filename="usage.csv"',
+    // 明确告知是否取全，别让对账的人以为拿到的是全部
+    'x-export-rows': String(rows.length),
+    'x-export-truncated': truncated ? '1' : '0',
+    ...corsHeaders(),
+  })
+  res.end(`${csv.join('\n')}\n`)
+  return
+}
+
+json(res, 404, { error: `未知管理接口：${method} ${sub}` })
+}

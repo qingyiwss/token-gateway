@@ -51,6 +51,13 @@ const RESTRICTED_BURST_WINDOW_MS = 10 * 60 * 1000
 const DEFAULT_RACCOON_MAX_CONCURRENCY = 2
 const DEFAULT_RACCOON_QUEUE_TIMEOUT_MS = 30_000
 
+/** 024：每账号节流默认值（仅 raccoon）。最小间隔、每小时上限、风控恢复后的降速期；0 = 关闭。 */
+const DEFAULT_RACCOON_MIN_INTERVAL_MS = 10_000
+const DEFAULT_RACCOON_HOURLY_LIMIT = 40
+const DEFAULT_RACCOON_RAMP_UP_MS = 30 * 60 * 1000
+/** 每小时上限的滑动窗口长度。 */
+const HOURLY_WINDOW_MS = 60 * 60 * 1000
+
 /**
  * 提前续期的窗口宽度。
  *
@@ -92,13 +99,18 @@ export class Pool {
    * 所以这里维护一份内存快照，由 refreshTripped() 定期刷新。
    * 快照为空（还没刷新过）时不做过滤——宁可多试，不可因为读不到状态就停摆。
    */
-  #tripped = new Set()
+  #tripped = new Map()
 
   /** 配置（018）：读取 raccoon 并发上限/排队超时；为 null 时用默认常量。 */
   #config = null
 
   /** 满载等待者（018）：release() 时唤醒，让 pick 重新读状态并同步占位。 */
   #waiters = []
+
+  /** 024：每账号节流的内存状态（不落盘，重启清零）。 */
+  #lastPickAt = new Map()
+  #recentPicks = new Map()
+  #rampUntil = new Map()
 
   constructor({ store, channelStore = null, log = () => {}, config = null }) {
     this.#store = store
@@ -151,7 +163,8 @@ export class Pool {
     if (this.#channelStore === null) return
     try {
       const list = await this.#channelStore.list()
-      this.#tripped = new Set(list.map(item => String(item.id)))
+      // 024：保留 until（0 表示永久熔断/需人工解除），供 429 reset_at 使用。
+      this.#tripped = new Map(list.map(item => [String(item.id), Number(item.until ?? 0) || 0]))
     } catch (error) {
       this.#log(`[pool] 读熔断状态失败（保留旧值）：${error?.message ?? error}`)
     }
@@ -159,7 +172,16 @@ export class Pool {
 
   /** 当前被熔断的渠道集合（给上层做告警/展示用）。 */
   trippedChannels() {
-    return new Set(this.#tripped)
+    return new Set(this.#tripped.keys())
+  }
+
+  /** 渠道熔断条目；未熔断或自动暂停已到期返回 null。 */
+  #trippedEntry(channelId, now = Date.now()) {
+    const until = this.#tripped.get(String(channelId))
+    if (until === undefined) return null
+    const untilMs = Number(until) || 0
+    if (untilMs > 0 && untilMs <= now) return null
+    return { until: untilMs > 0 ? untilMs : 0 }
   }
 
   /**
@@ -196,7 +218,7 @@ export class Pool {
     const candidates = (candidateChannels === null ? channelsWithAccounts : candidateChannels)
       .filter(id => channelsWithAccounts.includes(id))
       // 熔断的渠道直接跳过
-      .filter(id => !this.#tripped.has(id))
+      .filter(id => this.#trippedEntry(id, now) === null)
 
     // 按渠道轮换：把「上次用得最少的渠道」排前面。
     // 这样同模型多渠道时会分摊，而不是永远压第一个渠道。
@@ -339,18 +361,78 @@ export class Pool {
     }
     const concurrency = Number(loaded?.raccoonMaxConcurrency)
     const queueTimeout = Number(loaded?.raccoonQueueTimeoutMs)
+    const nonNegative = (value, fallback) => Number.isFinite(value) && value >= 0 ? value : fallback
     return {
-      maxConcurrency: Number.isFinite(concurrency) && concurrency >= 0
-        ? concurrency
-        : DEFAULT_RACCOON_MAX_CONCURRENCY,
-      queueTimeoutMs: Number.isFinite(queueTimeout) && queueTimeout >= 0
-        ? queueTimeout
-        : DEFAULT_RACCOON_QUEUE_TIMEOUT_MS,
+      maxConcurrency: nonNegative(concurrency, DEFAULT_RACCOON_MAX_CONCURRENCY),
+      queueTimeoutMs: nonNegative(queueTimeout, DEFAULT_RACCOON_QUEUE_TIMEOUT_MS),
+      minIntervalMs: nonNegative(Number(loaded?.raccoonMinIntervalMs), DEFAULT_RACCOON_MIN_INTERVAL_MS),
+      hourlyLimit: nonNegative(Number(loaded?.raccoonHourlyLimit), DEFAULT_RACCOON_HOURLY_LIMIT),
+      rampUpMs: nonNegative(Number(loaded?.raccoonRampUpMs), DEFAULT_RACCOON_RAMP_UP_MS),
+      // 只有配置里显式给出节流项（生产 config.js 会补默认值）才启用节流；
+      // 未提供配置字段的嵌入式/测试池不节流，避免影响既有行为。
+      configured: loaded?.raccoonMinIntervalMs !== undefined || loaded?.raccoonHourlyLimit !== undefined,
     }
+  }
+
+  /** 024：账号固定的抖动比例（0–25%），按账号 id 确定性派生，避免每次选号抖动不同。 */
+  #pickJitter(accountId) {
+    const text = String(accountId)
+    let hash = 0
+    for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0
+    return ((hash % 1000) / 1000) * 0.25
+  }
+
+  /**
+   * 024：节流是否对该账号生效。
+   *
+   * 只对 raccoon 账号生效，且仅当配置里显式给出节流项（生产 config.js 统一补
+   * 默认值）——未配置的嵌入式/测试池保持原行为。
+   */
+  #throttleActive(settings) {
+    return settings.configured === true && (settings.minIntervalMs > 0 || settings.hourlyLimit > 0)
+  }
+
+  /** 024：该账号此刻是否被节流；被节流时返回最早可再次请求的时刻。 */
+  #throttledAt(accountId, now, settings) {
+    const { minIntervalMs, hourlyLimit } = settings
+    if (!this.#throttleActive(settings)) return null
+    if (!(minIntervalMs > 0) && !(hourlyLimit > 0)) return null
+    const ramping = (this.#rampUntil.get(accountId) ?? 0) > now
+    let resetAt = 0
+    if (minIntervalMs > 0) {
+      const last = this.#lastPickAt.get(accountId) ?? 0
+      if (last > 0) {
+        const interval = minIntervalMs * (ramping ? 2 : 1) * (1 + this.#pickJitter(accountId))
+        const release = last + interval
+        if (release > now) resetAt = release
+      }
+    }
+    if (hourlyLimit > 0) {
+      const limit = ramping ? Math.max(1, Math.floor(hourlyLimit / 2)) : hourlyLimit
+      const all = this.#recentPicks.get(accountId) ?? []
+      const recent = all.filter(ts => ts > now - HOURLY_WINDOW_MS)
+      if (recent.length !== all.length) this.#recentPicks.set(accountId, recent)
+      if (recent.length >= limit) {
+        const release = recent[recent.length - limit] + HOURLY_WINDOW_MS
+        if (release > resetAt) resetAt = release
+      }
+    }
+    return resetAt > now ? { resetAt } : null
+  }
+
+  /** 024：同步记一次选号（在任何 await 之前调用），供节流判定。 */
+  #recordPick(accountId, now) {
+    this.#lastPickAt.set(accountId, now)
+    const recent = (this.#recentPicks.get(accountId) ?? []).filter(ts => ts > now - HOURLY_WINDOW_MS)
+    recent.push(now)
+    this.#recentPicks.set(accountId, recent)
   }
 
   async pick(model, exclude = new Set(), providerFilter = null, opts = {}) {
     const signal = opts?.signal
+    // 内部调用（如模型目录拉取）不占用户请求的节流预算，避免拉一次 /v1/models
+    // 就把真实对话请求挡在 10s 最小间隔之外。
+    const internal = opts?.internal === true
     const throttling = await this.#raccoonSettings()
     const limit = throttling.maxConcurrency > 0 ? throttling.maxConcurrency : Infinity
     const queueTimeoutMs = Number.isFinite(Number(opts?.queueTimeoutMs))
@@ -371,7 +453,7 @@ export class Pool {
         // combo 要求「必须来自某个渠道」时按 provider 过滤
         if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
         // 被熔断的渠道整体不参与选号
-        if (this.#tripped.has(String(account.provider ?? 'buddy'))) return false
+        if (this.#trippedEntry(String(account.provider ?? 'buddy'), now) !== null) return false
         const resetAt = account.limits?.[model]
         if (resetAt !== undefined && Number(resetAt) > now) return false
         return true
@@ -386,6 +468,8 @@ export class Pool {
         // 账号级风控受限期间不参选（到期自动恢复）
         if (restrictedUntil > now) continue
         const provider = String(account.provider ?? 'buddy')
+        // 024：被节流的 raccoon 账号不参选（不进入满载等待，直接换成 429 + reset_at）。
+        if (!internal && provider === 'raccoon' && this.#throttledAt(account.id, now, throttling) !== null) continue
         const inflight = this.#inflight.get(account.id) ?? 0
         const atLimit = provider === 'raccoon' && inflight >= limit
         // 半开态（受限冷却刚到期且之前受限过）：只允许在途为 0 时单探测
@@ -458,11 +542,13 @@ export class Pool {
         const inflightNow = this.#inflight.get(account.id) ?? 0
         // 同步再校验一次：循环中前面的 await 可能让别的请求先占了槽位。
         if (provider === 'raccoon' && inflightNow >= limit) continue
+        if (!internal && provider === 'raccoon' && this.#throttledAt(account.id, Date.now(), throttling) !== null) continue
         if (halfOpen && inflightNow > 0) continue
         if (halfOpen) {
           this.#log(`[pool] 账号 ${account.nickname ?? account.id} 半开探测 模型=${model || '*'} 在途=${inflightNow}`)
         }
         // 同步占位：直到 release() 之前，其它并发请求会看到这个账号在途 +1。
+        if (!internal && provider === 'raccoon') this.#recordPick(account.id, Date.now())
         this.#inflight.set(account.id, inflightNow + 1)
         const credential = await this.#ensureFresh(account)
         if (credential !== null) {
@@ -631,6 +717,81 @@ export class Pool {
     if (recovered !== null) {
       const inflight = this.#inflight.get(accountId) ?? 0
       this.#log(`[pool] 账号 ${recovered} 风控恢复 模型=${model ?? '*'} 在途=${inflight}`)
+      // 024：风控恢复后进入降速期（最小间隔 ×2、每小时上限 ÷2），避免解除后按原速率
+      // 立刻再次被上游命中（12-14、12-15 两次解除后几分钟内又重新受限）。
+      const { rampUpMs } = await this.#raccoonSettings()
+      if (rampUpMs > 0) {
+        const until = Date.now() + rampUpMs
+        this.#rampUntil.set(accountId, until)
+        this.#log(`[pool] 账号 ${recovered} 进入降速期至 ${new Date(until).toLocaleString('zh-CN')}`)
+      }
+    }
+  }
+
+  /**
+   * 024：解释「为什么没号可用」并给出最早恢复时刻。
+   *
+   * 与 allLimitedFor 的区别：后者只在**确实全部**因限流/受限不可用时才返回非 null
+   * 且不区分原因；这里把所有不可用原因（渠道熔断、账号风控受限、模型限流、节流、
+   * 重新登录冷却）合并成一个摘要，供 429 出口给出准确的 reason 与 reset_at。
+   *
+   * @returns {{reason: string, resetAt: number|null, count: number, provider: string|null}|null}
+   *   summary 为 null 表示仍有账号可用；reason ∈ channel_tripped | account_restricted |
+   *   rate_limited | throttled | relogin_cooldown | no_account
+   */
+  async unavailableSummary(model, channels = null, now = Date.now()) {
+    const state = await this.#store.read()
+    const settings = await this.#raccoonSettings()
+    const enabled = state.accounts.filter(account => account.enabled !== false)
+    if (enabled.length === 0) return { reason: 'no_account', resetAt: null, count: 0, provider: null }
+    await this.refreshTripped().catch(() => null)
+    const scope = channels !== null && channels.length > 0
+      ? enabled.filter(account => channels.includes(String(account.provider ?? 'buddy')))
+      : enabled
+    if (scope.length === 0) return { reason: 'no_account', resetAt: null, count: 0, provider: null }
+    const resets = []
+    let allUnavailable = true
+    for (const account of scope) {
+      const provider = String(account.provider ?? 'buddy')
+      const tripped = this.#trippedEntry(provider, now)
+      if (tripped !== null) { if (tripped.until > 0) resets.push(tripped.until); continue }
+      const restrictedUntil = Number(account.restrictedUntil ?? 0)
+      if (restrictedUntil > now) { resets.push(restrictedUntil); continue }
+      const limitUntil = Number(account.limits?.[model] ?? 0)
+      if (limitUntil > now) { resets.push(limitUntil); continue }
+      if (provider === 'raccoon') {
+        const throttled = this.#throttledAt(account.id, now, settings)
+        if (throttled !== null) { resets.push(throttled.resetAt); continue }
+      }
+      if (this.#inReloginCooldown(account, now)) {
+        const until = Number(account.reloginUntil ?? 0)
+        if (until > now) resets.push(until)
+        continue
+      }
+      if (account.needsRelogin === true) continue
+      allUnavailable = false
+    }
+    if (!allUnavailable) return null
+    // 原因优先级：渠道熔断 > 风控受限 > 模型限流 > 节流 > 重新登录冷却
+    const trippedProvider = [...new Set(scope.map(a => String(a.provider ?? 'buddy')))]
+      .find(id => this.#trippedEntry(id, now) !== null)
+    const restrictedAccount = scope.find(a => Number(a.restrictedUntil ?? 0) > now)
+    const limitedAccount = scope.find(a => Number(a.limits?.[model] ?? 0) > now)
+    const throttledAccount = scope.find(a => String(a.provider ?? 'buddy') === 'raccoon'
+      && this.#throttledAt(a.id, now, settings) !== null)
+    const reloginAccount = scope.find(a => this.#inReloginCooldown(a, now) || a.needsRelogin === true)
+    let reason = 'relogin_cooldown'
+    let provider = String(reloginAccount?.provider ?? '') || null
+    if (throttledAccount !== undefined) { reason = 'throttled'; provider = String(throttledAccount.provider ?? 'raccoon') }
+    if (limitedAccount !== undefined) { reason = 'rate_limited'; provider = String(limitedAccount.provider ?? '') || null }
+    if (restrictedAccount !== undefined) { reason = 'account_restricted'; provider = String(restrictedAccount.provider ?? '') || null }
+    if (trippedProvider !== undefined) { reason = 'channel_tripped'; provider = trippedProvider }
+    const withTime = resets.filter(value => Number.isFinite(value) && value > now)
+    return {
+      reason,
+      resetAt: withTime.length > 0 ? Math.min(...withTime) : null,
+      count: scope.length,
+      provider,
     }
   }
 

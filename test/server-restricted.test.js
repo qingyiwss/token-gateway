@@ -105,7 +105,7 @@ async function setup({ accounts = 2, providerChat, combos = null } = {}) {
   return { base, store, pool, channelStore, usageDb, key, settings, calls, close, entries }
 }
 
-test('015 直连：200109 只冷却当前账号并换号成功，透传 llmContext，渠道不熔断', async () => {
+test('015 直连：200109 只冷却当前账号并换号成功，llmContext 为随机 UUID，渠道不熔断', async () => {
   const ctx = await setup({ accounts: 2, providerChat: async (credential, body, opts, n) => {
     if (n === 1) throw restrictedError(200109)
     return sseResponse(body.model, 'ok')
@@ -123,11 +123,16 @@ test('015 直连：200109 只冷却当前账号并换号成功，透传 llmConte
     assert.match(requestId, /^req-/)
 
     assert.equal(ctx.calls.length, 2, '失败的号换另一个号重试')
+    // 024：会话/轮次头改为独立随机 UUID，不再等于网关 requestId，也不再发 callKind/title。
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
     for (const call of ctx.calls) {
-      assert.equal(call.opts.llmContext.sessionId, requestId)
-      assert.equal(call.opts.llmContext.callKind, 'chat')
-      assert.match(call.opts.llmContext.turnId, new RegExp(`^${requestId}:\\d+$`))
+      assert.match(call.opts.llmContext.sessionId, uuid)
+      assert.match(call.opts.llmContext.turnId, uuid)
+      assert.notEqual(call.opts.llmContext.sessionId, requestId)
+      assert.equal(call.opts.llmContext.callKind, undefined)
+      assert.equal(call.opts.llmContext.title, undefined)
     }
+    assert.notEqual(ctx.calls[0].opts.llmContext.sessionId, ctx.calls[1].opts.llmContext.sessionId)
     assert.notEqual(ctx.calls[0].opts.llmContext.turnId, ctx.calls[1].opts.llmContext.turnId)
     assert.notEqual(ctx.calls[0].credential.access_token, ctx.calls[1].credential.access_token)
 
@@ -191,7 +196,7 @@ test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小�
   }
 })
 
-test('015 combo：受限错误同样只冷却账号并换号重试，llmContext.callKind=combo', async () => {
+test('015 combo：受限错误同样只冷却账号并换号重试，llmContext 为随机 UUID', async () => {
   const ctx = await setup({
     accounts: 2,
     combos: [{
@@ -214,10 +219,12 @@ test('015 combo：受限错误同样只冷却账号并换号重试，llmContext.
     assert.equal(body.choices[0].message.content, 'combo-ok')
     const requestId = response.headers.get('x-request-id')
     assert.equal(ctx.calls.length, 2)
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
     for (const call of ctx.calls) {
-      assert.equal(call.opts.llmContext.sessionId, requestId)
-      assert.equal(call.opts.llmContext.callKind, 'combo')
-      assert.match(call.opts.llmContext.turnId, new RegExp(`^${requestId}:\\d+$`))
+      assert.match(call.opts.llmContext.sessionId, uuid)
+      assert.match(call.opts.llmContext.turnId, uuid)
+      assert.notEqual(call.opts.llmContext.sessionId, requestId)
+      assert.equal(call.opts.llmContext.callKind, undefined)
     }
     const channels = await ctx.channelStore.list()
     assert.equal(channels.length, 0, '未全池受限，不暂停渠道')

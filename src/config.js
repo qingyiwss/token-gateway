@@ -53,6 +53,11 @@ export class Config {
       raccoonChunkTimeoutMs: numberOr(env.CBG_RACCOON_CHUNK_TIMEOUT_MS, stored?.raccoonChunkTimeoutMs, 120_000),
       // 管理台 /accounts 等商汤账单的同步预算（020）：超时先返回列表，账单在后台继续查。
       raccoonBillsBudgetMs: numberOr(env.CBG_RACCOON_BILLS_BUDGET_MS, stored?.raccoonBillsBudgetMs, 4_000),
+      // 024：商汤每账号节流（毫秒/次数/毫秒，0 = 关闭）。最小间隔带 0–25% 抖动；
+      // 每小时上限按滑动 60 分钟窗口计（内存，重启清零）；风控恢复后进入降速期。
+      raccoonMinIntervalMs: numberOr(env.CBG_RACCOON_MIN_INTERVAL_MS, stored?.raccoonMinIntervalMs, 10_000),
+      raccoonHourlyLimit: numberOr(env.CBG_RACCOON_HOURLY_LIMIT, stored?.raccoonHourlyLimit, 40),
+      raccoonRampUpMs: numberOr(env.CBG_RACCOON_RAMP_UP_MS, stored?.raccoonRampUpMs, 30 * 60 * 1000),
     }
 
     let dirty = stored === null

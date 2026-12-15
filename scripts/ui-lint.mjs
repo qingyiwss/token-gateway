@@ -6,6 +6,8 @@
  * 输出 file:line 形式，便于定位。
  */
 import fs from 'node:fs'
+import path from 'node:path'
+import vm from 'node:vm'
 
 const file = process.argv[2]
 const src = fs.readFileSync(file, 'utf8')
@@ -15,8 +17,9 @@ const findings = []
 const add = (line, rule, detail) => findings.push({ line, rule, detail })
 
 // 只审查 HTML 部分（CSS 与 JS 里的字符串会造成误报）
-const htmlEnd = src.lastIndexOf('<script>')
-const html = src.slice(0, htmlEnd)
+// P1：脚本已拆到 src/ui/*.js，页面里不再有内联 <script>；按第一个 <script 截断即可。
+const htmlEnd = src.indexOf('<script')
+const html = htmlEnd === -1 ? src : src.slice(0, htmlEnd)
 const htmlLines = html.split('\n')
 
 const inHtml = (lineNo) => lineNo <= htmlLines.length
@@ -66,6 +69,24 @@ if (!/:focus-visible/.test(src)) add(0, 'focus/focus-visible', '缺 :focus-visib
 if (!/class="skip-link"|href="#main"/.test(src)) add(0, 'a11y/skip-link', '缺跳过导航链接')
 if (!/<h1/.test(src)) add(0, 'a11y/heading', '缺 h1')
 if (/placeholder="[^"]*\.\.\./.test(src)) add(0, 'form/ellipsis', 'placeholder 用 ... 而非 …')
+
+// ── 拆出的脚本 src/ui/*.js（P1）：编译检查 + 禁用危险 API ──
+const uiDir = path.join(path.dirname(file), 'ui')
+if (fs.existsSync(uiDir)) {
+  for (const name of fs.readdirSync(uiDir).filter(n => n.endsWith('.js')).sort()) {
+    const full = path.join(uiDir, name)
+    const code = fs.readFileSync(full, 'utf8')
+    const label = path.join(path.basename(path.dirname(file)), 'ui', name)
+    try {
+      new vm.Script(code, { filename: label })
+    } catch (error) {
+      findings.push({ line: 0, rule: 'js/syntax', detail: `${label}: ${error.message}` })
+    }
+    if (/\beval\s*\(|\bnew Function\s*\(|document\.write\s*\(/.test(code)) {
+      findings.push({ line: 0, rule: 'js/unsafe-api', detail: `${label} 使用了 eval / new Function / document.write` })
+    }
+  }
+}
 
 // 输出
 if (findings.length === 0) {

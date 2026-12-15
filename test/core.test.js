@@ -362,7 +362,8 @@ test('模型绝不自动切换：全池限流时换号但不换模型', async ()
   // 调用方指定 deepseek-v4.1-flash，服务端可以换账号，但绝不能因为限流
   // 就偷偷用别的模型顶上——那会让调用方以为在用 A 实际在用 B。
   // 这里通过静态检查锁死：server.js 里不得出现把 body.model 改写成别的值的代码。
-  const source = await fs.readFile(new URL('../src/server.js', import.meta.url), 'utf8')
+  // 022：对话逻辑搬到 src/chat/，静态检查同时覆盖装配层与 chat 模块。
+  const source = (await fs.readFile(new URL('../src/server.js', import.meta.url), 'utf8')) + '\n' + (await chatSources())
   const offenders = []
   // 任何对 model 的赋值/覆盖
   for (const match of source.matchAll(/\b(?:body|wire)\s*\.\s*model\s*=(?!=)/g)) {
@@ -374,14 +375,23 @@ test('模型绝不自动切换：全池限流时换号但不换模型', async ()
   assert.deepEqual(reassign.map(m => m[0]), [], '不得有模型回退/替换逻辑')
 })
 
+const chatSources = async () => {
+  const dir = new URL('../src/chat/', import.meta.url)
+  const names = await fs.readdir(dir)
+  const texts = await Promise.all(names.filter(n => n.endsWith('.js'))
+    .map(n => fs.readFile(new URL(n, dir), 'utf8')))
+  return texts.join('\n')
+}
+
 test('限流时对外一定给出 reset_at（调用方需要知道何时重试）', async () => {
-  const source = await fs.readFile(new URL('../src/server.js', import.meta.url), 'utf8')
+  const source = await chatSources()
   assert.ok(source.includes("type: 'rate_limit_error'"), '429 必须用 rate_limit_error 类型')
   assert.ok(source.includes('reset_at'), '429 必须带 reset_at')
 })
 
 test('abort 信号监听的是 res 而非 req（监听 req 永远不触发）', async () => {
-  const source = await fs.readFile(new URL('../src/server.js', import.meta.url), 'utf8')
+  // 022：这套逻辑搬到 src/shared/http.js，静态检查跟着搬到新位置。
+  const source = await fs.readFile(new URL('../src/shared/http.js', import.meta.url), 'utf8')
   assert.ok(
     /res\.once\('close'/.test(source),
     '必须监听 res 的 close；req 此时 body 已读完，readableEnded 恒为 true',

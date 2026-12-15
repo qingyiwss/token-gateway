@@ -15,7 +15,8 @@ import { Pool } from '../src/pool.js'
 import { ChannelStore } from '../src/breaker.js'
 import { openUsageDb, closeUsageDb } from '../src/usage.js'
 import { registerProvider, __clearProviders } from '../src/providers/registry.js'
-import { createServer, settleWithin } from '../src/server.js'
+import { createServer } from '../src/server.js'
+import { settleWithin } from '../src/spend.js'
 
 function fakeProvider(id, handler) {
   return {
@@ -153,6 +154,28 @@ test('/admin/vendor/*.js 带缓存头与 ETag，If-None-Match 命中返回 304�
     assert.equal(again.status, 304)
     const miss = await fetch(`${ctx.base}/admin/vendor/works-flow-wall.js`, { headers: { 'if-none-match': '"nope"' } })
     assert.equal(miss.status, 200)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('/admin/assets/*.js：白名单 + ETag，路径穿越与非法名被拒', async () => {
+  const ctx = await setup({ accounts: 0 })
+  try {
+    const page = await (await fetch(`${ctx.base}/admin`)).text()
+    assert.ok(page.includes('<script src="/admin/assets/core.js"></script>'), '页面应引用 src/ui 脚本')
+    assert.ok(!/<script>/.test(page), '页面不应再有内联脚本')
+    const core = await fetch(`${ctx.base}/admin/assets/core.js`)
+    assert.equal(core.status, 200)
+    assert.equal(core.headers.get('cache-control'), 'public, max-age=3600')
+    const etag = core.headers.get('etag')
+    assert.ok(etag && etag.length > 4)
+    const again = await fetch(`${ctx.base}/admin/assets/core.js`, { headers: { 'if-none-match': etag } })
+    assert.equal(again.status, 304)
+    const bad = await fetch(`${ctx.base}/admin/assets/..%2Fserver.js`)
+    assert.equal(bad.status, 400)
+    const missing = await fetch(`${ctx.base}/admin/assets/nope.js`)
+    assert.equal(missing.status, 404)
   } finally {
     await ctx.close()
   }

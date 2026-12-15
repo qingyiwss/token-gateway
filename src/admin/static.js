@@ -1,0 +1,57 @@
+/**
+ * 管理台静态资源：页面本体与 vendor 下的第三方脚本。
+ *
+ * 不做通用静态服务——通用静态服务一旦路径没校验好就是目录穿越，这里根本不给机会。
+ */
+
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/** 管理台页面。每次向服务器确认（no-cache），部署新版本后刷新即可看到。 */
+export async function serveAdminPage(res) {
+  const html = await fs.readFile(path.join(HERE, '..', 'ui.html'), 'utf8')
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' })
+  res.end(html)
+}
+
+/** 管理台 vendor 脚本：只允许白名单文件名，按内容 ETag 缓存。 */
+export async function serveVendorAsset(req, res, name) {
+  return serveScript(req, res, path.join(HERE, '..', 'vendor'), name)
+}
+
+/** 管理台自有脚本（P1 拆出的 src/ui/*.js）：同样白名单 + ETag。 */
+export async function serveAdminAsset(req, res, name) {
+  return serveScript(req, res, path.join(HERE, '..', 'ui'), name)
+}
+
+async function serveScript(req, res, dir, name) {
+  if (!/^[a-z0-9][a-z0-9._-]*\.js$/i.test(name)) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('bad asset name')
+    return
+  }
+  try {
+    const asset = await fs.readFile(path.join(dir, name))
+    // 文件名不带 hash，按内容算 ETag：内容没变就 304，变了浏览器立刻拿到新版本。
+    const etag = `"${createHash('sha1').update(asset).digest('hex').slice(0, 16)}"`
+    const headers = {
+      'content-type': 'text/javascript; charset=utf-8',
+      'cache-control': 'public, max-age=3600',
+      etag,
+    }
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers)
+      res.end()
+      return
+    }
+    res.writeHead(200, headers)
+    res.end(asset)
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('asset not found')
+  }
+}

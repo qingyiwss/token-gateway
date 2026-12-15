@@ -1,0 +1,61 @@
+// ── 事件绑定与启动（最后加载：这里引用了各模块的函数） ──
+
+// 视图导航与鉴权入口（core.js 里的 showView / enter / leave）
+document.querySelectorAll('#nav button[data-view]').forEach(btn => {
+  btn.onclick = () => showView(btn.dataset.view, { focus: true })
+})
+$('btnAuth').onclick = () => enter($('adminKey').value.trim())
+$('adminKey').onkeydown = event => { if (event.key === 'Enter') enter($('adminKey').value.trim()) }
+
+$('btnNewCombo').onclick = () => showComboForm(null)
+$('btnRefreshAll').onclick = refreshAllAccounts
+$('btnFillNicknames').onclick = fillNicknames
+$('btnDailyClaim').onclick = dailyClaim
+$('btnSaveSchedule').onclick = saveSchedule
+$('btnRunSchedule').onclick = runScheduleNow
+$('btnRaccoonClaim').onclick = raccoonClaim
+$('btnSaveWecom').onclick = saveWecom
+$('btnTestWecom').onclick = testWecom
+$('btnClearWecom').onclick = clearWecom
+
+// 添加账号流程的按钮
+$('btnStartLogin').onclick = beginLogin
+$('btnCancelLogin').onclick = () => {
+  stopPolling()
+  $('loginQr').innerHTML = ''
+  paintLoginStage('idle')
+}
+$('btnLoginAgain').onclick = () => {
+  paintLoginStage('idle')
+}
+$('btnGoAccounts').onclick = () => showView('accounts')
+$('btnRefreshTenants').onclick = () => loadTenants()
+
+$('btnUsage').onclick = () => loadUsage()
+$('btnLeave').onclick = () => leave()
+
+$('btnExport').onclick = () => {
+  const params = new URLSearchParams()
+  const range = usageRangeMs()
+  if (range.from) params.set('from', String(range.from))
+  // 导出走原始 URL：需要带 admin key 头并用 fetch 拿 blob，不能走 api()（它只处理 JSON）
+  const url = `/admin/api/usage/export?${params}`
+  fetch(url, { headers: { 'x-admin-key': state.adminKey } })
+    .then(async response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const truncated = response.headers.get('x-export-truncated') === '1'
+      const rows = response.headers.get('x-export-rows')
+      const blob = await response.blob()
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(blob)
+      a.download = 'usage.csv'
+      a.click()
+      URL.revokeObjectURL(a.href)
+      toast(truncated ? `已导出 ${rows} 行（已达上限，可能有更多）` : `已导出 ${rows} 行`, truncated ? 'bad' : 'ok')
+    })
+    .catch(error => toast(`导出失败：${error.message}`, 'bad'))
+}
+
+// 启动：有存过的 key 就自动进
+const saved = localStorage.getItem('cbg.adminKey')
+if (saved) { $('adminKey').value = saved; enter(saved) }

@@ -251,7 +251,7 @@ export class RaccoonError extends Error {
  * 不再混用早期网页/埋点抓包里的 raccoon-work、desktop-windows、
  * local-agent 和中文产品 UA。
  */
-function authHeaders(credential, { stream = false, llmContext = null } = {}) {
+export function authHeaders(credential, { stream = false, llmContext = null } = {}) {
   const identity = resolveClientIdentity({ credential })
   const headers = {
     'Content-Type': 'application/json',
@@ -277,13 +277,13 @@ function authHeaders(credential, { stream = false, llmContext = null } = {}) {
   // 与 ClientInfo.headers_for_url() 一致：清理后非空才发送。
   if (identity.deviceId !== undefined) headers['X-Client-Device-ID'] = identity.deviceId
 
-  // Box-Agent 的 SessionBoundLLM 才会带这四种会话头；签到、模型清单和
+  // Box-Agent 的 SessionBoundLLM 才会带这两种会话头；签到、模型清单和
   // 余额等普通接口不带。字段清空后就不发，不发送空串。
+  // 024：每请求随机 session、每尝试随机 turn；不再发送 X-RACCOON-Title /
+  // X-RACCOON-Call-Kind（固定 Call-Kind=combo 等特征会被上游识别）。
   for (const [header, value] of [
     ['X-RACCOON-Session-ID', llmContext?.sessionId],
     ['X-RACCOON-Turn-ID', llmContext?.turnId],
-    ['X-RACCOON-Title', llmContext?.title],
-    ['X-RACCOON-Call-Kind', llmContext?.callKind],
   ]) {
     if (typeof value === 'string' && value.trim() !== '') headers[header] = value.trim()
   }

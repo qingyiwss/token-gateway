@@ -1,0 +1,271 @@
+/**
+ * 拉账号列表。
+ *
+ * 商汤的今日消耗要查上游账单，服务端在同步预算内拿不到就先返回 billsPending，
+ * 让列表先出来。这里拿到 pending 时安排一次后台重拉——用户通常还在看这一屏，
+ * 几秒后账单结果会自己补上，不用手动刷新。
+ */
+async function loadAccounts() {
+  let payload
+  try {
+    payload = await api('/accounts')
+  } catch (error) {
+    state.accounts = []
+    $('accounts').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+    $('kpi').innerHTML = ''
+    throw error
+  }
+  state.accounts = payload.accounts || []
+  renderAccounts()
+  renderKpi()
+  paintNavCounts()
+  if (payload.billsPending === true) scheduleBillsRecheck()
+}
+
+/** 服务端账单还在查：几秒后重拉一次（同一时刻只排一次）。 */
+function scheduleBillsRecheck() {
+  if (state.billsTimer) return
+  state.billsTimer = setTimeout(() => {
+    state.billsTimer = null
+    if (!state.adminKey) return
+    void loadAccounts().catch(() => {})
+  }, 5000)
+}
+
+function renderKpi() {
+  const list = state.accounts
+  const enabled = list.filter(a => a.enabled).length
+  const relogin = list.filter(a => a.needsRelogin).length
+  const limited = list.filter(a => (a.activeLimits || []).length > 0).length
+  $('kpi').innerHTML = `
+    <div><b>${list.length}</b><span>账号总数</span></div>
+    <div><b>${enabled}</b><span>启用中</span></div>
+    <div><b>${limited}</b><span>限流中</span></div>
+    <div><b>${relogin}</b><span>需重新登录</span></div>`
+}
+
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined) return '—'
+  const abs = Math.abs(ms)
+  const days = Math.floor(abs / 86400000)
+  const hours = Math.floor((abs % 86400000) / 3600000)
+  const mins = Math.floor((abs % 3600000) / 60000)
+  const text = days > 0 ? days + '天' + hours + '小时' : hours > 0 ? hours + '小时' + mins + '分' : mins + '分钟'
+  return ms < 0 ? '已过期 ' + text : text + '后'
+}
+
+/** 余额低于这个数时标红——快用完了，该充或该换号。 */
+const LOW_BALANCE_THRESHOLD = 1000
+
+/**
+ * 「余额」单元格。
+ *
+ * 显示上游真实可用积分。有 15 天内到期部分时单独标出来——那部分不用会作废，
+ * 选号也会优先烧它（见 pool.js 的余额分级）。
+ *
+ * 颜色按可用余额分档：≥1000 绿、<1000 红。分界线取整千，是因为这里要回答的
+ * 是"这个号还能不能撑住"，不是精确对账——具体数字就在旁边，颜色只做扫视用。
+ */
+function balanceCell(account) {
+  const b = account.balance
+  if (!b) return '<span class="muted">查询失败</span>'
+  const total = Number(b.total ?? 0)
+
+  // 0 也走红色档，但额外标出「0」更醒目
+  const tone = total >= LOW_BALANCE_THRESHOLD ? 'ok' : 'bad'
+  const amount = total <= 0
+    ? '<span class="tag bad">0</span>'
+    : `<span class="mono" style="font-weight:600;color:var(--${tone})">${total.toFixed(0)}</span>`
+
+  const lines = [amount]
+  if (Number(b.expiring) > 0) {
+    lines.push(`<span class="tag warn" style="font-size:10.5px">${Math.round(b.expiring)} 即将过期</span>`)
+  }
+  lines.push(`<span class="muted" style="font-size:11px">${b.activePackageCount} 个包</span>`)
+  return `<div style="line-height:1.6">${lines.join('<br>')}</div>`
+}
+
+/**
+ * 「今日消耗」单元格。
+ *
+ * 只显示上游真有的数据：credit 与 token。
+ * **不显示** quota.percent —— 上游那个字段的语义（已用还是剩余）还没验证，
+ * 显示错的百分比比不显示更糟（spec A1，用户决定先观察）。
+ */
+function spendCell(account) {
+  const credit = Number(account.todayCredit ?? 0)
+  const tokens = Number(account.todayTokens ?? 0)
+  const requests = Number(account.todayRequests ?? 0)
+  if (requests === 0 && credit === 0) return '<span class="muted">今日无调用</span>'
+  const parts = []
+  if (credit > 0) {
+    const unit = account.todayCreditSource === 'bills' ? '积分（账单）' : 'credit'
+    parts.push(`<span class="mono">${credit.toFixed(2)}</span> ${unit}`)
+  } else parts.push('<span class="tag ok">0 credit</span>')
+  const activity = requests > 0 ? `${fmtTokens(tokens)} · ${requests} 次` : '账单扣分已记录'
+  parts.push(`<span class="muted" style="font-size:11.5px">${activity}</span>`)
+  return `<div style="line-height:1.5">${parts.join('<br>')}</div>`
+}
+
+function fmtTokens(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M token'
+  if (n >= 1000) return (n / 1000).toFixed(0) + 'k token'
+  return n + ' token'
+}
+
+function renderAccounts() {
+  const host = $('accounts')
+  if (state.accounts.length === 0) {
+    host.innerHTML = '<div class="empty">还没有账号。点左侧「添加账号」开始。</div>'
+    return
+  }
+
+  // 按渠道分组。渠道顺序取已注册渠道的顺序，未知渠道排最后。
+  const order = (state.providers || []).map(p => p.id)
+  const groups = new Map()
+  for (const account of state.accounts) {
+    const id = String(account.provider || 'buddy')
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(account)
+  }
+  const sortedIds = [...groups.keys()].sort((a, b) => {
+    const ia = order.indexOf(a)
+    const ib = order.indexOf(b)
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib)
+  })
+
+  const sections = sortedIds.map(channelId => {
+    const list = groups.get(channelId)
+    const meta = (state.channels || []).find(c => c.id === channelId)
+    const displayName = meta?.displayName
+      ?? (state.providers || []).find(p => p.id === channelId)?.displayName
+      ?? channelId
+    const tripped = meta?.disabled === true
+
+    const head = `<div class="channel-head">
+      <b>${escapeHtml(displayName)}</b>
+      <span class="tag">${list.length} 个账号</span>
+      ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
+      <span class="spacer"></span>
+      ${tripped
+        ? `<button data-clear-channel="${escapeHtml(channelId)}">解除熔断</button>`
+        : ''}
+    </div>`
+
+    const rows = list.map(account => accountRow(account)).join('')
+
+    return `<div class="channel-group${tripped ? ' tripped' : ''}">
+      ${head}
+      <table>
+        <tr><th>账号</th><th>余额</th><th>今日消耗</th><th>状态</th><th>限流</th><th>有效期</th><th>续期</th><th></th></tr>
+        ${rows}
+      </table>
+    </div>`
+  }).join('')
+
+  host.innerHTML = sections
+
+  paintNavCounts()
+
+  host.querySelectorAll('button[data-act]').forEach(button => {
+    button.onclick = () => handleAccountAction(
+      button.dataset.act,
+      button.dataset.id,
+      button.dataset.enabled === 'true',
+      button,
+    )
+  })
+
+  host.querySelectorAll('button[data-clear-channel]').forEach(button => {
+    button.onclick = () => clearChannelTrip(button.dataset.clearChannel, button)
+  })
+}
+
+/** 单个账号的表格行。抽出来是因为现在按渠道分组后每行仍在同一个表格里。 */
+function accountRow(account) {
+  const tags = []
+  if (!account.enabled) tags.push('<span class="tag off">已停用</span>')
+  else if (account.needsRelogin) tags.push('<span class="tag bad">需重新登录</span>')
+  else if (account.expired) tags.push('<span class="tag bad">已过期</span>')
+  else tags.push('<span class="tag ok">可用</span>')
+
+  const restrictedUntil = Number(account.restrictedUntil ?? 0)
+  const restricted = restrictedUntil > Date.now()
+  if (restricted) {
+    const untilText = new Date(restrictedUntil).toLocaleString('zh-CN', { hour12: false })
+    const why = account.restrictedReason ? ` title="${escapeHtml(String(account.restrictedReason).slice(0, 200))}"` : ''
+    tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
+  }
+
+  const limits = (account.activeLimits || [])
+    .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)
+    .join(' ')
+
+  const expiry = account.expiresAt
+    ? `<span class="${account.expired ? 'tag bad' : ''}">${fmtDuration(account.expiresInMs)}</span>`
+    : '<span class="muted">未知</span>'
+
+  return `<tr>
+    <td><b>${escapeHtml(account.nickname)}</b><div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
+    <td>${balanceCell(account)}</td>
+    <td>${spendCell(account)}</td>
+    <td>${tags.join(' ')}</td>
+    <td>${limits || '<span class="muted">无</span>'}</td>
+    <td>${expiry}</td>
+    <td class="muted" style="font-size:12px">${account.refreshable ? '可续期' : '不可续期'}</td>
+    <td style="text-align:right;white-space:nowrap">
+      <button data-act="toggle" data-id="${account.id}" data-enabled="${account.enabled}">
+        ${account.enabled ? '停用' : '启用'}
+      </button>
+      ${account.refreshable
+        ? `<button data-act="refresh" data-id="${account.id}">续期</button>`
+        : ''}
+      ${account.needsRelogin
+        ? `<button data-act="reset" data-id="${account.id}">重置状态</button>`
+        : ''}
+      <button data-act="delete" data-id="${account.id}" class="danger">删除</button>
+    </td>
+  </tr>`
+}
+
+/** 解除某渠道的熔断。熔断期间该渠道所有账号都不参与选号，所以要让用户能恢复。 */
+async function clearChannelTrip(channelId, button) {
+  if (!confirm(`解除渠道「${channelId}」的熔断？\n\n确认上游已恢复正常再操作，否则可能再次触发风控。`)) return
+  button.disabled = true
+  try {
+    await api(`/channels/${encodeURIComponent(channelId)}/clear`, { method: 'POST' })
+    toast('已解除熔断', 'ok')
+    void Promise.allSettled([loadChannels(), loadAccounts()])
+  } catch (error) {
+    toast('解除失败：' + error.message, 'bad')
+    button.disabled = false
+  }
+}
+
+async function handleAccountAction(action, id, enabled, button) {
+  try {
+    if (action === 'toggle') {
+      await api(`/accounts/${id}/enabled`, { method: 'POST', body: JSON.stringify({ enabled: !enabled }) })
+      toast(enabled ? '已停用' : '已启用', 'ok')
+    } else if (action === 'refresh') {
+      // 续期可能要等上游响应，先把按钮锁住防止连点重复消耗 refresh_token。
+      if (button) { button.disabled = true; button.textContent = '续期中…' }
+      try {
+        const result = await api(`/accounts/${id}/refresh`, { method: 'POST' })
+        toast('续期成功，有效期 ' + fmtDuration(result.expiresInMs), 'ok')
+      } finally {
+        if (button) { button.disabled = false; button.textContent = '续期' }
+      }
+    } else if (action === 'reset') {
+      await api(`/accounts/${id}/reset-auth`, { method: 'POST' })
+      toast('已清除失败状态，下个请求会重新尝试', 'ok')
+    } else if (action === 'delete') {
+      if (!confirm('确定删除这个账号？')) return
+      await api(`/accounts/${id}`, { method: 'DELETE' })
+      toast('已删除', 'ok')
+    }
+    void loadAccounts().catch(() => {})
+  } catch (error) {
+    toast(error.message, 'bad')
+  }
+}

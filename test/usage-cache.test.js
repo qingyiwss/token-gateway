@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { absorbUsage } from '../src/server.js'
+import { absorbUsage } from '../src/chat/usage-sink.js'
 
 function emptyBucket() {
   return { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, credit: 0 }

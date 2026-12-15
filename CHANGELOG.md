@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### Changed / 变更
+
+- 商汤风控加固（024）：无可用账号时统一返回 429 `rate_limit_error` + `Retry-After` + `reset_at` + `reason`（区分渠道熔断 `channel_tripped` / 账号受限 `account_restricted` / 模型限流 `rate_limited` / 节流 `throttled` / 需重新登录），usage 记真实 `provider` 与 `account`；模型目录按渠道缓存（`byProvider`），渠道暂不可用不再抹掉 `sn-*`，目录非空但模型不存在时按 `model_not_found` 处理；商汤每账号节流（默认最小间隔 10s + 0–25% 抖动、每号每小时 40 次、风控恢复后 30 分钟降速期间隔 ×2 上限减半，配置 `raccoonMinIntervalMs` / `raccoonHourlyLimit` / `raccoonRampUpMs` 均支持 0 关闭）；会话头改为每请求随机 `X-RACCOON-Session-ID`、每尝试随机 `X-RACCOON-Turn-ID`，不再发送 `X-RACCOON-Call-Kind` / `X-RACCOON-Title`
+- Raccoon risk-control hardening (024): when no account is available, chat and combo now return 429 `rate_limit_error` with `Retry-After`, `reset_at` and a `reason` (`channel_tripped` / `account_restricted` / `rate_limited` / `throttled` / relogin), and usage records the real `provider` and `account`; the model catalog is cached per provider (`byProvider`) so a temporarily unavailable channel no longer wipes `sn-*` models, and an unknown model against a non-empty catalog is `model_not_found`; per-account Raccoon throttling (default min interval 10s with 0–25% jitter, 40 requests/hour per account, and a 30-minute ramp-up after risk-control recovery with doubled interval and halved hourly limit; configurable via `raccoonMinIntervalMs` / `raccoonHourlyLimit` / `raccoonRampUpMs`, 0 disables); session headers now use a random `X-RACCOON-Session-ID` per request and `X-RACCOON-Turn-ID` per attempt, and `X-RACCOON-Call-Kind` / `X-RACCOON-Title` are no longer sent
+
+- 重构 P0：`src/server.js` 从 2689 行收敛为 213 行装配层，按域拆到 `src/chat/`、`src/admin/`、`src/shared/`、`src/billing.js`、`src/spend.js`；商汤账单缓存改为每实例独立（修复跨实例/测试串扰）；新增 `test/relay.test.js` 直测流式转发、排队、超时与帧内错误；行为与接口语义不变 · Refactor P0: `src/server.js` shrinks from 2689 lines to a 213-line assembly layer, split by domain into `src/chat/`, `src/admin/`, `src/shared/`, `src/billing.js` and `src/spend.js`; Raccoon bill spend caches become per-instance (fixing cross-instance/test leakage); new `test/relay.test.js` covers streaming relay, queueing, idle timeouts and in-band errors; behavior and API semantics unchanged
+- 重构 P1：`src/ui.html` 从 3558 行收敛为 1181 行只留 HTML+CSS，管理台脚本按域拆到 `src/ui/*.js` 15 个文件，经 `/admin/assets/*.js` 走白名单 + ETag/304 加载；`scripts/ui-lint.mjs` 同步扫描拆出的脚本；新增 `/admin/assets` 路由的 304/400/404 测试；行为不变 · Refactor P1: `src/ui.html` shrinks from 3558 lines to 1181 lines of HTML+CSS, with admin scripts split by domain into 15 `src/ui/*.js` files served via `/admin/assets/*.js` (allowlist + ETag/304); `scripts/ui-lint.mjs` now also lints the split scripts; new tests cover `/admin/assets` 304/400/404; behavior unchanged
+
 ## [1.12.0] - 2026-12-15
 
 ### Added / 新增

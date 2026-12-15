@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { todaySpendFromBills } from '../src/server.js'
+import { todaySpendFromBills } from '../src/spend.js'
 
 test('商汤账单只统计当天负 points 消费，忽略赠送和跨天记录', () => {
   const body = {

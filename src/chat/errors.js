@@ -1,0 +1,106 @@
+import { corsHeaders, json } from '../shared/http.js'
+
+/** 019：排队耗尽时 429 Retry-After 的缺省秒数（上游未给 retry-after 时用）。 */
+export const QUEUE_DEFAULT_RETRY_AFTER_MS = 1_000
+
+/** 018：所有可用账号都在并发上限上，等待槽位超时。429 + Retry-After，不返回 no_account。 */
+export function capacityLimited(res, settings, model) {
+  const queueMs = Number(settings?.raccoonQueueTimeoutMs)
+  const retryAfterSec = Math.max(1, Math.ceil((Number.isFinite(queueMs) && queueMs > 0 ? queueMs : 30_000) / 1000))
+  const payload = {
+    error: {
+      message: `模型 ${model} 当前所有账号都在处理中（并发已满），请 ${retryAfterSec} 秒后重试`,
+      type: 'rate_limit_error',
+      code: 'rate_limited',
+    },
+  }
+  if (res.headersSent) {
+    res.end()
+    return
+  }
+  res.writeHead(429, {
+    'content-type': 'application/json; charset=utf-8',
+    'retry-after': String(retryAfterSec),
+    ...corsHeaders(),
+  })
+  res.end(JSON.stringify(payload))
+}
+
+/** 统一 429 响应：一定带 reset_at，让调用方能决定何时重试。 */
+export function rateLimited(res, model, summary) {
+  const resetAt = summary?.resetAt ?? null
+  const count = summary?.count ?? 0
+  const message = resetAt === null
+    ? `模型 ${model} 当前没有可用账号（均在限流或冷却中），请稍后重试`
+    : `模型 ${model} 的 ${count} 个启用账号均在限流中，` +
+      `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
+  json(res, 429, {
+    error: {
+      message,
+      type: 'rate_limit_error',
+      code: 'rate_limited',
+      ...(resetAt === null ? {} : { reset_at: new Date(resetAt).toISOString() }),
+    },
+  })
+}
+
+/**
+ * 024：所有账号都不可用（渠道熔断 / 风控受限 / 模型限流 / 节流 / 重新登录冷却）时
+ * 的 429 出口。带 Retry-After、reset_at 与 reason，消息点明渠道与最早恢复时刻。
+ */
+export function unavailable(res, model, summary) {
+  const resetAt = summary?.resetAt ?? null
+  const reason = summary?.reason ?? 'no_account'
+  const resetMs = resetAt === null ? null : Math.max(1, resetAt - Date.now())
+  const retryAfterSec = resetMs === null ? null : Math.max(1, Math.ceil(resetMs / 1000))
+  const reasonText = {
+    channel_tripped: '渠道已熔断',
+    account_restricted: '账号被上游风控受限',
+    rate_limited: '账号均在限流中',
+    throttled: '账号均处于节流冷却',
+    relogin_cooldown: '账号需重新登录',
+    no_account: '没有可用账号',
+  }[reason] ?? '暂无可用账号'
+  const scopeText = summary?.provider ? `渠道 ${summary.provider} 的 ` : ''
+  const countText = Number(summary?.count) > 0 ? `${summary.count} 个账号` : ''
+  const whenText = resetAt === null
+    ? '恢复时间未知，请稍后重试或到管理台检查'
+    : `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
+  const message = `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}，${whenText}`
+  if (res.headersSent) { res.end(); return }
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    ...corsHeaders(),
+  }
+  if (retryAfterSec !== null) headers['retry-after'] = String(retryAfterSec)
+  res.writeHead(429, headers)
+  res.end(JSON.stringify({
+    error: {
+      message,
+      type: 'rate_limit_error',
+      code: 'rate_limited',
+      reason,
+      ...(summary?.provider ? { provider: summary.provider } : {}),
+      ...(resetAt === null ? {} : { reset_at: new Date(resetAt).toISOString() }),
+    },
+  }))
+}
+
+/** 019：排队重试用尽仍在上游排队，回 429 + Retry-After。 */
+export function queuedExhausted(res, model, lastError) {
+  const retryAfterSec = Math.max(1, Math.ceil((Number(lastError?.retryAfterMs) || QUEUE_DEFAULT_RETRY_AFTER_MS) / 1000))
+  if (!res.headersSent) {
+    res.writeHead(429, {
+      'content-type': 'application/json; charset=utf-8',
+      'retry-after': String(retryAfterSec),
+      ...corsHeaders(),
+    })
+  }
+  res.end(JSON.stringify({
+    error: {
+      message: `模型 ${model} 上游繁忙排队中，请 ${retryAfterSec} 秒后重试`,
+      type: 'rate_limit_error',
+      code: 'rate_limited',
+    },
+  }))
+}
