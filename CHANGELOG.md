@@ -1,3 +1,17 @@
+## [1.12.0] - 2026-12-15
+
+### Added / 新增
+
+- 商汤请求控制与可观测性：记录首字延迟 TTFT（usage schema v4 新列 `ttft_ms`，分位统计含 TTFT）；新增 `raccoonFirstTokenTimeoutMs` / `raccoonChunkTimeoutMs` 空闲超时（默认 120000ms，`CBG_*` 可覆盖，0 关闭）；`reasoning_effort` 映射为 `extra_body.thinking`；识别上游排队业务码 10605 / `isQueued` 并等待重试（最多 3 次）· Raccoon observability and control: TTFT is recorded (usage schema v4 column `ttft_ms`, percentile stats include TTFT); new `raccoonFirstTokenTimeoutMs` / `raccoonChunkTimeoutMs` idle timeouts (default 120000ms, overridable via `CBG_*`, 0 disables); `reasoning_effort` maps to `extra_body.thinking`; upstream queueing (business code 10605 / `isQueued`) is detected and retried with backoff (up to 3 times)
+
+### Fixed / 修复
+
+- 缓存命中统计兼容 OpenAI 嵌套字段 `prompt_tokens_details.cached_tokens`（商汤等上游），顶层 `prompt_cache_hit_tokens` 保留兜底 · Cache-hit accounting now reads OpenAI-nested `prompt_tokens_details.cached_tokens` (used by Raccoon and other OpenAI-compatible upstreams), keeping the top-level `prompt_cache_hit_tokens` fallback
+
+### Changed / 变更
+
+- 管理台加载全面异步化：登录后并行拉取各页面数据，切换视图时后台刷新；操作后的刷新不再阻塞按钮；`/accounts` 商汤账单查询超过预算（`raccoonBillsBudgetMs`，默认 4000ms）先返回并标 `billsPending`，前端 5 秒后自动重拉；`/claims/status` 加 30 秒缓存、在途去重与 `force=1`；`/admin/vendor/*.js` 加 `Cache-Control: public, max-age=3600` 与 ETag/304，`/admin` 返回 `no-cache`；流转组件销毁时释放 WebGL 上下文并清理定时器 · Admin console loads asynchronously: after sign-in every panel fetches in parallel and view switches refresh in the background; refreshes after actions no longer block buttons; `/accounts` returns early with `billsPending` when Raccoon billing exceeds its budget (`raccoonBillsBudgetMs`, default 4000ms) and the page re-polls after 5s; `/claims/status` is cached for 30s with in-flight dedupe and `force=1`; `/admin/vendor/*.js` send `Cache-Control: public, max-age=3600` with ETag/304 and `/admin` sends `no-cache`; the flow wall releases its WebGL context and timers on destroy
+- 管理台定时签到日志默认只显示今天，更早记录收进可展开的折叠块（按上海自然日分组）；账号页与组合页的转发/分发规则说明同步补齐 018/019 机制：受限冷却与半开探测、商汤并发上限与 30 秒排队、429 模型级冷却、10605 上游排队，以及商汤账单消耗与推理强度映射 · The admin console shows only today's scheduled check-in log by default and folds earlier records into a collapsed section (grouped by Asia/Shanghai calendar day); the account/combo routing guide is updated for 018/019 mechanics: restricted cooldowns with half-open probing, Raccoon concurrency cap with 30s queueing, 429 per-model cooldown, 10605 upstream queueing, plus Raccoon bill-backed spend and reasoning-effort mapping
 ## [1.11.0] - 2026-12-15
 
 ### Added / 新增
