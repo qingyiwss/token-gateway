@@ -1,3 +1,26 @@
+## [1.11.0] - 2026-12-15
+
+### Added / 新增
+
+- 流转大屏接入真实数据：首屏回填最近 40 条历史事件，随后按用量 id 游标增量，机组阵列显示真实模型名，时间改为上海时区 `HH:MM` · Flow wall now shows real data: latest 40 historical events on first paint, then incremental updates by usage cursor, real model names and Asia/Shanghai `HH:MM` timestamps
+- 顶部遥测改为「今日成功 / 今日积分 / 今日请求」，全部取自用量汇总 · Top telemetry now reports today's successes, credits and requests from the usage summary
+- 商汤（raccoon）单账号并发上限默认 2，满载时排队等待槽位，超时返回 429 并带 `Retry-After` · Raccoon accounts are capped at 2 concurrent requests; when all slots are busy the gateway queues briefly and then answers 429 with `Retry-After`
+- 429 `user_model_rate_limited` 归类为账号×模型级限流，冷却默认 25 分钟 · Upstream `429 user_model_rate_limited` is treated as a per-account-per-model cooldown (25 minutes by default)
+- 风控受限到期后半开探活：只放行该账号 1 个探测请求，成功即恢复 · After a risk-control cooldown expires the account gets a single half-open probe; a success restores it
+
+### Changed / 变更
+
+- 商汤 200108/200109 风控改为账号级受限冷却（200109 基准 3 小时、200108 基准 12 小时，连续命中翻倍封顶 24 小时，成功清零），不再因单个账号命中就整渠道永久熔断 · Raccoon risk-control hits now trigger per-account cooldowns (3h base for 200109, 12h for 200108, doubling up to 24h, cleared on success) instead of permanently tripping the whole channel
+- 仅当渠道全部启用账号在 10 分钟内都被风控受限时，自动暂停渠道 1 小时并可到期自动恢复 · The channel is auto-paused for an hour only when every enabled account was restricted within 10 minutes, and resumes automatically
+- 商汤客户端身份补稳定 `client_device_id` 与 `X-RACCOON-*` 会话头 · Raccoon requests now carry a stable `client_device_id` and `X-RACCOON-*` session headers
+- 管理台账号行显示风控受限时间，渠道横幅显示自动暂停与到期恢复提示 · The admin console shows restriction expiry per account and auto-pause banners per channel
+- 流转大屏不再自我轮询，只接受管理台单向推送，并移除示例数据占位文案 · The flow wall no longer polls itself; the admin console pushes data and placeholder text is gone
+- 可配置项新增 `raccoonMaxConcurrency` / `raccoonQueueTimeoutMs` / `raccoonModelRateLimitMs`（均有 `CBG_*` 环境变量） · New settings `raccoonMaxConcurrency`, `raccoonQueueTimeoutMs` and `raccoonModelRateLimitMs` (each with a `CBG_*` environment variable)
+
+### Fixed / 修复
+
+- 商汤本地 Agent 指纹对齐官方 Electron/Box-Agent（`X-Client-*` 头），补齐 OpenAI SDK 默认头与流式 `stream_options.include_usage` · Raccoon fingerprint aligned with the official desktop agent, missing OpenAI SDK headers and streaming `stream_options.include_usage` added
+- 列表模型接口取号后未释放槽位导致泄漏 · Listing models no longer leaks an account slot
 # Changelog
 
 本项目的重要变更记录在此。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
