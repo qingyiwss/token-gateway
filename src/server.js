@@ -9,6 +9,7 @@ import http from 'node:http'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
 
 import { keyEquals } from './config.js'
 import { UpstreamError } from './upstream.js'
@@ -26,6 +27,10 @@ import { isComboModel, comboNameOf, planComboAttempts, validateCombo } from './c
 import { normalizeCombo } from './combo-store.js'
 import { getProvider, hasProvider, listProviders } from './providers/registry.js'
 import { classifyHighRisk, notifyWebhook } from './breaker.js'
+import { parseQueuedError, queuedDelayMs, QUEUE_BUSINESS_CODE, QUEUE_MAX_DELAY_MS } from './providers/raccoon.js'
+
+/** 019：排队耗尽时 429 Retry-After 的缺省秒数（上游未给 retry-after 时用）。 */
+const QUEUE_DEFAULT_RETRY_AFTER_MS = 1_000
 import {
   fetchBuddyCheckinStatus, claimBuddyCheckin,
   signInRaccoon, fetchRaccoonClaimStatus, prepareRaccoonClaim, claimRaccoonPoints, billItems,
@@ -59,46 +64,75 @@ export function todaySpendFromBills(body, day, now = Date.now()) {
   return Math.round(spend * 100) / 100
 }
 
+/** 账单查询的同步预算：超过就让 /accounts 先返回（billsPending），查询在后台继续。 */
+const RACCOON_BILLS_BUDGET_MS = 4_000
+/** 账单请求本身的超时：后台查询可以慢一点，但不该无限挂着。 */
+const RACCOON_BILLS_TIMEOUT_MS = 8_000
+/** settleWithin 的未完成标记（null 是合法的「值为空」）。 */
+const PENDING = Symbol('pending')
+
+/**
+ * 最多等 budgetMs：已完成的取结果，未完成的标记为 PENDING（调用方继续在后台跑）。
+ */
+export async function settleWithin(promises, budgetMs) {
+  const states = promises.map(() => ({ done: false, value: undefined }))
+  const settled = promises.map((promise, index) => promise.then(
+    value => { states[index] = { done: true, value } },
+    () => { states[index] = { done: true, value: undefined } },
+  ))
+  let timer = null
+  const timeout = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, budgetMs)) })
+  try {
+    await Promise.race([Promise.all(settled), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+  return states.map(state => (state.done ? state.value : PENDING))
+}
 /**
  * 单个商汤账号的今日账单消耗，带缓存与在途去重；失败不抛，管理台仍能显示本地 usage。
+ *
+ * defer=true 时调用方只拿到「已完成的」（未完成返回 PENDING），
+ * 查询本身继续在后台跑，下一次请求就能命中缓存。
  */
-async function raccoonTodaySpend(account, day, now) {
+async function raccoonTodaySpend(account, day, now, { defer = false } = {}) {
   const cached = raccoonSpendCache.get(account.id)
   if (cached && cached.day === day && now - cached.at < (cached.error ? RACCOON_SPEND_ERROR_TTL_MS : RACCOON_SPEND_TTL_MS)) {
     return cached.value ?? 0
   }
-  if (raccoonSpendInflight.has(account.id)) return raccoonSpendInflight.get(account.id)
-  const pending = (async () => {
-    const credential = account.credential
-    const provider = getProvider('raccoon')
-    const headers = {
-      ...provider.headerBuilder(credential),
-      Authorization: `Bearer ${credential.access_token}`,
-      Accept: 'application/json',
-    }
-    if (credential.user_id) headers['X-User-Id'] = credential.user_id
-    try {
-      const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
-        headers,
-        signal: AbortSignal.timeout(8000),
-      })
-      const body = response.ok ? await response.json() : null
-      const value = response.ok && body?.code === 0 ? todaySpendFromBills(body, day, now) : 0
-      raccoonSpendCache.set(account.id, { at: now, day, value, error: false })
-      return value
-    } catch {
-      raccoonSpendCache.set(account.id, { at: now, day, value: 0, error: true })
-      return 0
-    }
-  })()
-  raccoonSpendInflight.set(account.id, pending)
-  try {
-    return await pending
-  } finally {
-    raccoonSpendInflight.delete(account.id)
+  let pending = raccoonSpendInflight.get(account.id)
+  if (pending === undefined) {
+    pending = fetchBillSpend(account, day, now)
+    raccoonSpendInflight.set(account.id, pending)
+    pending.finally(() => raccoonSpendInflight.delete(account.id)).catch(() => {})
   }
+  if (!defer) return pending
+  return settleWithin([pending], 0).then(([value]) => value)
 }
 
+async function fetchBillSpend(account, day, now) {
+  const credential = account.credential
+  const provider = getProvider('raccoon')
+  const headers = {
+    ...provider.headerBuilder(credential),
+    Authorization: `Bearer ${credential.access_token}`,
+    Accept: 'application/json',
+  }
+  if (credential.user_id) headers['X-User-Id'] = credential.user_id
+  try {
+    const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
+      headers,
+      signal: AbortSignal.timeout(RACCOON_BILLS_TIMEOUT_MS),
+    })
+    const body = response.ok ? await response.json() : null
+    const value = response.ok && body?.code === 0 ? todaySpendFromBills(body, day, now) : 0
+    raccoonSpendCache.set(account.id, { at: now, day, value, error: false })
+    return value
+  } catch {
+    raccoonSpendCache.set(account.id, { at: now, day, value: 0, error: true })
+    return 0
+  }
+}
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /** 登录会话有效期：5 分钟没完成就作废，避免 state 被无限期持有。 */
@@ -118,6 +152,10 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
+  // 签到状态查询很慢（逐账号串行 + 间隔），但结果在几分钟内不会变：
+  // 缓存 30 秒，并发请求合并成一次；force=1 绕过缓存。
+  const CLAIM_STATUS_TTL_MS = 30_000
+  const claimStatusCache = { at: 0, value: null, pending: null }
 
   const server = http.createServer((req, res) => {
     void route(req, res).catch(error => {
@@ -240,7 +278,8 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     // ── 管理台页面 ───────────────────────────────────────────
     if (routePath === '/admin' || routePath === '/') {
       const html = await fs.readFile(path.join(HERE, 'ui.html'), 'utf8')
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      // 页面本身随部署变化：每次都向服务器确认（no-cache），但允许 304 省流量。
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' })
       res.end(html)
       return
     }
@@ -258,7 +297,19 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       }
       try {
         const asset = await fs.readFile(path.join(HERE, 'vendor', name))
-        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+        // 文件名不带 hash，按内容算 ETag：内容没变就 304，变了浏览器立刻拿到新版本。
+        const etag = `"${createHash('sha1').update(asset).digest('hex').slice(0, 16)}"`
+        const headers = {
+          'content-type': 'text/javascript; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+          etag,
+        }
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, headers)
+          res.end()
+          return
+        }
+        res.writeHead(200, headers)
         res.end(asset)
       } catch {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
@@ -382,9 +433,19 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       // 所以先在本渠道内把号试完：b1 限流时应该试 b2、b3，而不是换渠道。
       const provider = getProvider(step.provider)
       const tried = new Set()
+      const comboQueueTimeoutMs = Number(settings.raccoonQueueTimeoutMs) > 0 ? Number(settings.raccoonQueueTimeoutMs) : 30_000
+      let comboQueuedRetries = 0
+      let comboQueuedWaitedMs = 0
+      let comboWaitBeforeNext = 0
+      let comboQueuedExhausted = false
 
       for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
         if (signal?.aborted) break
+        if (comboWaitBeforeNext > 0) {
+          if (signal?.aborted) break
+          await sleepAbortable(comboWaitBeforeNext, signal)
+          comboWaitBeforeNext = 0
+        }
 
         const pickOpts = { signal }
         const picked = await pool.pick(step.model, tried, step.provider, pickOpts)
@@ -427,7 +488,13 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
               callKind: 'combo',
             },
           })
-          const outcome = await relay(response, res, wantsStream, step.model)
+          const outcome = await relay(response, res, wantsStream, step.model, {
+            startedAt,
+            ...(step.provider === 'raccoon' ? {
+              firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
+              chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
+            } : {}),
+          })
           await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
 
           log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
@@ -445,6 +512,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
             quotaModel: outcome.quotaModel ?? null,
             quotaPercent: outcome.quotaPercent ?? null,
             quotaResetAt: outcome.quotaResetAt ?? null,
+            ttftMs: outcome.ttftMs ?? null,
           })
           pool.release(picked.account.id)
           return
@@ -464,6 +532,21 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
             await maybePauseChannelForBurst(step.provider, error).catch(() => null)
           }
 
+          if (error?.kind === 'queued') {
+            const waitMs = Math.max(0, Math.min(Number(error.retryAfterMs) || 0, QUEUE_MAX_DELAY_MS))
+            if (comboQueuedRetries < 3 && comboQueuedWaitedMs + waitMs <= comboQueueTimeoutMs && signal?.aborted !== true) {
+              comboQueuedRetries += 1
+              comboQueuedWaitedMs += waitMs
+              comboWaitBeforeNext = waitMs
+              tried.delete(picked.account.id)
+              attempt -= 1
+              log(`[combo] ${name} 上游排队，等待 ${waitMs}ms 后重试（第 ${comboQueuedRetries} 次）`)
+              continue
+            }
+            comboQueuedExhausted = true
+            break
+          }
+
           if (error?.kind === 'rate_limited') {
             let resetAtMs = error.resetAtMs
             if (error?.modelRateLimited === true) {
@@ -479,6 +562,26 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           if (error?.retryable === false) break
           // 否则继续试本渠道的下一个号
         }
+      }
+
+      if (comboQueuedExhausted) {
+        track({ ok: false, status: 429, errorKind: 'queued', model })
+        const retryAfterSec = Math.max(1, Math.ceil((Number(lastError?.retryAfterMs) || QUEUE_DEFAULT_RETRY_AFTER_MS) / 1000))
+        if (!res.headersSent) {
+          res.writeHead(429, {
+            'content-type': 'application/json; charset=utf-8',
+            'retry-after': String(retryAfterSec),
+            ...corsHeaders(),
+          })
+        }
+        res.end(JSON.stringify({
+          error: {
+            message: `组合 ${name} 上游繁忙排队中，请 ${retryAfterSec} 秒后重试`,
+            type: 'rate_limit_error',
+            code: 'rate_limited',
+          },
+        }))
+        return
       }
 
       if (signal?.aborted) break
@@ -547,6 +650,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           quotaModel: fields.quotaModel ?? null,
           quotaPercent: fields.quotaPercent ?? null,
           quotaResetAt: fields.quotaResetAt ?? null,
+          ttftMs: fields.ttftMs ?? null,
         })
         maybePrune(usageDb, DEFAULT_MAX_ROWS)
       } catch (error) {
@@ -658,7 +762,18 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     )]
 
     let capacityTimedOut = false
+    // 019：排队（10605/isQueued）等待重试：最多 3 次，不占 maxRetries，总等待受 raccoonQueueTimeoutMs 限制。
+    const queueTimeoutMs = Number(settings.raccoonQueueTimeoutMs) > 0 ? Number(settings.raccoonQueueTimeoutMs) : 30_000
+    let queuedRetries = 0
+    let queuedWaitedMs = 0
+    let queuedExhausted = false
+    let waitBeforeNextAttempt = 0
     for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
+      if (waitBeforeNextAttempt > 0) {
+        if (signal?.aborted) break
+        await sleepAbortable(waitBeforeNextAttempt, signal)
+        waitBeforeNextAttempt = 0
+      }
       // ⚠️ 必须用 pickForModel 而不是 pick。
       //
       // pick(model, tried) 是全局混排，会让商汤的模型落到 CodeBuddy 账号上
@@ -703,7 +818,13 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
         // 502，下游据此重试 → 再烧一次额度；而且 relay 从未执行，上游响应体
         // 既不消费也不取消，连接悬空。
-        const outcome = await relay(response, res, wantsStream, model)
+        const outcome = await relay(response, res, wantsStream, model, {
+          startedAt,
+          ...(accountProviderId === 'raccoon' ? {
+            firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
+            chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
+          } : {}),
+        })
         await pool
           .reportSuccess(picked.account.id, model)
           .catch(error => log(`[chat] 记成功失败（不影响本次响应）：${error?.message ?? error}`))
@@ -721,6 +842,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           quotaModel: outcome.quotaModel ?? null,
           quotaPercent: outcome.quotaPercent ?? null,
           quotaResetAt: outcome.quotaResetAt ?? null,
+          ttftMs: outcome.ttftMs ?? null,
         })
         return
       } catch (error) {
@@ -782,6 +904,23 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           return
         }
 
+        // 019：排队不算失败，释放账号等待一会儿再试（不占 maxRetries）。
+        if (error?.kind === 'queued') {
+          const waitMs = Math.max(0, Math.min(Number(error.retryAfterMs) || 0, QUEUE_MAX_DELAY_MS))
+          if (queuedRetries < 3 && queuedWaitedMs + waitMs <= queueTimeoutMs && signal?.aborted !== true) {
+            queuedRetries += 1
+            queuedWaitedMs += waitMs
+            waitBeforeNextAttempt = waitMs
+            tried.delete(picked.account.id)
+            attempt -= 1
+            log(`[chat] 上游排队，等待 ${waitMs}ms 后重试（第 ${queuedRetries} 次）`)
+            continue
+          }
+          queuedExhausted = true
+          lastError = error
+          break
+        }
+
         // 不能只认一种。统一看 retryable 这个契约字段。
         if (error?.retryable !== true) break
         if (error.kind === 'rate_limited') {
@@ -809,6 +948,26 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     if (capacityTimedOut) {
       track({ ok: false, status: 429, errorKind: 'rate_limited' })
       capacityLimited(res, settings, model)
+      return
+    }
+
+    if (queuedExhausted) {
+      track({ ok: false, status: 429, errorKind: 'queued' })
+      const retryAfterSec = Math.max(1, Math.ceil((Number(lastError?.retryAfterMs) || QUEUE_DEFAULT_RETRY_AFTER_MS) / 1000))
+      if (!res.headersSent) {
+        res.writeHead(429, {
+          'content-type': 'application/json; charset=utf-8',
+          'retry-after': String(retryAfterSec),
+          ...corsHeaders(),
+        })
+      }
+      res.end(JSON.stringify({
+        error: {
+          message: `模型 ${model} 上游繁忙排队中，请 ${retryAfterSec} 秒后重试`,
+          type: 'rate_limit_error',
+          code: 'rate_limited',
+        },
+      }))
       return
     }
 
@@ -893,32 +1052,86 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
    * 非流式：把 SSE 累积成一个 chat.completion 对象再回，
    * 顺带把 `reasoning_content` 折进 message，避免思考内容丢失。
    */
-  async function relay(response, res, wantsStream, model) {
+  async function relay(response, res, wantsStream, model, opts = {}) {
+    const firstTokenTimeoutMs = Number(opts.firstTokenTimeoutMs) > 0 ? Number(opts.firstTokenTimeoutMs) : 0
+    const chunkTimeoutMs = Number(opts.chunkTimeoutMs) > 0 ? Number(opts.chunkTimeoutMs) : 0
+    const startedAt = Number.isFinite(opts.startedAt) ? opts.startedAt : Date.now()
+    const readChunk = async (reader, ms, code) => {
+      if (!(ms > 0)) return reader.read()
+      let timer = null
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const error = new Error(code === 'first_token_timeout' ? '上游首字超时' : '上游流式分块空闲超时')
+              error.code = code
+              reject(error)
+            }, ms)
+          }),
+        ])
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
+    }
     if (wantsStream) {
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache',
-        connection: 'keep-alive',
-        ...corsHeaders(),
-      })
+      let headersWritten = false
+      let abortedBeforeHeaders = false
+      const ensureHeaders = () => {
+        if (headersWritten || res.headersSent) return
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+          ...corsHeaders(),
+        })
+        headersWritten = true
+      }
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let sawDone = false
       let failed = null
+      let ttftMs = null
+      let first = true
       // 流式是逐块透传，但用量统计仍要拿到——边转边从帧里摘 usage。
       // 上游在最后一帧给 usage（含 credit），提早返回就统计不到。
       let frameBuffer = ''
       const captured = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, credit: 0 }
       try {
         for (;;) {
-          const { done, value } = await reader.read()
+          let chunkResult
+          const timeoutCode = first ? 'first_token_timeout' : 'chunk_timeout'
+          const timeoutMs = first ? firstTokenTimeoutMs : chunkTimeoutMs
+          try {
+            chunkResult = await readChunk(reader, timeoutMs, timeoutCode)
+          } catch (readError) {
+            if (readError?.code === 'first_token_timeout' || readError?.code === 'chunk_timeout') {
+              failed = { message: readError.message, code: readError.code }
+              await reader.cancel().catch(() => {})
+              break
+            }
+            throw readError
+          }
+          const { done, value } = chunkResult
           if (done) break
           const text = decoder.decode(value, { stream: true })
+          if (ttftMs === null && text.length > 0) ttftMs = Math.max(0, Math.round(Date.now() - startedAt))
+          if (first) {
+            first = false
+            // 019：首帧若是排队帧，此时还未写响应头，抛给上层换号/等待重试。
+            const queued = queuedErrorFrom(text.replace(/^data:\s*/gm, ''), 429)
+            if (queued !== null) {
+              abortedBeforeHeaders = true
+              await reader.cancel().catch(() => {})
+              throw queued
+            }
+          }
           if (text.includes('[DONE]')) sawDone = true
           // 上游可能把错误塞进 200 的正文里（灰度改协议、模板拦截都可能）。
           // 帧内错误必须让下游看见，不能当成正常内容流过去。
           const inband = detectInbandError(text)
           if (inband !== null && failed === null) failed = inband
+          ensureHeaders()
 
           // 摘 usage（不改变转发的字节）
           frameBuffer += text
@@ -939,13 +1152,16 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           if (!res.writableEnded) res.write(text)
         }
       } catch (error) {
-        failed = failed ?? { message: String(error?.message ?? error), code: 'stream_interrupted' }
+        if (abortedBeforeHeaders) throw error
+        const isTimeout = error?.code === 'first_token_timeout' || error?.code === 'chunk_timeout' || failed !== null && (failed.code === 'first_token_timeout' || failed.code === 'chunk_timeout')
+        if (!isTimeout) failed = failed ?? { message: String(error?.message ?? error), code: 'stream_interrupted' }
         throw error
       } finally {
         // ⚠️ 流被中途掐断时**不许**补 `[DONE]`。
         // 旧实现无条件补，于是「上游挂了、内容只出了一半」在下游看起来是一次
         // 完整成功的回复 —— 对 agent 来说半截代码比报错危险得多。
-        if (!res.writableEnded) {
+        if (!abortedBeforeHeaders && !res.writableEnded) {
+          ensureHeaders()
           if (failed !== null && !sawDone) {
             // 明确告知失败，而不是伪造正常结束。
             res.write(`data: ${JSON.stringify({ error: { message: failed.message, code: failed.code ?? 'stream_error', type: 'upstream_error' } })}\n\n`)
@@ -955,10 +1171,13 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           res.end()
         }
       }
+      const timedOut = failed !== null && (failed.code === 'first_token_timeout' || failed.code === 'chunk_timeout')
+      const ok = failed === null || sawDone
       return {
-        ok: failed === null || sawDone,
+        ok,
         ...captured,
-        errorKind: failed === null || sawDone ? null : 'stream_interrupted',
+        ttftMs,
+        errorKind: ok ? null : (timedOut ? failed.code : 'stream_interrupted'),
       }
     }
 
@@ -972,10 +1191,28 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     let finishReason = null
     const toolCalls = new Map()
 
-    for (;;) {
-      const { done, value } = await reader.read()
+    let ttftMs = null
+    let first = true
+    try {
+      for (;;) {
+      const timeoutCode = first ? 'first_token_timeout' : 'chunk_timeout'
+      const timeoutMs = first ? firstTokenTimeoutMs : chunkTimeoutMs
+      let chunkResult
+      try {
+        chunkResult = await readChunk(reader, timeoutMs, timeoutCode)
+      } catch (readError) {
+        if (readError?.code === 'first_token_timeout' || readError?.code === 'chunk_timeout') {
+          await reader.cancel().catch(() => {})
+          throw new UpstreamError(readError.message, { status: 502, kind: readError.code, retryable: false })
+        }
+        throw readError
+      }
+      const { done, value } = chunkResult
       if (done) break
-      buffer += decoder.decode(value, { stream: true })
+      const text = decoder.decode(value, { stream: true })
+      if (ttftMs === null && text.length > 0) ttftMs = Math.max(0, Math.round(Date.now() - startedAt))
+      first = false
+      buffer += text
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? ''
       for (const line of lines) {
@@ -992,13 +1229,17 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         // 帧内错误：上游可能用 200 回一个 `{code:6004,...}` 或 `{error:{...}}`，
         // 直接折叠会变成一个「finish_reason: stop 的空回复」——静默错误最难查。
         const inband = inbandOfObject(chunk)
-        if (inband !== null) throw new UpstreamError(inband.message, {
-          status: 429,
-          code: inband.code,
-          kind: inband.code === 6004 ? 'rate_limited' : 'server',
-          retryable: true,
-          resetAtMs: inband.resetAtMs ?? Date.now() + 3600_000,
-        })
+        if (inband !== null) {
+          const queued = inband.code === QUEUE_BUSINESS_CODE ? queuedErrorFrom(chunk, 429) : null
+          if (queued !== null) throw queued
+          throw new UpstreamError(inband.message, {
+            status: 429,
+            code: inband.code,
+            kind: inband.code === 6004 ? 'rate_limited' : 'server',
+            retryable: true,
+            resetAtMs: inband.resetAtMs ?? Date.now() + 3600_000,
+          })
+        }
         const choice = chunk.choices?.[0]
         if (choice === undefined) continue
         const delta = choice.delta ?? {}
@@ -1018,6 +1259,9 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           finishReason = choice.finish_reason
         }
       }
+      }
+    } catch (error) {
+      throw error
     }
 
     const message = { role: 'assistant', content }
@@ -1040,10 +1284,108 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
     const captured = { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, credit: 0 }
     if (usage !== null) absorbUsage(captured, usage)
-    return { ok: true, ...captured }
+    return { ok: true, ...captured, ttftMs }
   }
 
   // ── 管理接口 ───────────────────────────────────────────────
+
+  /**
+   * 逐个账号查签到状态。
+   *
+   * 与续期、领取一样**串行**并留间隔：这是只读查询，但仍是对上游账号发请求，
+   * 瞬时并发容易踩风控。结果由 /claims/status 做 30 秒缓存，不会因为管理台刷新反复打。
+   */
+  async function collectClaimStatus() {
+    const state = await store.read()
+    const results = []
+
+    for (const account of state.accounts) {
+      if (account.enabled === false) continue
+      const providerId = String(account.provider ?? 'buddy')
+      if (!hasProvider(providerId)) continue
+
+      const provider = getProvider(providerId)
+
+      // 商汤：读 setting_info 的 daily_point_claim，只报告状态不尝试领取。
+      // 领取要过阿里云 TRACELESS 验证码，无头环境会被拒，只能人工在浏览器完成。
+      if (providerId === 'raccoon') {
+        try {
+          const status = await fetchRaccoonClaimStatus(account.credential)
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: true,
+            manualOnly: true,
+            ok: status.claimable !== null,
+            claimable: status.claimable === true,
+            points: status.points ?? 0,
+            claimedPoints: status.claimedPoints ?? 0,
+            ...(status.reason === undefined ? {} : { reason: status.reason }),
+            note: '领取需在浏览器中手动完成（上游有验证码）',
+          })
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: providerId,
+            supported: true,
+            manualOnly: true,
+            ok: false,
+            claimable: null,
+            reason: String(error?.message ?? error).slice(0, 120),
+          })
+        }
+        await new Promise(resolve => setTimeout(resolve, 300))
+        continue
+      }
+
+      if (providerId !== 'buddy') {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          supported: false,
+          reason: '该渠道暂不支持自动签到',
+        })
+        continue
+      }
+
+      try {
+        const status = await fetchBuddyCheckinStatus(account.credential, provider)
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          supported: true,
+          ...(status === null
+            ? { ok: false, reason: '查询失败' }
+            : {
+              ok: true,
+              claimable: status.active && !status.todayCheckedIn,
+              todayCheckedIn: status.todayCheckedIn,
+              dailyCredit: status.dailyCredit,
+              streakDays: status.streakDays,
+              totalCredits: status.totalCredits,
+              activityName: status.activityName,
+              endTime: status.endTime,
+            }),
+        })
+      } catch (error) {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          supported: true,
+          ok: false,
+          reason: String(error?.message ?? error).slice(0, 150),
+        })
+      }
+      await new Promise(resolve => setTimeout(resolve, 300))
+    }
+
+    return { results }
+  }
 
   async function handleAdmin(req, res, sub, url) {
     const method = req.method ?? 'GET'
@@ -1058,22 +1400,29 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       const raw = (await store.read()).accounts
       const balances = await pool.balances(raw.filter(a => a.enabled !== false))
       // 只有商汤的 SSE usage 不带 credit；这里按需向权威账单取今日真实扣分。
+      // 账单是第三方接口，慢到秒级，不能挡住首屏：有缓存先用缓存，没有就在预算内
+      // 等一次（默认 4 秒），仍不回来就返回 billsPending，让查询在后台继续，
+      // 前端稍后再拉一次即可拿到结果。
       const billSpendById = new Map()
       const needsBills = raw.filter(account => {
         if (account.provider !== 'raccoon' || account.enabled === false) return false
         const spend = today.byAccount.get(todayAccountKey('raccoon', account.nickname))
         return !spend || spend.credit === 0
       })
-      await Promise.all(needsBills.map(async account => {
-        billSpendById.set(account.id, await raccoonTodaySpend(account, today.day, Date.now()))
-      }))
+      const settings = await config.load().catch(() => ({}))
+      const billJobs = needsBills.map(account => raccoonTodaySpend(account, today.day, Date.now(), { defer: true }))
+      const settled = await settleWithin(billJobs, settings.raccoonBillsBudgetMs ?? RACCOON_BILLS_BUDGET_MS)
+      settled.forEach((value, index) => {
+        if (value !== null && value !== undefined && value !== PENDING) billSpendById.set(needsBills[index].id, value)
+      })
       const enriched = accounts.map(account => {
         const spend = today.byAccount.get(todayAccountKey(account.provider, account.nickname)) ?? null
         const balance = balances.get(account.id) ?? null
         const credit = spend?.credit || 0
         // 本地已上报 credit 时不覆盖；只给 0 的商汤账号用账单扣分兜底。
-        const todayCredit = credit === 0 && account.provider === 'raccoon'
-          ? billSpendById.get(account.id) ?? 0
+        const billSpend = billSpendById.get(account.id)
+        const todayCredit = credit === 0 && account.provider === 'raccoon' && billSpend !== undefined
+          ? billSpend
           : credit
         return {
           ...account,
@@ -1091,7 +1440,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           },
         }
       })
-      json(res, 200, { accounts: enriched, today: today.day })
+      json(res, 200, { accounts: enriched, today: today.day, billsPending: settled.some(value => value === PENDING) })
       return
     }
 
@@ -1439,95 +1788,21 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     // 与续期一样：**串行**处理，账号之间留间隔。
     // 签到是写操作，瞬时并发容易触发风控。
     if (sub === '/claims/status' && method === 'GET') {
-      const state = await store.read()
-      const results = []
-
-      for (const account of state.accounts) {
-        if (account.enabled === false) continue
-        const providerId = String(account.provider ?? 'buddy')
-        if (!hasProvider(providerId)) continue
-
-        const provider = getProvider(providerId)
-
-        // 商汤：读 setting_info 的 daily_point_claim，只报告状态不尝试领取。
-        // 领取要过阿里云 TRACELESS 验证码，无头环境会被拒，只能人工在浏览器完成。
-        if (providerId === 'raccoon') {
-          try {
-            const status = await fetchRaccoonClaimStatus(account.credential)
-            results.push({
-              id: account.id,
-              nickname: account.nickname,
-              provider: providerId,
-              supported: true,
-              manualOnly: true,
-              ok: status.claimable !== null,
-              claimable: status.claimable === true,
-              points: status.points ?? 0,
-              claimedPoints: status.claimedPoints ?? 0,
-              ...(status.reason === undefined ? {} : { reason: status.reason }),
-              note: '领取需在浏览器中手动完成（上游有验证码）',
-            })
-          } catch (error) {
-            results.push({
-              id: account.id,
-              nickname: account.nickname,
-              provider: providerId,
-              supported: true,
-              manualOnly: true,
-              ok: false,
-              claimable: null,
-              reason: String(error?.message ?? error).slice(0, 120),
-            })
-          }
-          await new Promise(resolve => setTimeout(resolve, 300))
-          continue
-        }
-
-        if (providerId !== 'buddy') {
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            supported: false,
-            reason: '该渠道暂不支持自动签到',
-          })
-          continue
-        }
-
-        try {
-          const status = await fetchBuddyCheckinStatus(account.credential, provider)
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            supported: true,
-            ...(status === null
-              ? { ok: false, reason: '查询失败' }
-              : {
-                ok: true,
-                claimable: status.active && !status.todayCheckedIn,
-                todayCheckedIn: status.todayCheckedIn,
-                dailyCredit: status.dailyCredit,
-                streakDays: status.streakDays,
-                totalCredits: status.totalCredits,
-                activityName: status.activityName,
-                endTime: status.endTime,
-              }),
-          })
-        } catch (error) {
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            supported: true,
-            ok: false,
-            reason: String(error?.message ?? error).slice(0, 150),
-          })
-        }
-        await new Promise(resolve => setTimeout(resolve, 300))
+      const force = url.searchParams.get('force') === '1'
+      const cached = claimStatusCache
+      if (!force && Date.now() - cached.at < CLAIM_STATUS_TTL_MS && (cached.value !== null || cached.pending !== null)) {
+        // 缓存或上一次仍在查：都不再多打一轮上游
+        json(res, 200, cached.value ?? await cached.pending)
+        return
       }
-
-      json(res, 200, { results })
+      const pendingClaim = collectClaimStatus()
+      cached.pending = pendingClaim
+      const payload = await pendingClaim.finally(() => {
+        if (cached.pending === pendingClaim) cached.pending = null
+      })
+      cached.at = Date.now()
+      cached.value = payload
+      json(res, 200, payload)
       return
     }
 
@@ -2312,14 +2587,17 @@ function abortSignalOf(req, res) {
  * 把上游的 usage 对象累加进统计桶。
  *
  * 上游字段名不完全统一：`prompt_tokens` / `completion_tokens` 是 OpenAI 口径，
- * 缓存命中叫 `prompt_cache_hit_tokens`，计费叫 `credit`。
+ * 缓存命中在 `prompt_tokens_details.cached_tokens`（商汤等 OpenAI 兼容上游），
+ * 顶层 `prompt_cache_hit_tokens` 是 buddy 形状；计费叫 `credit`。
  * 用累加而非覆盖 —— 流式的 usage 可能分帧到达。
  */
-function absorbUsage(bucket, usage) {
+export function absorbUsage(bucket, usage) {
   if (usage === null || typeof usage !== 'object') return
   bucket.promptTokens += Number(usage.prompt_tokens ?? 0) || 0
   bucket.completionTokens += Number(usage.completion_tokens ?? 0) || 0
-  bucket.cacheHitTokens += Number(usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0) || 0
+  // OpenAI 兼容上游（含商汤）把缓存命中放在 prompt_tokens_details.cached_tokens；
+  // 顶层 prompt_cache_hit_tokens / cached_tokens 是 buddy 与旧实现的形状，保留兜底。
+  bucket.cacheHitTokens += Number(usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0) || 0
   bucket.credit += Number(usage.credit ?? 0) || 0
 
   // 上游的额度快照：只有免费模型会下发非 null 的 quota，付费模型是 null。
@@ -2336,6 +2614,36 @@ function absorbUsage(bucket, usage) {
       bucket.quotaResetAt = resetAt > 1e12 ? resetAt : resetAt * 1000
     }
   }
+}
+
+/** 019：可被 AbortSignal 中断的等待。 */
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (!(ms > 0)) { resolve(); return }
+    let timer = null
+    const done = () => {
+      if (timer !== null) clearTimeout(timer)
+      signal?.removeEventListener?.('abort', done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    signal?.addEventListener?.('abort', done, { once: true })
+  })
+}
+
+/** 019：把 in-band/JSON 错误体里的排队信息转成可重试的 queued 错误。 */
+function queuedErrorFrom(value, status) {
+  const parsed = parseQueuedError(value)
+  if (parsed === null) return null
+  const error = new UpstreamError('上游排队中', {
+    status: status ?? 429,
+    code: QUEUE_BUSINESS_CODE,
+    kind: 'queued',
+    retryable: true,
+  })
+  error.queued = true
+  error.retryAfterMs = queuedDelayMs(parsed)
+  return error
 }
 
 /** 从一坨 SSE 文本里找 in-band 错误帧。 */

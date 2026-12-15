@@ -2360,7 +2360,7 @@ planJob(); syncCols(); buildJobDom(); buildStrands(); uploadModel();
 ST.jobT0 = 0;
 enterPhase();
 for (var w = 0; w < 4; w++) heartbeat();
-setTxt($("clock"), hms()); var clockTimer = setInterval(function () { if (!host.hidden) setTxt($("clock"), hms()); }, 1000);
+setTxt($("clock"), hms()); clockTimer = setInterval(function () { if (!host.hidden) setTxt($("clock"), hms()); }, 1000);
 (opts.cleanups || []).push(function () { clearInterval(clockTimer); });
 syncButtons();
 var roT = 0;
@@ -2443,10 +2443,11 @@ api.__jump = function (phase) {
 api.__next = function () { nextJob(); };
 api.__ff = function (sec) { for (var t = 0; t < sec; t += 0.05) { now += 0.05; updateState(0.05); computeSpiders(now); updateMachines(0.05, now); stepDrops(0.05); codeStep(0.05); } };
 api.__st = function () { var m = curModel(); return { job: job().id, live: ST.evv ? liveProgress() : null, phase: PHASES[ST.ph], t: ST.t, pts: m.n, idx: m.ni, ground: GROUND.n, mesh: MO.map(function (o) { return o.V.length / 3; }).join(","), prog: ST.prog.slice(), heads: HEADS.map(function (h) { return [+h.p[0].toFixed(2), +h.w.toFixed(2), +h.p[2].toFixed(2)]; }) }; };
-var stopped = false, rafId = 0;
+var stopped = false, rafId = 0, clockTimer = 0;
 function safeFrame(ts) { if (stopped) return; frame(ts); rafId = requestAnimationFrame(safeFrame); }
-api.__gwStop = function () { if (stopped) return; stopped = true; if (rafId) cancelAnimationFrame(rafId); (opts.cleanups || []).forEach(function (fn) { try { fn(); } catch (e) {} }); };
+api.__gwStop = function () { if (stopped) return; stopped = true; if (rafId) cancelAnimationFrame(rafId); if (clockTimer) { clearInterval(clockTimer); clockTimer = 0; } (opts.cleanups || []).forEach(function (fn) { try { fn(); } catch (e) {} }); if (gl) { try { var lose = gl.getExtension("WEBGL_lose_context"); if (lose) lose.loseContext(); } catch (e) {} gl = null; } };
 rafId = requestAnimationFrame(safeFrame);
+/* 时钟每秒独立更新：`host.hidden` 时挂起，但不再临时 new 一个 setInterval 且不留句柄 */
 return api;
 }
 function gwTrunc(v, n) { var s = gwText(v, ''); return s.length > n ? s.slice(0, n) + '…' : s; }

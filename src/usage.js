@@ -155,6 +155,11 @@ export function openUsageDb(file) {
     migrateToV3(db)
   }
 
+  // v4：记录首字延迟（TTFT）。旧数据无法回填，保持 NULL。
+  if (current < 4) {
+    migrateToV4(db)
+  }
+
   return db
 }
 
@@ -193,6 +198,25 @@ function migrateToV3(db) {
   } catch (error) {
     try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
     throw new Error(`用量库升级到 v3 失败（已回滚）：${error?.message ?? error}`)
+  }
+}
+
+/** v3 → v4：加 ttft_ms，可空，旧记录不回填。 */
+function migrateToV4(db) {
+  const hasColumn = (table, column) => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some(row => String(row.name) === column)
+  }
+  db.exec('BEGIN')
+  try {
+    if (!hasColumn('usage', 'ttft_ms')) {
+      db.exec('ALTER TABLE usage ADD COLUMN ttft_ms INTEGER')
+    }
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    throw new Error(`用量库升级到 v4 失败（已回滚）：${error?.message ?? error}`)
   }
 }
 
@@ -313,6 +337,7 @@ export function recordUsage(db, row) {
     quotaModel = null,
     quotaPercent = null,
     quotaResetAt = null,
+    ttftMs = null,
   } = row
 
   const day = shanghaiDay(new Date(ts))
@@ -322,8 +347,8 @@ export function recordUsage(db, row) {
       INSERT INTO usage
         (ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
          prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-         quota_model, quota_percent, quota_reset_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         quota_model, quota_percent, quota_reset_at, ttft_ms)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       ts, String(rid), String(tenantId), String(client), String(provider),
       String(model), String(account),
@@ -334,6 +359,7 @@ export function recordUsage(db, row) {
       quotaModel === null ? null : String(quotaModel),
       quotaPercent === null || quotaPercent === undefined ? null : Math.round(Number(quotaPercent)),
       quotaResetAt === null || quotaResetAt === undefined ? null : Number(quotaResetAt),
+      ttftMs === null || ttftMs === undefined ? null : Math.max(0, Math.round(Number(ttftMs))),
     )
 
     // 计入配额的量。
@@ -502,7 +528,18 @@ export function latencyPercentiles(db, filter = {}) {
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
 
   const count = Number(db.prepare(`SELECT COUNT(*) n FROM usage ${whereSql}`).get(...params)?.n ?? 0)
-  if (count === 0) return { count: 0, p50: null, p95: null, p99: null }
+  // TTFT：只统计已记录 ttft_ms 的行（旧数据为 NULL）。
+  const ttftWhereSql = whereSql === '' ? 'WHERE ttft_ms IS NOT NULL' : `${whereSql} AND ttft_ms IS NOT NULL`
+  const ttftCount = Number(db.prepare(`SELECT COUNT(*) n FROM usage ${ttftWhereSql}`).get(...params)?.n ?? 0)
+  const ttftAt = fraction => {
+    const offset = Math.min(ttftCount - 1, Math.floor(ttftCount * fraction))
+    return Number(db.prepare(`SELECT ttft_ms FROM usage ${ttftWhereSql} ORDER BY ttft_ms LIMIT 1 OFFSET ?`)
+      .get(...params, offset)?.ttft_ms ?? 0)
+  }
+  const ttft = ttftCount === 0
+    ? { count: 0, p50: null, p95: null, p99: null }
+    : { count: ttftCount, p50: ttftAt(0.5), p95: ttftAt(0.95), p99: ttftAt(0.99) }
+  if (count === 0) return { count: 0, p50: null, p95: null, p99: null, ttft }
 
   const at = fraction => {
     const offset = Math.min(count - 1, Math.floor(count * fraction))
@@ -510,7 +547,7 @@ export function latencyPercentiles(db, filter = {}) {
       .get(...params, offset)?.ms ?? 0)
   }
 
-  return { count, p50: at(0.5), p95: at(0.95), p99: at(0.99) }
+  return { count, p50: at(0.5), p95: at(0.95), p99: at(0.99), ttft }
 }
 
 /** 最近明细，按 ts 倒序。用 id 游标分页（ts 可能重复）。 */
@@ -529,7 +566,7 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
   const rows = db.prepare(`
     SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
            prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-           quota_model, quota_percent, quota_reset_at
+           quota_model, quota_percent, quota_reset_at, ttft_ms
     FROM usage ${whereSql} ORDER BY id DESC LIMIT ?
   `)
     .all(...params, Math.min(Math.max(Number(limit) || 50, 1), 500))
@@ -555,6 +592,7 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
     quotaModel: row.quota_model === null || row.quota_model === undefined ? null : String(row.quota_model),
     quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
     quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
+    ttftMs: row.ttft_ms === null || row.ttft_ms === undefined ? null : Number(row.ttft_ms),
   }))
 }
 

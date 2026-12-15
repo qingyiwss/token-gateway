@@ -601,7 +601,8 @@
 
               <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
                 <b>一句话</b>：每个请求先确定渠道（由模型决定），再在该渠道的账号里
-                按 <b>余额 → 在途数 → 最久未用</b> 三级排序取第一个。失败就换下一个号。
+                排除停用 / 重登冷却 / 模型限流 / 风控受限冷却 / 熔断渠道，再按 <b>余额 → 在途数 → 最久未用</b>
+                三级排序取第一个（商汤单号最多同时 2 个在途请求，满了排队最多 30 秒）。失败就换下一个号。
               </div>
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一步 · 确定渠道</h4>
@@ -630,11 +631,16 @@
               <p style="margin:0 0 6px">以下账号<b>直接排除</b>，不参与本次选号：</p>
               <ul style="margin:0 0 10px;padding-left:18px">
                 <li>已停用的（<span class="tag off">停用</span>）</li>
-                <li>需重新登录的、处于重新登录冷却期的</li>
-                <li>所属渠道被熔断的（渠道级风控触发后整体停用，需手动恢复）</li>
+                <li>需重新登录的、处于重新登录冷却期（30 分钟）的</li>
+                <li>所属渠道被熔断的（人工熔断需手动恢复；全部账号 10 分钟内陆续受限时自动暂停 1 小时，到期自动恢复）</li>
                 <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
+                <li>处于<b>风控受限冷却</b>的（上游返回 200108/200109 后按账号冷却，首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，到期前半开只放 1 个探测请求）</li>
+                <li>商汤账号同时在途达到并发上限（默认 2）的——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
                 <li>本次请求已经试过的</li>
               </ul>
+              <p style="margin:0 0 10px">
+                不在候选里的商汤账号若只是并发已满，会进入排队而不是直接失败；所有候选都不可用时才返回错误。
+              </p>
               <p style="margin:0 0 10px">
                 剩下里再分两组：凭据在 <code>10 分钟</code> 内会过期的排到后面。
                 有好号时不用快过期的，全快过期时才用。
@@ -685,7 +691,13 @@
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">限流 / 额度用完</td>
-                  <td style="padding:4px 8px">给这个<b>账号 × 模型</b>打限流标记，<b>换下一个号</b>立即重试</td>
+                  <td style="padding:4px 8px">给这个<b>账号 × 模型</b>打限流标记（商汤 429 <code>user_model_rate_limited</code> 冷却默认 25 分钟），<b>换下一个号</b>立即重试</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">上游排队<br>
+                    <span class="muted" style="font-size:11.5px">业务码 10605 / isQueued</span>
+                  </td>
+                  <td style="padding:4px 8px">不算失败：释放账号，等待后重试（最多 3 次，单次等待上限 10 秒，受排队超时约束）</td>
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">鉴权失败</td>
@@ -700,14 +712,21 @@
                   <td style="padding:4px 8px"><b>不换号</b>，直接把错误返回——换号也是同样结果</td>
                 </tr>
                 <tr>
+                  <td style="padding:4px 8px 4px 0">风控受限<br>
+                    <span class="muted" style="font-size:11.5px">200108 / 200109</span>
+                  </td>
+                  <td style="padding:4px 8px"><b>账号级冷却</b>并换下一个号（不熔断整条渠道）；全部启用账号 10 分钟内都受限时，自动暂停该渠道 1 小时，到期自动恢复</td>
+                </tr>
+                <tr>
                   <td style="padding:4px 8px 4px 0">高危错误<br>
-                    <span class="muted" style="font-size:11.5px">如账号被封</span>
+                    <span class="muted" style="font-size:11.5px">如渠道级风控</span>
                   </td>
                   <td style="padding:4px 8px">整个<b>渠道</b>熔断，所有账号停用，<b>需手动恢复</b></td>
                 </tr>
               </table>
               <p style="margin:0 0 8px">
-                最多重试 <code>3</code> 次。全部账号都失败时返回错误，不会偷偷换一个模型。
+                最多重试 <code>3</code> 次（排队等待重试单独计数，最多 3 次，不占这 3 次）。
+                全部账号都失败时返回错误，不会偷偷换一个模型。
               </p>
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">几个容易误解的点</h4>
@@ -728,6 +747,14 @@
                 <li>
                   <b>「今日消耗」不等于是这个号烧的。</b>它统计的是这个账号今天的消耗，
                   与选号顺序无关，只看历史。
+                </li>
+                <li>
+                  <b>商汤不计 credit，消耗看账单。</b>商汤的 SSE usage 不带 credit，
+                  管理台今日消耗来自上游账单（默认 60 秒缓存；首屏超 4 秒先显示列表并后台补查）。
+                </li>
+                <li>
+                  <b>商汤推理强度。</b>推理档位通过 <code>reasoning_effort</code> 映射为
+                  <code>extra_body.thinking</code> 下发（off/none 关闭，low/medium/high 开启），上游是否稳定生效取决于上游。
                 </li>
               </ul>
 
@@ -956,7 +983,8 @@
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三层 · 失败后怎么退</h4>
               <p style="margin:0 0 8px">
                 <b>先在本渠道内换号</b>：这个号失败就试同渠道的下一个号，直到试完或用满重试次数（默认 3 次）。
-                这样模型保持不变。
+                这样模型保持不变。遇到商汤 200108/200109 风控受限时只冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时），
+                继续换号；上游排队（10605）则等待重试，不算失败。
               </p>
               <p style="margin:0 0 8px">
                 本渠道的号都不可用或都失败，<b>才切到下一个渠道</b>。此时<b>模型会变</b>——成员指向不同模型时尤其要注意。
@@ -1219,6 +1247,16 @@ const $ = id => document.getElementById(id)
 // 用 hash 记录当前视图，刷新后停在原处。
 const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access']
 
+// 各视图切入时的后台刷新（不 await、不阻塞切换动画）。
+const VIEW_REFRESH = {
+  accounts: () => { void loadAccounts().catch(() => {}); void refreshClaimStatus() },
+  models: () => void loadModels(),
+  tenants: () => void loadTenants(),
+  combos: () => void loadCombos(),
+  usage: () => void loadUsage(),
+  access: () => void loadChannels(),
+}
+
 function showView(name, { focus = false } = {}) {
   const target = VIEWS.includes(name) ? name : 'flow'
   document.body.classList.toggle('view-flow', target === 'flow')
@@ -1239,6 +1277,8 @@ function showView(name, { focus = false } = {}) {
     syncFlowWall()
   }
   if (target === 'flow' && state.adminKey) startFlowPolling()
+  // 切到某个视图时后台补一次该页数据：登录后是并发拉的，但停留期间别的操作可能让数据过期
+  if (state.adminKey && VIEW_REFRESH[target]) VIEW_REFRESH[target]()
   document.querySelectorAll('#nav button[data-view]').forEach(btn => {
     if (btn.dataset.view === target) btn.setAttribute('aria-current', 'page')
     else btn.removeAttribute('aria-current')
@@ -1270,7 +1310,7 @@ function paintNavCounts() {
 
 const state = {
   adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [],
-  pollTimer: null, serviceEnabled: true, flowWall: null,
+  pollTimer: null, billsTimer: null, serviceEnabled: true, flowWall: null,
   flow: {
     summary: null, groupsByModel: [],
     cursor: 0, latestId: 0, status: 'online', successStreak: 0,
@@ -1304,11 +1344,19 @@ async function api(path, options = {}) {
 }
 
 // ── 鉴权 ──────────────────────────────────────────────
+/**
+ * 登录并加载管理台。
+ *
+ * 首屏要并发：各页面的数据之间没有依赖（渠道先到只影响分组标题），
+ * 串行 await 会把这些接口的往返时间加在一起——线上这一点就是 8 秒。
+ * 这里只把「鉴权是否通过」当作门槛（先单发 /channels），其余全部并行，
+ * 谁先回来谁先渲染。
+ */
 async function enter(key) {
   state.adminKey = key
   try {
+    // 第一发兼作鉴权探针：密钥不对时只错这一个，不会把六个页面都刷成报错
     await loadChannels()
-    await loadAccounts()
     localStorage.setItem('cbg.adminKey', key)
     // 新布局用 hidden 属性而非 display，语义更清晰（读屏也能感知）
     $('authGate').hidden = true
@@ -1317,22 +1365,40 @@ async function enter(key) {
     showView((location.hash || '').replace('#', '') || 'flow')
     syncFlowWall()
     render()
-    await loadModels()
-    await loadTenants()
-    await loadCombos()
-    await loadUsage()
-    await loadSchedule()
-    await loadNotifySettings()
-    void refreshClaimStatus()
-    paintNavCounts()
-    // 渠道卡片是静态的，进后台时渲染一次即可
     renderProviderCards()
+    void loadAllPages()
   } catch (error) {
     if (state.flowWall) { state.flowWall.destroy(); state.flowWall = null }
     document.body.classList.remove('view-flow')
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
   }
+}
+
+/**
+ * 并发拉取所有页面数据。
+ *
+ * 不 await 调用方：登录入口只负责把界面放出来，数据各自到位后自己渲染。
+ * 失败只在各自的面板里显示，不影响其它页面（loadAccounts 例外：见 renderAccounts）。
+ */
+function loadAllPages() {
+  const tasks = [
+    loadAccounts(),
+    loadModels(),
+    loadTenants(),
+    loadCombos(),
+    loadUsage(),
+    loadSchedule(),
+    loadNotifySettings(),
+    refreshClaimStatus(),
+    loadServiceState(),
+  ]
+  return Promise.allSettled(tasks)
+}
+
+/** 刷新账号与模型（两者都跟账号池的变化有关），并行且不阻塞调用方。 */
+function refreshAccountsAndModels() {
+  return Promise.allSettled([loadAccounts(), loadModels()])
 }
 
 /** 显式退出：清除本地凭证并停止所有轮询，避免退出后仍读到受保护数据。 */
@@ -1470,7 +1536,7 @@ async function refreshAllAccounts() {
     const result = await api('/accounts/refresh-all', { method: 'POST' })
     showResultModal('全局续期结果', result.results || [], (r) =>
       r.ok ? `已续期` : (r.reason || '失败'))
-    await loadAccounts()
+    void refreshAccountsAndModels()
   } catch (error) {
     toast('续期失败：' + error.message, 'bad')
   } finally {
@@ -1491,7 +1557,7 @@ async function fillNicknames() {
       toast('没有需要回填的账号', 'ok')
     } else {
       showResultModal('回填昵称结果', list, (r) => r.ok ? `→ ${r.nickname}` : (r.reason || '失败'))
-      await loadAccounts()
+      void loadAccounts().catch(() => {})
     }
   } catch (error) {
     toast('回填失败：' + error.message, 'bad')
@@ -1625,6 +1691,51 @@ function paintNextRun(nextRunAt, enabled) {
  * 每条记录展开成"每个账号一行"——只看"成功 3 个"不够，
  * 用户要知道具体哪个号在什么状态。
  */
+/** 北京时间自然日键（YYYY-MM-DD），用于把签到记录按「今天 / 更早」分组。 */
+function shanghaiDayKey(ms) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(ms))
+  const pick = type => parts.find(part => part.type === type)?.value ?? ''
+  return `${pick('year')}-${pick('month')}-${pick('day')}`
+}
+
+/** 单条签到记录。 */
+function renderScheduleEntry(entry) {
+  const when = new Date(entry.at).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  const triggerLabel = entry.trigger === 'scheduled' ? '定时' : '手动'
+  const rows = (entry.results || []).map(r => {
+    const detail = describeClaimResult(r)
+    return `<div class="sched-row">
+      <span class="mono" style="font-size:11.5px">${escapeHtml(String(r.provider ?? ''))}</span>
+      <span>${escapeHtml(String(r.nickname || r.id || ''))}</span>
+      <span class="tag ${detail.tone}">${escapeHtml(detail.text)}</span>
+    </div>`
+  }).join('')
+
+  return `<div class="sched-entry">
+    <div class="sched-head">
+      <span class="tag ${entry.ok ? 'ok' : 'bad'}">${entry.ok ? '成功' : '失败'}</span>
+      <span class="muted">${when} · ${triggerLabel}</span>
+      <span class="muted" style="margin-left:auto;font-size:11.5px">${entry.ms ?? 0}ms</span>
+    </div>
+    ${entry.error ? `<div class="tag bad" style="margin:4px 0">${escapeHtml(entry.error)}</div>` : ''}
+    ${rows}
+  </div>`
+}
+
+/**
+ * 执行记录：默认只展开今天的，更早的记录收在 details 里点开看。
+ */
 function renderScheduleHistory(history) {
   const host = $('schedHistory')
   if (history.length === 0) {
@@ -1632,34 +1743,27 @@ function renderScheduleHistory(history) {
     return
   }
 
-  host.innerHTML = history.map(entry => {
-    const when = new Date(entry.at).toLocaleString('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    })
-    const triggerLabel = entry.trigger === 'scheduled' ? '定时' : '手动'
-    const rows = (entry.results || []).map(r => {
-      const detail = describeClaimResult(r)
-      return `<div class="sched-row">
-        <span class="mono" style="font-size:11.5px">${escapeHtml(String(r.provider ?? ''))}</span>
-        <span>${escapeHtml(String(r.nickname || r.id || ''))}</span>
-        <span class="tag ${detail.tone}">${escapeHtml(detail.text)}</span>
-      </div>`
-    }).join('')
+  const todayKey = shanghaiDayKey(Date.now())
+  const today = []
+  const older = []
+  for (const entry of history) {
+    if (shanghaiDayKey(entry.at) === todayKey) today.push(entry)
+    else older.push(entry)
+  }
 
-    return `<div class="sched-entry">
-      <div class="sched-head">
-        <span class="tag ${entry.ok ? 'ok' : 'bad'}">${entry.ok ? '成功' : '失败'}</span>
-        <span class="muted">${when} · ${triggerLabel}</span>
-        <span class="muted" style="margin-left:auto;font-size:11.5px">${entry.ms ?? 0}ms</span>
-      </div>
-      ${entry.error ? `<div class="tag bad" style="margin:4px 0">${escapeHtml(entry.error)}</div>` : ''}
-      ${rows}
-    </div>`
-  }).join('')
+  const todayHtml = today.length === 0
+    ? '<div class="empty" style="padding:12px 0">今天还没有执行记录</div>'
+    : today.map(renderScheduleEntry).join('')
+  const olderHtml = older.length === 0
+    ? ''
+    : `<details class="guide" style="margin-top:12px">
+        <summary>更早的记录（${older.length} 条，点开查看）</summary>
+        <div class="guide-body">
+          ${older.map(renderScheduleEntry).join('')}
+        </div>
+      </details>`
+
+  host.innerHTML = todayHtml + olderHtml
 }
 
 /** 把一条签到结果翻译成可读文本 + 色调。 */
@@ -1785,8 +1889,8 @@ async function raccoonClaim() {
         toast(`部分查询失败：${parts.join('，')}`, 'bad')
       }
 
-      await loadAccounts()
-      await refreshClaimStatus()
+      void refreshAccountsAndModels()
+      void refreshClaimStatus()
     } catch (error) {
       toast('核实失败：' + error.message, 'bad')
     } finally {
@@ -1825,9 +1929,7 @@ async function runScheduleNow() {
     const entry = await api('/schedule/run', { method: 'POST' })
     const claimed = (entry.results || []).filter(r => r.kind === 'claimed')
     toast(claimed.length > 0 ? `完成：${claimed.length} 个账号有动作` : '完成，无新增积分', 'ok')
-    await loadSchedule()
-    await loadAccounts()
-    void refreshClaimStatus()
+    void Promise.allSettled([loadSchedule(), loadAccounts(), refreshClaimStatus({ force: true })])
   } catch (error) {
     toast('执行失败：' + error.message, 'bad')
   } finally {
@@ -1899,7 +2001,8 @@ async function dailyClaim() {
 
     if (result.claimedCount > 0) {
       toast(`已领取 ${result.totalCredit} credit`, 'ok')
-      await loadAccounts()   // 余额变了，刷新列表
+      // 余额变了，后台刷新列表
+      void refreshAccountsAndModels()
     } else {
       toast('没有领到新的 credit', 'ok')
     }
@@ -1947,9 +2050,9 @@ function showResultModal(title, results, describe) {
  *
  * 与 loadAccounts 分开：状态查询要打上游，不该拖慢账号列表渲染。
  */
-async function refreshClaimStatus() {
+async function refreshClaimStatus({ force = false } = {}) {
   try {
-    const payload = await api('/claims/status')
+    const payload = await api('/claims/status' + (force ? '?force=1' : ''))
     paintClaimWarning(payload.results || [])
   } catch {
     // 查不到就藏起来，不因为状态查询失败而报错
@@ -1958,11 +2061,38 @@ async function refreshClaimStatus() {
   }
 }
 
+/**
+ * 拉账号列表。
+ *
+ * 商汤的今日消耗要查上游账单，服务端在同步预算内拿不到就先返回 billsPending，
+ * 让列表先出来。这里拿到 pending 时安排一次后台重拉——用户通常还在看这一屏，
+ * 几秒后账单结果会自己补上，不用手动刷新。
+ */
 async function loadAccounts() {
-  const payload = await api('/accounts')
+  let payload
+  try {
+    payload = await api('/accounts')
+  } catch (error) {
+    state.accounts = []
+    $('accounts').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+    $('kpi').innerHTML = ''
+    throw error
+  }
   state.accounts = payload.accounts || []
   renderAccounts()
   renderKpi()
+  paintNavCounts()
+  if (payload.billsPending === true) scheduleBillsRecheck()
+}
+
+/** 服务端账单还在查：几秒后重拉一次（同一时刻只排一次）。 */
+function scheduleBillsRecheck() {
+  if (state.billsTimer) return
+  state.billsTimer = setTimeout(() => {
+    state.billsTimer = null
+    if (!state.adminKey) return
+    void loadAccounts().catch(() => {})
+  }, 5000)
 }
 
 function renderKpi() {
@@ -2168,8 +2298,7 @@ async function clearChannelTrip(channelId, button) {
   try {
     await api(`/channels/${encodeURIComponent(channelId)}/clear`, { method: 'POST' })
     toast('已解除熔断', 'ok')
-    await loadChannels()
-    await loadAccounts()
+    void Promise.allSettled([loadChannels(), loadAccounts()])
   } catch (error) {
     toast('解除失败：' + error.message, 'bad')
     button.disabled = false
@@ -2198,7 +2327,7 @@ async function handleAccountAction(action, id, enabled, button) {
       await api(`/accounts/${id}`, { method: 'DELETE' })
       toast('已删除', 'ok')
     }
-    await loadAccounts()
+    void loadAccounts().catch(() => {})
   } catch (error) {
     toast(error.message, 'bad')
   }
@@ -2463,8 +2592,7 @@ function startPolling(stateId, ttlMs, providerId, intervalMs) {
         stopPolling()
         paintLoginStage('done')
         toast('账号已添加：' + (result.account?.nickname || ''), 'ok')
-        await loadAccounts()
-        await loadModels()
+        void refreshAccountsAndModels()
       }
     } catch (error) {
       // 404/410 表示会话过期，其余是网络抖动——都继续等
@@ -2516,8 +2644,8 @@ $('btnStop').onclick = async () => {
 }
 
 $('btnRefresh').onclick = async () => {
-  await loadAccounts()
-  await loadModels()
+  // 刷新按钮只负责发起：各面板数据回来自己更新，按钮立刻恢复可点
+  await refreshAccountsAndModels()
   toast('已刷新')
 }
 
@@ -2605,6 +2733,7 @@ async function loadTenants() {
     const payload = await api('/tenants')
     state.tenants = payload.tenants || []
     renderTenants()
+    paintNavCounts()
   } catch (error) {
     $('tenants').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
   }
@@ -2703,7 +2832,7 @@ async function handleTenantAction(action, id, enabled) {
       await api(`/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' })
       toast('已删除', 'ok')
     }
-    await loadTenants()
+    void loadTenants()
   } catch (error) {
     toast(error.message, 'bad')
   }
@@ -2739,7 +2868,7 @@ $('btnNewTenant').onclick = async () => {
       method: 'POST',
       body: JSON.stringify({ id: id.trim(), name }),
     })
-    await loadTenants()
+    void loadTenants()
     showKeyOnce(result.tenant.id, result.key)
   } catch (error) {
     toast(error.message, 'bad')
@@ -2841,7 +2970,7 @@ function showQuotaForm(tenant) {
       })
       m.close()
       toast('配额已更新', 'ok')
-      await loadTenants()
+      void loadTenants()
     } catch (error) {
       toast(error.message, 'bad')
     }
@@ -2964,7 +3093,7 @@ async function showModelPicker(tenant) {
       })
       m.close()
       toast(total === 0 ? '已设为不限模型' : `已允许 ${total} 个模型`, 'ok')
-      await loadTenants()
+      void loadTenants()
     } catch (error) {
       toast('保存失败：' + error.message, 'bad')
     }
@@ -2979,6 +3108,7 @@ async function loadCombos() {
     state.providers = payload.providers || []
     renderCombos()
     refreshAccessExamples()
+    paintNavCounts()
   } catch (error) {
     $('combos').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
   }
@@ -3041,7 +3171,7 @@ async function handleComboAction(action, name) {
     try {
       await api(`/combos/${encodeURIComponent(name)}`, { method: 'DELETE' })
       toast('已删除', 'ok')
-      await loadCombos()
+      void loadCombos()
     } catch (error) {
       toast(error.message, 'bad')
     }
@@ -3194,7 +3324,7 @@ function showComboForm(existing) {
       else await api('/combos', { method: 'POST', body: JSON.stringify(payload) })
       m.close()
       toast('已保存', 'ok')
-      await loadCombos()
+      void loadCombos()
     } catch (error) {
       toast(error.message, 'bad')
     }
@@ -3239,18 +3369,14 @@ async function loadUsage() {
   if (range.from) params.set('from', String(range.from))
   params.set('groupBy', $('usageGroup').value)
 
-  try {
-    const data = await api(`/usage?${params}`)
-    renderUsage(data)
-  } catch (error) {
-    $('usageGroups').innerHTML = `<div class="empty">查询失败：${escapeHtml(error.message)}</div>`
-    return
-  }
-
-  try {
-    const recent = await api('/usage/recent?limit=20')
-    renderRecent(recent.rows || [])
-  } catch { /* 明细失败不影响汇总 */ }
+  // 汇总与明细互不依赖：并行发，各自到达各自渲染。
+  const [summaryResult, recentResult] = await Promise.allSettled([
+    api(`/usage?${params}`),
+    api('/usage/recent?limit=20'),
+  ])
+  if (summaryResult.status === 'fulfilled') renderUsage(summaryResult.value)
+  else $('usageGroups').innerHTML = `<div class="empty">查询失败：${escapeHtml(summaryResult.reason?.message ?? summaryResult.reason)}</div>`
+  if (recentResult.status === 'fulfilled') renderRecent(recentResult.value.rows || [])
 }
 
 function renderUsage(data) {

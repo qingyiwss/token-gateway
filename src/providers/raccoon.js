@@ -362,6 +362,82 @@ export function isRaccoonModelRateLimited(bodyText) {
   return fields.some(value => typeof value === 'string' && MODEL_RATE_LIMIT_PATTERN.test(value))
 }
 
+/** 019：上游排队（模型繁忙）错误识别。业务码 10605 或带 isQueued/serviceAvailable 的节点。 */
+export const QUEUE_BUSINESS_CODE = 10605
+export const QUEUE_MAX_DELAY_MS = 10_000
+export const QUEUE_DEFAULT_DELAY_MS = 1_000
+
+function finiteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * 从错误体（JSON 或字符串）里找排队信息。
+ * 返回 null 表示不是排队错误。形状参考 channel-pack 的 parseQueueError：
+ * 遍历 data/result/message/body 节点，找含 isQueued/serviceAvailable 的节点，
+ * 要求命中业务码 10605 或节点带 isQueued 字段。
+ */
+export function parseQueuedError(body) {
+  let root = body
+  if (typeof body === 'string') {
+    try { root = JSON.parse(body) } catch { return null }
+  }
+  if (root === null || typeof root !== 'object') return null
+  const seen = new Set()
+  const nodes = []
+  const queue = [root]
+  while (queue.length > 0) {
+    const node = queue.shift()
+    if (node === null || typeof node !== 'object' || seen.has(node)) continue
+    seen.add(node)
+    nodes.push(node)
+    for (const key of ['data', 'result', 'message', 'body', 'error']) {
+      const value = node[key]
+      if (value !== null && typeof value === 'object') queue.push(value)
+      else if (typeof value === 'string' && value.length > 0) {
+        try { queue.push(JSON.parse(value)) } catch { /* 非 JSON 文本 */ }
+      }
+    }
+  }
+  const startNode = nodes.find(node => node.isQueued !== undefined || node.serviceAvailable !== undefined)
+  const codeHit = nodes.some(node => Number(node.code) === QUEUE_BUSINESS_CODE)
+  if (startNode === undefined && !codeHit) return null
+  const retryNode = nodes.find(node => node.retry_after_ms !== undefined || node.retryAfterMs !== undefined || node.retryAfterSeconds !== undefined)
+  const out = { info: startNode ?? retryNode ?? { code: QUEUE_BUSINESS_CODE } }
+  if (codeHit) out.code = QUEUE_BUSINESS_CODE
+  return out
+}
+
+/** 从 parseQueuedError 结果算等待时长（毫秒），上限 QUEUE_MAX_DELAY_MS，缺省 QUEUE_DEFAULT_DELAY_MS。 */
+export function queuedDelayMs(parsed) {
+  const info = parsed?.info ?? parsed
+  if (info === null || typeof info !== 'object') return QUEUE_DEFAULT_DELAY_MS
+  const ms = finiteNumber(info.retry_after_ms) ?? finiteNumber(info.retryAfterMs)
+  const seconds = finiteNumber(info.retryAfterSeconds)
+  const raw = ms ?? (seconds === undefined ? undefined : seconds * 1000)
+  if (raw === undefined || raw < 0) return QUEUE_DEFAULT_DELAY_MS
+  return Math.min(Math.trunc(raw), QUEUE_MAX_DELAY_MS)
+}
+
+/**
+ * 019：reasoning_effort → extra_body.thinking 映射（商汤只认 extra_body.thinking 的 on/off）。
+ * off/none/disabled → disabled，其余（low/medium/high/minimal/enabled/on）→ enabled。
+ * 未提供 reasoning_effort 时原样返回，不下发 thinking；映射后移除顶层 reasoning_effort。
+ */
+export function mapRaccoonReasoning(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return body
+  const raw = typeof body.reasoning_effort === 'string' ? body.reasoning_effort.trim().toLowerCase() : ''
+  if (raw === '') return body
+  const type = raw === 'off' || raw === 'none' || raw === 'disabled' ? 'disabled' : 'enabled'
+  const next = { ...body }
+  delete next.reasoning_effort
+  const existing = next.extra_body !== null && typeof next.extra_body === 'object' && !Array.isArray(next.extra_body)
+    ? next.extra_body
+    : {}
+  next.extra_body = { ...existing, thinking: { ...(existing.thinking ?? {}), type } }
+  return next
+}
+
 export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODEL_RATE_LIMIT_MS } = {}) {
   const raw = String(bodyText ?? '').slice(0, 1000)
   let body = null
@@ -369,6 +445,17 @@ export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODE
 
   const code = Number(body?.code ?? body?.error?.code ?? 0)
   const message = String(body?.message ?? body?.error?.message ?? body?.details ?? bodyText ?? '').slice(0, 300)
+
+  // 019：排队（10605 / isQueued）优先识别，属于可等待重试的临时状态。
+  const queued = parseQueuedError(body ?? bodyText)
+  if (queued !== null) {
+    const error = new RaccoonError(message || '上游排队中', {
+      status, code: QUEUE_BUSINESS_CODE, kind: 'queued', retryable: true, rawBody: raw,
+    })
+    error.queued = true
+    error.retryAfterMs = queuedDelayMs(queued)
+    return error
+  }
 
   const quotaLike = code === 402
     || /积分不足|余额不足|insufficient[_\s]*(?:points|balance|credits)/i.test(message)
@@ -441,8 +528,9 @@ export async function raccoonChat(credential, body, { signal, timeoutMs = REQUES
     : AbortSignal.timeout(timeoutMs)
 
   // 官方 Box-Agent 流式请求会带 include_usage，网关此前只强制了 stream:true。
+  const mappedBody = mapRaccoonReasoning(body)
   const upstreamBody = {
-    ...body,
+    ...mappedBody,
     stream: true,
     stream_options: { ...(body?.stream_options ?? {}), include_usage: true },
   }
@@ -462,7 +550,22 @@ export async function raccoonChat(credential, body, { signal, timeoutMs = REQUES
 
   if (!response.ok) {
     const text = await response.text().catch(() => '')
+    const queued = parseQueuedError(text)
+    if (queued !== null) throw classifyRaccoonError(response.status, text)
     throw classifyRaccoonError(response.status, text)
+  }
+  // 019：上游排队可能以 HTTP 200 + JSON（非 SSE）返回。读出来识别后再还原响应体。
+  const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
+  if (!contentType.includes('text/event-stream')) {
+    const text = await response.text().catch(() => '')
+    const queued = parseQueuedError(text)
+    if (queued !== null) {
+      const error = new RaccoonError('上游排队中', { status: response.status, code: QUEUE_BUSINESS_CODE, kind: 'queued', retryable: true, rawBody: text.slice(0, 1000) })
+      error.queued = true
+      error.retryAfterMs = queuedDelayMs(queued)
+      throw error
+    }
+    return new Response(text, { status: response.status, headers: response.headers })
   }
   return response
 }

@@ -48,6 +48,11 @@ export class Config {
       raccoonMaxConcurrency: numberOr(env.CBG_RACCOON_MAX_CONCURRENCY, stored?.raccoonMaxConcurrency, 2),
       raccoonQueueTimeoutMs: numberOr(env.CBG_RACCOON_QUEUE_TIMEOUT_MS, stored?.raccoonQueueTimeoutMs, 30_000),
       raccoonModelRateLimitMs: numberOr(env.CBG_RACCOON_MODEL_RATE_LIMIT_MS, stored?.raccoonModelRateLimitMs, 25 * 60 * 1000),
+      // 019：商汤流式空闲超时（毫秒，0 = 关闭）。首字超时管响应头后第一块，分块超时管相邻两块间隔。
+      raccoonFirstTokenTimeoutMs: numberOr(env.CBG_RACCOON_FIRST_TOKEN_TIMEOUT_MS, stored?.raccoonFirstTokenTimeoutMs, 120_000),
+      raccoonChunkTimeoutMs: numberOr(env.CBG_RACCOON_CHUNK_TIMEOUT_MS, stored?.raccoonChunkTimeoutMs, 120_000),
+      // 管理台 /accounts 等商汤账单的同步预算（020）：超时先返回列表，账单在后台继续查。
+      raccoonBillsBudgetMs: numberOr(env.CBG_RACCOON_BILLS_BUDGET_MS, stored?.raccoonBillsBudgetMs, 4_000),
     }
 
     let dirty = stored === null
