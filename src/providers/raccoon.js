@@ -47,44 +47,27 @@ import path from 'node:path'
 
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
 /**
- * 客户端身份。**全部来自真实抓包**（2026-12-10，mitmproxy 拦截官方客户端）。
+ * 客户端身份。2026-12-12 按当前官方本地 Agent（Box-Agent）的 OpenAI LLM 链路对齐。
  *
- * ## 怎么得到的
+ * 官方 Electron 宿主在 `boxAgentManager.js` 里构造 host_client_info：
+ * name 取 package.json 的 `name`，platform 映射为 `desktop-windows-x64`，
+ * version 加 `v` 前缀，channel 固定为 `official`；Box-Agent 的
+ * `ClientInfo.headers_for_url()` 再把 version 前缀去掉后发送。
+ * 这些值来自本机安装的实际客户端文件与 PYZ 字节码，不是猜的。
  *
- * 给客户端装 mitmproxy 根证书后抓到的埋点请求体里，客户端自己上报了它的 UA；
- * 请求头里则有完整的 X-Client-* 系列。这是权威值，不是推测。
- *
- * ## 实测值
- *
- * ```
- * X-Client-Platform: desktop-windows
- * X-Client-Version:  1.3.0          ← 注意：没有 v 前缀
- * X-Client-Name:     raccoon-work   ← 不是包名 @raccoonoffice-desktop
- * X-Client-Page:     local-agent
- * Origin:            raccoon-desktop://shell
- * User-Agent:        商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36
- * ```
- *
- * ## 之前哪三处是错的
- *
- * | 项 | 我原先写的 | 实测 |
- * |---|---|---|
- * | version | `v1.3.0` | `1.3.0`（无 v）|
- * | name | `@raccoonoffice-desktop` | `raccoon-work` |
- * | UA 内核 | `Chrome/126 Electron/31.2.1` | `Chrome/146 Electron/41.0.1` |
- *
- * 前两个来自读包名与读 app.getVersion 的**推断**，第三个是拿 Electron 依赖版本猜的
- * ——三处都错。这就是为什么必须抓包而不是读代码。
+ * 旧值 `raccoon-work` / `desktop-windows` / `local-agent` / 自定义 Origin /
+ * 中文产品 UA 来自更早的网页/埋点请求抓包，不是当前本地 Agent 的 LLM 身份；
+ * 混用两套特征会增加上游判定“非官方客户端”的风险。
  */
 export const RACCOON_CLIENT = {
-  name: 'raccoon-work',
-  platform: 'desktop-windows',
+  name: '@raccoon/office-desktop',
+  platform: 'desktop-windows-x64',
   version: '1.3.0',
-  page: 'local-agent',
+  channel: 'official',
+  osVersion: '10.0.26300',
   origin: 'raccoon-desktop://shell',
-  /** 实测 UA 里的内核版本 */
-  chrome: '146.0.7680.72',
-  electron: '41.0.1',
+  /** OpenAI Python SDK 默认 UA；官方 Box-Agent 没有再设置中文产品 UA。 */
+  userAgent: 'AsyncOpenAI/Python 2.8.0',
 }
 
 /**
@@ -111,7 +94,10 @@ export function resolveClientIdentity({ credential = null, env = process.env } =
     return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
   }
 
+  const name = readEnv('RACCOON_CLIENT_NAME') ?? RACCOON_CLIENT.name
   const platform = readEnv('RACCOON_CLIENT_PLATFORM') ?? RACCOON_CLIENT.platform
+  const channel = readEnv('RACCOON_CLIENT_CHANNEL') ?? RACCOON_CLIENT.channel
+  const osVersion = readEnv('RACCOON_CLIENT_OS_VERSION') ?? RACCOON_CLIENT.osVersion
   let version = readEnv('RACCOON_CLIENT_VERSION')
   let deviceId = readEnv('RACCOON_CLIENT_DEVICE_ID')
 
@@ -126,12 +112,36 @@ export function resolveClientIdentity({ credential = null, env = process.env } =
     deviceId ??= readDeviceId(userDataDir)
   }
 
+  // 本地文件、凭据、环境变量都没有时，由 user_id 稳定派生。
+  // 上游绑定字段限 64 字符；随机值会触发风控（Coding2API 实测）。
+  if (deviceId === undefined) {
+    const derived = deriveDeviceId(credential?.user_id)
+    if (derived !== '') deviceId = derived
+  }
+
   return {
+    name,
     platform,
     version: version ?? RACCOON_CLIENT.version,
+    channel,
+    osVersion,
     deviceId,
     userDataDir,
   }
+}
+
+/**
+ * 由用户标识稳定派生设备 ID（56 字符 ≤ 64）。
+ * 算法沿用 Coding2API：md5(seed) 前 16 位 + sha256(seed) 前 32 位组成 UUID 形态。
+ */
+export function deriveDeviceId(uid) {
+  const key = typeof uid === 'string' ? uid.trim() : ''
+  if (key === '') return ''
+  const seed = `raccoon-device:${key}`
+  const md5 = crypto.createHash('md5').update(seed).digest('hex').slice(0, 16)
+  const sha = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 32)
+  const formatted = `${sha.slice(0, 8)}-${sha.slice(8, 12)}-${sha.slice(12, 16)}-${sha.slice(16, 20)}-${sha.slice(20, 32)}`
+  return `dev${md5}-${formatted}`
 }
 
 /** 客户端 user-data 目录。按平台惯例找，找到即用。 */
@@ -201,25 +211,9 @@ function readInstalledVersion(userDataDir) {
   return undefined
 }
 
-export const RACCOON_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/${RACCOON_CLIENT.chrome} Electron/${RACCOON_CLIENT.electron} Safari/537.36`
-
-/**
- * UA 的**线上形态**。
- *
- * HTTP 头按规范只能是 ByteString（每个字符 0-255），而真实 UA 里含中文
- * 「商汤小浣熊」。官方客户端是 Electron，它把这个中文按 UTF-8 字节发出去；
- * 我们用 `fetch` 时必须做同样的转换，否则：
- *
- * ```
- * TypeError: Cannot convert argument to a ByteString because the character
- *            at index 81 has a value of 21830 which is greater than 255.
- * ```
- *
- * 转换方式：把整个 UA 按 UTF-8 编成字节，再按 latin1 读回成字符串。
- * 这样 fetch 写头时逐字节输出，接收端按 UTF-8 解回来就是「商汤小浣熊」，
- * 与客户端抓包里的字节完全一致。
- */
-export const RACCOON_USER_AGENT_WIRE = Buffer.from(RACCOON_USER_AGENT, 'utf8').toString('latin1')
+/** 兼容旧测试与配置展示：官方 Box-Agent 的 LLM 请求没有中文产品 UA。 */
+export const RACCOON_USER_AGENT = RACCOON_CLIENT.userAgent
+export const RACCOON_USER_AGENT_WIRE = RACCOON_CLIENT.userAgent
 
 const LLM_PREFIX = '/api/web/llm/v2'
 const QR_CREATE_PATH = '/api/iam/v1/auth/mp/qrcode'
@@ -245,92 +239,74 @@ export class RaccoonError extends Error {
     // 上游响应原文。上层用它做高危错误识别（风控文案、封停码），
     // 也用于在管理台展示「到底上游说了什么」。
     this.rawBody = rawBody
+    // 018：429 user_model_rate_limited（模型级限流），server 可据此套用配置的冷却时长。
+    this.modelRateLimited = false
   }
 }
 
-/** 带鉴权的请求头。 */
 /**
  * 带鉴权的请求头。
  *
- * 顺序与取值对齐官方客户端的拼装函数（见 RACCOON_CLIENT 的注释）。
- * 客户端的规则是「有值才发」而不是「总是发空串」——除了 X-Org-Code，
- * 那个对个人账号就是空串且总是发送。
+ * 2026-12-12 按官方本地 Agent（Box-Agent）的 OpenAI LLM 链路对齐；
+ * 不再混用早期网页/埋点抓包里的 raccoon-work、desktop-windows、
+ * local-agent 和中文产品 UA。
  */
-/**
- * 带鉴权的请求头。字段与取值对齐官方客户端实测：
- *
- * ```
- * Content-Type:       application/json
- * Authorization:      Bearer <token>
- * X-Client-Version:   1.3.0            （无 v 前缀）
- * X-Client-Name:      raccoon-work
- * X-Client-Platform:  desktop-windows
- * X-Client-Page:      local-agent
- * X-Org-Code:         （个人账号为空串，客户端总是发送）
- * Origin:             raccoon-desktop://shell
- * User-Agent:         商汤小浣熊/1.3.0 ...
- * ```
- *
- * ⚠️ Origin 是自定义协议 `raccoon-desktop://shell`，不是 https。
- * 这是 Electron 自定义 scheme 的典型特征，也是"我是官方客户端"最直接的证据。
- */
-/**
- * 带鉴权的请求头。
- *
- * 字段与官方客户端实测一致（mitmproxy 抓包），并参照 dsh-raccoon-connect
- * 的做法补了两点它验证过的东西：
- *
- * 1. `X-Raccoon-Language: zh` —— 影响上游返回的模型 description 语言。
- *    我此前漏了这个头。
- * 2. 身份头「有值才发」而不是发空串 —— 空 `X-Client-Device-ID` 与不发这个头
- *    在上游看来是两种不同的陈述。设备 ID 现在优先读客户端真实文件。
- *
- * ⚠️ 关于 `Origin: raccoon-desktop://shell`：保留发送。
- * 抓包确认客户端会发它；dsh-raccoon-connect 不发。两者我都验证过能通，
- * 但它不发 Origin 时配合的是它自己的一套头，混用两套反而更可疑。
- * 保持抓包实测的原样。
- */
-function authHeaders(credential, { stream = false } = {}) {
+function authHeaders(credential, { stream = false, llmContext = null } = {}) {
   const identity = resolveClientIdentity({ credential })
-
   const headers = {
     'Content-Type': 'application/json',
     Accept: stream ? 'text/event-stream' : 'application/json',
     Authorization: `Bearer ${credential.access_token}`,
+    // 个人账号仍保留空串；这是上游既有约定，不属于 Box-Agent 身份头。
     'X-Org-Code': credential.office_identity ?? '',
-    'X-Raccoon-Language': 'zh',
+    'X-Client-Name': identity.name,
     'X-Client-Platform': identity.platform,
     'X-Client-Version': identity.version,
-    'X-Client-Name': RACCOON_CLIENT.name,
-    'X-Client-Page': RACCOON_CLIENT.page,
-    Origin: RACCOON_CLIENT.origin,
-    'User-Agent': RACCOON_USER_AGENT_WIRE,
+    'X-Client-OS-Version': identity.osVersion,
+    'X-Client-Channel': identity.channel,
+    // AsyncOpenAI(default_headers) 自动补的标识头；官方 Box-Agent 没有覆盖它。
+    'User-Agent': RACCOON_CLIENT.userAgent,
+    'X-Stainless-Lang': 'python',
+    'X-Stainless-Package-Version': '2.8.0',
+    'X-Stainless-OS': 'Windows',
+    'X-Stainless-Arch': 'x64',
+    'X-Stainless-Runtime': 'CPython',
+    'X-Stainless-Runtime-Version': '3.12.6',
   }
 
-  // 有值才发——空串与"不发"在上游看来不同
-  if (identity.deviceId !== undefined) {
-    headers['X-Client-Device-ID'] = identity.deviceId
+  // 与 ClientInfo.headers_for_url() 一致：清理后非空才发送。
+  if (identity.deviceId !== undefined) headers['X-Client-Device-ID'] = identity.deviceId
+
+  // Box-Agent 的 SessionBoundLLM 才会带这四种会话头；签到、模型清单和
+  // 余额等普通接口不带。字段清空后就不发，不发送空串。
+  for (const [header, value] of [
+    ['X-RACCOON-Session-ID', llmContext?.sessionId],
+    ['X-RACCOON-Turn-ID', llmContext?.turnId],
+    ['X-RACCOON-Title', llmContext?.title],
+    ['X-RACCOON-Call-Kind', llmContext?.callKind],
+  ]) {
+    if (typeof value === 'string' && value.trim() !== '') headers[header] = value.trim()
   }
 
   return headers
 }
 
-
 /**
  * 无鉴权请求头（登录相关）。
  *
- * 实测必须带 Origin 与 Referer：上游对 iam 端点做来源校验，
- * 裸 curl 不带这两个头时部分接口直接 403。
+ * 这里保留早期实测的网页/桌面登录身份，不能套用 Box-Agent 的
+ * LLM 身份；两类端点的来源校验标准不同。
  */
 function anonHeaders() {
   return {
     Accept: 'application/json',
     'Content-Type': 'application/json',
-    'X-Client-Platform': RACCOON_CLIENT.platform,
-    'X-Client-Version': RACCOON_CLIENT.version,
-    'X-Client-Name': RACCOON_CLIENT.name,
-    'User-Agent': RACCOON_USER_AGENT_WIRE,
-    Origin: RACCOON_CLIENT.origin,
+    'X-Client-Name': 'raccoon-work',
+    'X-Client-Platform': 'desktop-windows',
+    'X-Client-Version': '1.3.0',
+    'X-Client-Page': 'local-agent',
+    Origin: 'raccoon-desktop://shell',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36',
   }
 }
 
@@ -357,13 +333,42 @@ async function postJson(path, body, headers, { signal } = {}) {
  * - 5xx → 服务端类，换号
  * - 其余 → 请求类，不换号
  */
-export function classifyRaccoonError(status, bodyText) {
+const RISK_CONTROL_CODES = new Set([200108, 200109])
+const RISK_CONTROL_PATTERN = /异常调用|非官方客户端/
+
+/** 模型级 429 冷却（018）：实测 5 并发可过、6 并发返回 429 user_model_rate_limited；中位 25 分钟、封顶 30 分钟。 */
+export const MODEL_RATE_LIMIT_MS = 25 * 60 * 1000
+const MODEL_RATE_LIMIT_PATTERN = /user_model_rate_limited/i
+
+/**
+ * 区分「模型级 429」（可换号，长冷却）与普通 429。
+ *
+ * 上游可能把标记放在 `error.code`、顶层 `code` 或 `message` 文案里；也有可能是
+ * OpenAI 兼容响应里的 `error.type = 'rate_limit_error'` 仅在文案中带该标记。
+ */
+export function isRaccoonModelRateLimited(bodyText) {
+  if (MODEL_RATE_LIMIT_PATTERN.test(String(bodyText ?? ''))) return true
+  let body = null
+  try { body = JSON.parse(bodyText) } catch { return false }
+  const fields = [
+    body?.code,
+    body?.error?.code,
+    body?.error?.type,
+    body?.type,
+    body?.details,
+    body?.message,
+    body?.error?.message,
+  ]
+  return fields.some(value => typeof value === 'string' && MODEL_RATE_LIMIT_PATTERN.test(value))
+}
+
+export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODEL_RATE_LIMIT_MS } = {}) {
   const raw = String(bodyText ?? '').slice(0, 1000)
   let body = null
   try { body = JSON.parse(bodyText) } catch { /* 非 JSON */ }
 
-  const code = Number(body?.code ?? 0)
-  const message = String(body?.message ?? body?.details ?? bodyText ?? '').slice(0, 300)
+  const code = Number(body?.code ?? body?.error?.code ?? 0)
+  const message = String(body?.message ?? body?.error?.message ?? body?.details ?? bodyText ?? '').slice(0, 300)
 
   const quotaLike = code === 402
     || /积分不足|余额不足|insufficient[_\s]*(?:points|balance|credits)/i.test(message)
@@ -378,6 +383,20 @@ export function classifyRaccoonError(status, bodyText) {
     })
   }
 
+  // 风控受限（200108 / 200109 或固定文案）：账号级临时限制，不是渠道级。
+  // 200109 基准 3h、200108 基准 12h（Coding2API 实测分布），倍数由 pool 维护。
+  if (RISK_CONTROL_CODES.has(code) || RISK_CONTROL_PATTERN.test(message)) {
+    const baseMs = code === 200108 ? 12 * 3600 * 1000 : 3 * 3600 * 1000
+    return new RaccoonError(message || '账号被风控限制', {
+      status,
+      code,
+      kind: 'restricted',
+      retryable: true,
+      resetAtMs: Date.now() + baseMs,
+      rawBody: raw,
+    })
+  }
+
   if (status === 401 || status === 403) {
     return new RaccoonError(message || `HTTP ${status}`, {
       status, code,
@@ -387,24 +406,17 @@ export function classifyRaccoonError(status, bodyText) {
     })
   }
 
-  // 风控封号。⚠️ 必须可重试（换号），否则整个渠道会因为一个号被封而全线报错。
-  //
-  // 实测文案：「检测到异常调用或非官方客户端访问，账号已临时限制使用，
-  // 限制将在几小时后自动解除」。code 200109。
-  //
-  // 这类错误的「重置时刻」是上游说了算（几小时），我们给一个偏保守的兜底，
-  // 让这个号在冷却期内不被选中。
-  const riskControlled = code === 200109 || /异常调用|非官方客户端/.test(message)
-  if (riskControlled) {
-    return new RaccoonError(message || '账号被风控限制', {
-      status,
-      code,
-      kind: 'rate_limited',
-      retryable: true,
-      // 上游没说具体多久，按 4 小时兜底：太短会反复撞墙，太长会误伤正常使用的号
-      resetAtMs: Date.now() + 4 * 3600 * 1000,
+  // 429 + user_model_rate_limited：模型级限流，冷却较长（默认 25 分钟），只影响账号×模型。
+  // 必须放在风控码/文案判断之后、普通 429 之前（018 D5）。
+  if (status === 429 && isRaccoonModelRateLimited(bodyText)) {
+    const cooldown = Number.isFinite(modelRateLimitMs) && modelRateLimitMs > 0 ? modelRateLimitMs : MODEL_RATE_LIMIT_MS
+    const error = new RaccoonError(message || 'user_model_rate_limited', {
+      status, code, kind: 'rate_limited', retryable: true,
+      resetAtMs: Date.now() + cooldown,
       rawBody: raw,
     })
+    error.modelRateLimited = true
+    return error
   }
 
   // 其它 429（普通频率限制）也可换号
@@ -423,17 +435,24 @@ export function classifyRaccoonError(status, bodyText) {
 }
 
 /** 发一次对话请求（OpenAI 兼容 SSE）。 */
-export async function raccoonChat(credential, body, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+export async function raccoonChat(credential, body, { signal, timeoutMs = REQUEST_TIMEOUT_MS, llmContext = null } = {}) {
   const controller = signal !== undefined && signal !== null
     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs)
+
+  // 官方 Box-Agent 流式请求会带 include_usage，网关此前只强制了 stream:true。
+  const upstreamBody = {
+    ...body,
+    stream: true,
+    stream_options: { ...(body?.stream_options ?? {}), include_usage: true },
+  }
 
   let response
   try {
     response = await fetch(`${RACCOON_API_BASE}${LLM_PREFIX}/chat/completions`, {
       method: 'POST',
-      headers: authHeaders(credential, { stream: true }),
-      body: JSON.stringify({ ...body, stream: true }),
+      headers: authHeaders(credential, { stream: true, llmContext }),
+      body: JSON.stringify(upstreamBody),
       signal: controller,
     })
   } catch (error) {
@@ -754,6 +773,12 @@ export async function raccoonPollLogin(code) {
     /* 昵称与 id 只是显示/去重用，查不到不该让登录失败 */
   }
 
+  // 登录成功后把稳定设备 ID 落盘，后续 reload 不再依赖本机文件/uid 兜底顺序。
+  if (typeof credential.client_device_id !== 'string' || credential.client_device_id === '') {
+    const deviceId = deriveDeviceId(credential.user_id)
+    if (deviceId !== '') credential.client_device_id = deviceId
+  }
+
   return credential
 }
 
@@ -893,8 +918,8 @@ export const raccoonProvider = {
 
   // 签到接口共用这套头构造——商汤对签到与对话的身份校验一致，
   // 缺 X-Client-* 会被判非官方客户端。
-  headerBuilder: (credential) => {
-    const { Authorization: _ignored, ...rest } = authHeaders(credential)
+  headerBuilder: (credential, options = {}) => {
+    const { Authorization: _ignored, ...rest } = authHeaders(credential, options)
     return rest
   },
 

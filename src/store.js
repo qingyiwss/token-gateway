@@ -150,6 +150,12 @@ export function toAccountEntry(credential, { nickname, enabled = true, provider 
     expiresAt: numberOrUndefined(credential?.expires_at),
     // 账号 × 模型 的限流记忆：{ [modelId]: resetAtMs }
     limits: {},
+    // 账号级风控受限（200108/200109）：到期自动恢复，重复命中翻倍封顶。
+    restrictedUntil: 0,
+    restrictedCount: 0,
+    restrictedErrorCode: null,
+    restrictedAt: 0,
+    restrictedReason: null,
     authFailures: 0,
     lastError: null,
     lastUsedAt: 0,

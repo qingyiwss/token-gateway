@@ -5,8 +5,8 @@
  */
 (function () {
 "use strict";
-const GW_WORKS_CSS = "\n/* Layout: 三栏作战大屏 —— 顶部正中是「总控卫星」，下方 8 台造型各异的织机（= 子 Agent）由牵引线挂在总控主环上，\n   向下吐出彩色光丝，汇入中部「织机光梁」的 7 个织位（织片 = 子任务），再由织位垂下的丝线在底部织造台上一针一针织出当前项目。\n   左栏机组阵列 + 执行代码，右栏织造项目 / 事件流 / 交付记录。左上标题、右上按钮与前几款同一套写法。\n   机械与织造台是原生 WebGL（不依赖 three.js），光丝画在 2D 画布上。深空单一深色。 */\n:host{\n  color-scheme:dark;\n  --bg:#04060a; --panel:rgba(8,11,17,.82); --card:rgba(5,8,12,.78);\n  --line:rgba(150,180,220,.13); --line-2:rgba(170,200,240,.28);\n  --fg:#dae2ee; --fg-2:#98a4b5; --fg-3:#5c6777;\n  --ice:#9cd0ff; --silk:#ffb98a; --ok:#86e3b6; --ink:#06080b;\n  --display:\"Syncopate\",\"Noto Sans SC\",system-ui,sans-serif;\n  --mono:\"JetBrains Mono\",\"Noto Sans SC\",\"PingFang SC\",ui-monospace,Menlo,monospace;\n  --cjk:\"Noto Sans SC\",\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;\n}\n:host{display:block;height:100%;position:relative;overflow:hidden;background:var(--bg);color:var(--fg);font-family:var(--mono);-webkit-font-smoothing:antialiased}\n[hidden]{display:none!important}\n*{box-sizing:border-box}\n.gl{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}\n.gl.drag{cursor:grabbing}\n.vig{position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 70% 80% at 50% 46%,transparent 56%,rgba(0,0,0,.55) 100%)}\n.fx{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}\n.nr{position:absolute;inset:0;pointer-events:none}\n.fit{position:absolute;inset:0;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));pointer-events:none}\n.fit-in{position:relative;width:100%;height:100%}\n.board{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform:translate(-50%,-50%) scale(var(--s,.5));pointer-events:none}\n.pe{pointer-events:auto}\n\n/* ---------- 左上标题（与 03–06 同款） ---------- */\n.topfade{position:absolute;left:-40px;top:0;width:900px;height:330px;background:radial-gradient(ellipse 700px 300px at 0 0,rgba(2,4,8,.92),rgba(2,4,8,.55) 55%,rgba(2,4,8,0) 85%)}\n.hd{position:absolute;left:24px;top:18px;width:max-content;text-shadow:0 0 6px var(--bg),0 0 14px var(--bg)}\n.eb{width:max-content;font-size:10px;letter-spacing:.26em;color:var(--fg-3);white-space:nowrap}\n.eb b{color:var(--ice);font-weight:500}\n.hd h1{margin:12px 0 0;font-family:var(--display);font-weight:700;font-size:44px;line-height:1.06;letter-spacing:.05em;color:var(--fg)}\n.hd h1 span{display:block;width:max-content;white-space:nowrap}\n.hd h1 .l1{display:flex;align-items:center;width:max-content}\n.hd h1 em{font-style:normal;font-family:var(--cjk);font-weight:900;font-size:36px;line-height:1;letter-spacing:.08em;margin-left:22px;text-shadow:none;background:linear-gradient(90deg,#b8dcff,#ffc29a);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;filter:drop-shadow(0 0 10px rgba(255,185,138,.3))}\n.sub{width:max-content;margin-top:12px;font-family:var(--cjk);font-size:14px;letter-spacing:.06em;color:var(--fg-2);white-space:nowrap}\n.sub2{width:max-content;margin-top:6px;font-size:10px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.sub2 b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}\n\n/* ---------- 右上按钮（与 03–06 同款） ---------- */\n.tools{position:absolute;right:24px;top:14px;display:flex;gap:6px}\nbutton.tb{font:500 11px/1 var(--mono);letter-spacing:.1em;color:var(--fg-2);background:rgba(6,9,14,.75);border:1px solid rgba(160,195,235,.3);padding:8px 11px;cursor:pointer;white-space:nowrap}\nbutton.tb b{color:var(--fg);font-weight:700;font-family:var(--cjk);margin-left:6px;letter-spacing:.04em}\nbutton.tb:hover{border-color:var(--ice);color:var(--fg)}\nbutton.tb:focus-visible{outline:1px solid var(--ice);outline-offset:2px}\n.strip{position:absolute;right:24px;top:52px;display:flex;gap:16px;font-size:9.5px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap}\n.strip b{color:var(--fg);font-weight:500;margin-left:5px;font-variant-numeric:tabular-nums}\n.strip .live::before{content:\"\";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px;box-shadow:0 0 6px var(--ok)}\n\n/* ---------- 框体 ---------- */\n.panel{position:relative;background:var(--panel);border:1px solid var(--line);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}\n.panel::before,.panel::after{content:\"\";position:absolute;width:9px;height:9px;pointer-events:none;border:1px solid var(--line-2);z-index:1}\n.panel::before{top:-1px;left:-1px;border-right:0;border-bottom:0}\n.panel::after{bottom:-1px;right:-1px;border-left:0;border-top:0}\n.ph{flex:none;display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:9px 12px 7px;border-bottom:1px solid var(--line);font-size:10px;letter-spacing:.14em;color:var(--fg-3);white-space:nowrap}\n.ph>span:first-child{color:var(--fg-2);overflow:hidden;text-overflow:ellipsis}\n.ph b{color:var(--fg);font-weight:500;margin-right:2px}\n.bar{display:block;height:4px;background:rgba(255,255,255,.06);position:relative;overflow:hidden}\n.bar i{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--c,var(--ice));opacity:.7;transition:width .12s linear}\n\n/* 左：机组阵列 + 执行代码 */\n.col-l{position:absolute;left:24px;top:206px;bottom:36px;width:384px;display:flex;flex-direction:column;gap:12px}\n.swarm{flex:none;height:476px}\n.sws{flex:1;display:grid;grid-template-rows:repeat(8,minmax(0,1fr));gap:5px;padding:7px 11px 9px 10px;min-height:0}\n.sw{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 92px;grid-template-rows:auto auto;column-gap:10px;align-content:center;padding:3px 8px 3px 10px;background:var(--card);border:1px solid rgba(160,190,220,.08);min-height:0;transition:border-color .45s,box-shadow .45s}\n.sw::before{content:\"\";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--c);opacity:.45;transition:opacity .4s}\n.sw-h{display:flex;align-items:baseline;gap:7px;font-size:9.5px;line-height:14px;white-space:nowrap;min-width:0}\n.sw-h .sid{color:var(--c);font-weight:700;letter-spacing:.06em}\n.sw-h .nm{color:var(--fg);letter-spacing:.05em}\n.sw-h .role{color:var(--fg-3);font-family:var(--cjk);font-size:9px}\n.sw-t{grid-column:1;font-family:var(--cjk);font-size:10.5px;line-height:15px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.sw-r{grid-column:2;grid-row:1/3;display:flex;flex-direction:column;justify-content:center;gap:4px;min-width:0}\n.sw-tag{align-self:flex-end;font-size:8px;line-height:11px;letter-spacing:.12em;padding:0 5px;border:1px solid var(--line-2);color:var(--fg-3);font-family:var(--cjk);white-space:nowrap}\n.sw-m{display:grid;grid-template-columns:minmax(0,1fr) 30px;gap:5px;align-items:center;font-size:8.5px;color:var(--fg-2);font-variant-numeric:tabular-nums;text-align:right}\n.sw-g{display:flex;align-items:flex-end;gap:1px;height:9px}\n.sw-g i{flex:1;background:var(--c);opacity:.35;min-height:1px}\n.sw::after{content:\"\";position:absolute;right:-2px;top:18%;bottom:18%;width:2px;background:repeating-linear-gradient(to bottom,var(--c) 0 1px,transparent 1px 4px);opacity:.5;animation:lmtick .35s linear infinite}\n@keyframes lmtick{from{background-position:0 0}to{background-position:0 4px}}\n.sw.on{border-color:var(--c);box-shadow:inset 0 0 24px -12px var(--c)}\n.sw.on::before{opacity:1}\n.sw.on .sw-t{color:var(--fg)}\n.sw.on .sw-tag{color:var(--c);border-color:var(--c)}\n.sw.on .sw-g i{opacity:.75}\n.sw.done .sw-tag{color:var(--ice)}\n.codep{flex:1}\n.code{flex:1;margin:0;padding:6px 10px 6px 0;list-style:none;font:400 9.5px/13.5px var(--mono);color:#7f8b9a;overflow:hidden;min-height:0}\n.code.sc{-webkit-mask-image:linear-gradient(180deg,transparent 0,#000 30px);mask-image:linear-gradient(180deg,transparent 0,#000 30px)}\n.code li{white-space:pre;overflow:hidden;text-overflow:ellipsis}\n.code li::before{content:attr(data-n);display:inline-block;width:4ch;padding-right:12px;text-align:right;color:var(--fg-3);opacity:.75}\n.code li.hl{color:var(--fg);background:linear-gradient(90deg,rgba(156,208,255,.12),transparent 90%);box-shadow:inset 2px 0 0 var(--ice)}\n.code li.hl.hot{background:linear-gradient(90deg,rgba(255,185,138,.13),transparent 90%);box-shadow:inset 2px 0 0 var(--silk)}\n.code li.hl::before{color:var(--fg-2);opacity:1}\n.code li.cur::after{content:\"\\258C\";color:var(--ice);margin-left:1px;animation:lmblink 1s steps(1) infinite}\n.code li.cur.hot::after{color:var(--silk)}\n.code li.cur.tp::after{animation:none}\n@keyframes lmblink{50%{opacity:0}}\n.code .xk{color:#b9a6ff}\n.code .xf{color:var(--ice)}\n.code .xs{color:#e8c18f}\n.code .xn{color:#8fe3b9}\n.code .xc{color:#66727f;font-family:var(--cjk)}\n\n/* 中：总控机械 / 织机 / 织位 / 织造台 */\n.mid{position:absolute;left:432px;right:432px;top:0;bottom:0}\n.core-cap{position:absolute;left:50%;top:238px;transform:translate(-50%,-50%);font-size:9px;font-weight:500;letter-spacing:.34em;color:#f2f6ff;white-space:nowrap;text-shadow:0 0 4px #04060a,0 0 10px #04060a,0 0 18px #04060a;padding:3px 6px 3px calc(6px + .34em);background:rgba(4,6,10,.42);border:1px solid rgba(200,220,255,.18)}\n.core-sub{position:absolute;left:50%;top:18px;transform:translateX(-50%);display:flex;align-items:baseline;gap:10px;font-size:9px;letter-spacing:.2em;color:var(--fg-3);white-space:nowrap}\n.core-sub b{font-family:var(--cjk);font-size:11px;font-weight:500;letter-spacing:.14em;color:var(--fg-2)}\n.core-sub i{font-style:normal;color:var(--silk)}\n.ch{position:absolute;top:78px;display:flex;flex-direction:column;gap:6px;font-size:8.5px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.ch.l{right:calc(50% + 236px);text-align:right;align-items:flex-end}\n.ch.r{left:calc(50% + 236px)}\n.ch .kv b{display:block;font-size:17px;font-weight:400;letter-spacing:.02em;color:var(--fg);font-variant-numeric:tabular-nums;margin-top:2px}\n.ch .kv b small{font-size:10px;color:var(--fg-3);margin-left:3px}\n.slab{position:absolute;width:132px;padding:5px 8px 6px;background:rgba(5,8,12,.82);border:1px solid rgba(160,190,220,.14);font-size:8.5px;color:var(--fg-3);transition:border-color .4s,background .4s}\n.slab.l{left:6px}\n.slab.r{right:6px;text-align:right}\n.slab .h{display:flex;gap:6px;align-items:baseline;white-space:nowrap}\n.slab.r .h{justify-content:flex-end}\n.slab .h b{color:var(--c);font-weight:700;letter-spacing:.06em}\n.slab .h span{color:var(--fg-2);letter-spacing:.06em;overflow:hidden;text-overflow:ellipsis}\n.slab .t{margin-top:3px;font-family:var(--cjk);font-size:10px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.slab .k{margin-top:2px;letter-spacing:.1em;white-space:nowrap;font-variant-numeric:tabular-nums}\n.slab.on{border-color:var(--c);background:rgba(8,12,18,.9)}\n.slab.on .t{color:var(--fg)}\n.slab.on .k{color:var(--c)}\n.loom{position:absolute;left:84px;right:84px;top:596px;height:74px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}\n.lc{position:relative;display:flex;flex-direction:column;gap:3px;padding:5px 7px 6px;background:rgba(5,8,12,.84);border:1px solid rgba(160,190,220,.14);min-width:0;pointer-events:auto;cursor:pointer;font:inherit;color:inherit;text-align:left;transition:border-color .35s,background .35s,box-shadow .35s}\n.lc::before{content:\"\";position:absolute;left:-1px;right:-1px;top:-1px;height:2px;background:var(--c);opacity:.5}\n.lc-h{display:flex;justify-content:space-between;gap:4px;font-size:8px;letter-spacing:.1em;color:var(--fg-3);white-space:nowrap}\n.lc-h b{color:var(--c);font-weight:700}\n.lc-h span{overflow:hidden;text-overflow:ellipsis}\n.lc-t{font-family:var(--cjk);font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.lc-b{display:flex;align-items:center;gap:6px;font-size:8.5px;color:var(--fg-3);font-variant-numeric:tabular-nums}\n.lc-b .bar{flex:1;height:3px}\n.lc:hover{border-color:rgba(160,190,220,.35)}\n.lc:focus-visible{outline:1px solid var(--fg);outline-offset:2px}\n.lc.on{border-color:var(--c);background:rgba(10,14,20,.92);box-shadow:0 0 26px -12px var(--c),inset 0 0 18px -10px var(--c)}\n.lc.on .lc-t{color:var(--fg)}\n.lc.on::before{opacity:1}\n.lc.done .lc-t{color:var(--fg)}\n.lc.done .lc-b{color:var(--ice)}\n.lc.focus{border-color:var(--fg)}\n.lc.idle{opacity:.55}\n.hud-b{position:absolute;left:14px;right:14px;bottom:42px;display:flex;justify-content:space-between;align-items:flex-end;gap:20px}\n.eyebrow{font-size:9px;letter-spacing:.2em;color:var(--fg-3);margin-bottom:7px;white-space:nowrap}\n.eyebrow i{display:inline-block;width:6px;height:6px;background:var(--silk);margin-right:8px;vertical-align:1px;animation:lmpulse 1.2s infinite}\n.now-title{font-family:var(--cjk);font-size:28px;font-weight:700;letter-spacing:.02em;line-height:1.12;white-space:nowrap;text-shadow:0 0 12px var(--bg)}\n.now-sub{font-size:10px;color:var(--fg-2);margin-top:6px;letter-spacing:.04em;font-family:var(--cjk);white-space:nowrap}\n.hud-br{text-align:right}\n.big{font-family:var(--mono);font-size:44px;font-weight:400;line-height:1;font-variant-numeric:tabular-nums;color:var(--fg);letter-spacing:-.02em}\n.big small{font-size:16px;color:var(--fg-3);margin-left:4px}\n.cap{font-size:8.5px;letter-spacing:.18em;color:var(--fg-3);margin-top:6px;white-space:nowrap}\n.hint{position:absolute;left:50%;bottom:48px;transform:translateX(-50%);font-size:8.5px;letter-spacing:.14em;color:var(--fg-3);opacity:.7;white-space:nowrap}\n@keyframes lmpulse{0%,100%{opacity:1}50%{opacity:.3}}\n\n/* 右：织造项目 / 事件流 / 交付 */\n.col-r{position:absolute;right:24px;top:80px;bottom:36px;width:384px;display:flex;flex-direction:column;gap:12px}\n.proj{flex:none;height:548px}\n.pj{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:10px 12px 9px;border-bottom:1px solid var(--line)}\n.pj-id{font-size:9px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.pj-pct{font-size:9px;color:var(--fg-2);text-align:right;font-variant-numeric:tabular-nums;letter-spacing:.08em}\n.pj-t{grid-column:1/-1;font-family:var(--cjk);font-size:17px;font-weight:700;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.pj-bar{grid-column:1/-1;height:3px;background:rgba(255,255,255,.07);position:relative;overflow:hidden;margin-top:2px}\n.pj-bar i{position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,var(--ice),var(--silk))}\n.steps{list-style:none;margin:0;padding:9px 12px 8px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;border-bottom:1px solid var(--line)}\n.steps li{position:relative;display:flex;flex-direction:column;gap:1px;padding-bottom:6px;font-size:8px;color:var(--fg-3);letter-spacing:.1em;white-space:nowrap;transition:color .4s}\n.steps .sl{font-family:var(--cjk);font-size:12px;letter-spacing:.08em}\n.steps i{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(160,190,220,.14)}\n.steps i::after{content:\"\";position:absolute;left:0;top:0;bottom:0;width:100%;background:var(--fg-2);transform-origin:left center;transform:scaleX(var(--p,0))}\n.steps li.done{color:var(--fg-2)}\n.steps li.on{color:var(--fg)}\n.steps li.on i::after{background:var(--ice);box-shadow:0 0 6px var(--ice)}\n.steps li.on.hot i::after{background:var(--silk);box-shadow:0 0 6px var(--silk)}\n.pm{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:8px 12px 9px;border-bottom:1px solid var(--line)}\n.pm div{display:flex;flex-direction:column;gap:2px;min-width:0}\n.pm span{font-size:8px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap;font-family:var(--cjk)}\n.pm b{font-size:15px;font-weight:400;color:var(--fg);font-variant-numeric:tabular-nums;white-space:nowrap}\n.pm b small{font-size:9px;color:var(--fg-3);margin-left:2px}\n.secs{flex:1;display:flex;flex-direction:column;justify-content:space-evenly;padding:4px 12px 6px;min-height:0}\n.sr{display:grid;grid-template-columns:18px minmax(0,1fr) 74px 34px;gap:8px;align-items:center;padding:3px 0;font-size:9px;color:var(--fg-3);border-bottom:1px dashed rgba(160,190,220,.08);cursor:pointer;pointer-events:auto;background:none;border-left:0;border-right:0;border-top:0;font-family:inherit;text-align:left}\n.sr:last-child{border-bottom:0}\n.sr .i{color:var(--fg-3);font-variant-numeric:tabular-nums}\n.sr .n{display:flex;flex-direction:column;min-width:0}\n.sr .n b{font-family:var(--cjk);font-size:11.5px;font-weight:500;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.sr .n span{font-size:8.5px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.06em}\n.sr .n span em{font-style:normal;color:var(--c)}\n.sr .bar{height:3px}\n.sr .p{text-align:right;color:var(--fg-2);font-variant-numeric:tabular-nums}\n.sr.on .n b{color:var(--fg)}\n.sr.on .p{color:var(--c)}\n.sr.done .p{color:var(--ice)}\n.sr.done .bar i{background:var(--ice)}\n.sr.focus .n b{color:var(--fg);text-decoration:underline;text-underline-offset:3px}\n.sr:focus-visible{outline:1px solid var(--fg);outline-offset:1px}\n.ev{flex:1}\n.heat{flex:1;position:relative;margin:9px 12px 8px;min-height:0}\n.heat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}\n.log,.logs{flex:1;padding:6px 12px;font-size:9px;line-height:16.5px;overflow:hidden;color:var(--fg-3);min-height:0}\n.lr{display:grid;grid-template-columns:52px 62px minmax(0,1fr);gap:8px;white-space:nowrap}\n.lr .a{color:var(--c)}\n.lr .x{color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;font-family:var(--cjk)}\n.lr.fresh .x{color:var(--fg)}\n.deliv{flex:none;height:150px}\n.dl{flex:1;display:flex;flex-direction:column;justify-content:space-evenly;padding:3px 12px 6px;font-size:9px}\n.dr{display:grid;grid-template-columns:38px 64px minmax(0,1fr) 38px;gap:9px;padding:3px 0;border-bottom:1px dashed rgba(160,190,220,.09);color:var(--fg-3);align-items:baseline;white-space:nowrap}\n.dr:last-child{border-bottom:0}\n.dr .t{color:var(--fg-2);font-family:var(--cjk);font-size:10.5px;overflow:hidden;text-overflow:ellipsis}\n.dr .d{text-align:right;font-variant-numeric:tabular-nums}\n.dr.new{animation:lmflash 2.2s ease-out}\n.dr.new .t{color:var(--fg)}\n@keyframes lmflash{0%{background:rgba(255,185,138,.18)}100%{background:transparent}}\n\n.sb{position:absolute;left:24px;right:24px;bottom:9px;display:flex;align-items:center;justify-content:center;gap:28px;font-size:9.5px;letter-spacing:.14em;color:var(--fg-3);white-space:nowrap;overflow:hidden}\n.sb b{color:var(--fg-2);font-weight:500;font-variant-numeric:tabular-nums}\n.sb .on::before{content:\"\";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-right:7px;vertical-align:1px;box-shadow:0 0 6px var(--ok)}\n.sb .wm{font-family:var(--display);font-size:9px;letter-spacing:.3em;color:#3c4552}\n\n/* ---------- 窄屏 / 竖屏 ---------- */\n.mini{display:none;position:absolute;inset:0;flex-direction:column;justify-content:space-between;pointer-events:none;padding-block:10px}\n.narrow .board{display:none}\n.narrow .mini{display:flex}\n.m-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}\n.m-title{font-family:var(--display);font-weight:700;font-size:17px;letter-spacing:.05em;line-height:1.1;text-shadow:0 0 8px var(--bg)}\n.m-title i{display:block;font-style:normal;font-family:var(--cjk);font-weight:700;font-size:12px;color:var(--silk);letter-spacing:.12em;margin-top:5px}\n.m-btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;max-width:210px}\n.m-btns .tb{padding:6px 8px;font-size:10px}\n.m-bot{background:linear-gradient(0deg,rgba(2,4,8,.92),rgba(2,4,8,.6) 70%,transparent);margin-inline:-16px;padding:24px 16px 0}\n.m-cap{font-family:var(--cjk);font-size:12px;color:var(--fg-2);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.m-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-top:1px solid var(--line-2);padding-top:8px;margin-top:8px}\n.m-stats div{display:grid;gap:2px;min-width:0}\n.m-stats span{font-size:9px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap}\n.m-stats b{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--cjk)}\n.m-wm{margin-top:6px;font-family:var(--display);font-weight:400;font-size:8.5px;letter-spacing:.3em;color:#3c4552;text-align:center}\n.glfail{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:340px;text-align:center;font-family:var(--cjk);font-size:13px;line-height:1.7;color:var(--fg-2);border:1px solid var(--line-2);padding:14px 18px;background:rgba(5,8,12,.85)}\n@media (prefers-reduced-motion:reduce){.eyebrow i{animation:none}.dr.new{animation:none}.sw::after{animation:none}.bar i{transition:none}.code li.cur::after{animation:none}}\n";
-const GW_WORKS_HTML = "\n\n<canvas class=\"gl\" id=\"gl\" aria-label=\"天工开物：顶部总控卫星向 8 台织机下达任务，织机向下吐出彩色光丝汇入 7 个织位，再由织位垂下的丝线在底部织造台上织出当前项目。拖动旋转织造台，滚轮缩放，双击复位\"></canvas>\n<div class=\"vig\" aria-hidden=\"true\"></div>\n<canvas class=\"fx\" id=\"fx\" aria-hidden=\"true\"></canvas>\n<div class=\"nr\" id=\"nr\">\n<div class=\"fit\"><div class=\"fit-in\" id=\"fitIn\">\n <div class=\"board\" id=\"board\">\n  <div class=\"topfade\"></div>\n  <header class=\"hd\">\n   <div class=\"eb\">AGENT OPS · THEME <b>07</b> · ORBITAL BUILD</div>\n   <h1><span>HEAVEN</span><span class=\"l1\">WORKS<em>天工开物</em></span></h1>\n   <div class=\"sub\">总控卫星下令 · 8 台织机喷射光丝 · 项目在织造台上一滴一滴成形</div>\n   <div class=\"sub2\">示例数据 · 本地模拟 · 未接模型 · <b id=\"clock\">--:--:--</b></div>\n  </header>\n  <div class=\"tools pe\">\n   <button class=\"tb\" type=\"button\" data-act=\"mode\">视角<b data-f=\"mode\">环绕</b></button>\n   <button class=\"tb\" type=\"button\" data-series-pick>主题</button>\n   <button class=\"tb\" type=\"button\" data-act=\"full\" data-f=\"full\">全屏</button>\n  </div>\n  <div class=\"strip\"><span class=\"live\">MASTER SAT</span><span>UNITS<b id=\"sSp\">8/8</b></span><span>SILK<b id=\"sSilk\">0</b> km</span><span>KNOTS<b id=\"sKnot\">0</b></span><span>FPS<b id=\"sFps\">60</b></span></div>\n\n  <aside class=\"col-l\" id=\"colL\">\n   <section class=\"panel swarm pe\">\n    <div class=\"ph\"><span><b>01</b> / 机组阵列 · LOOM UNITS</span><span id=\"swMeta\">8 ONLINE</span></div>\n    <div class=\"sws\" id=\"sws\"></div>\n   </section>\n   <section class=\"panel codep\">\n    <div class=\"ph\"><span><b>05</b> / 执行代码 · LOOM.PY</span><span id=\"codeMeta\">—</span></div>\n    <ol class=\"code\" id=\"code\" aria-label=\"织网脚本实时输出\"></ol>\n   </section>\n  </aside>\n\n  <main class=\"mid\" id=\"mid\">\n   <div class=\"core-cap\" id=\"coreCap\">LISTENING</div>\n   <div class=\"ch l\">\n    <div class=\"kv\">指令队列 · QUEUE<b id=\"cQ\">0</b></div>\n    <div class=\"kv\">心跳 · HEARTBEAT<b id=\"cHb\">0.82<small>Hz</small></b></div>\n   </div>\n   <div class=\"ch r\">\n    <div class=\"kv\">在线机组 · UNITS<b id=\"cSw\">8<small>/ 8</small></b></div>\n    <div class=\"kv\">丝线张力 · TENSION<b id=\"cTen\">0.00<small>kN</small></b></div>\n   </div>\n   <div class=\"core-sub\"><span>MASTER SAT</span><b>总控卫星</b><i id=\"coreSt\">待命</i></div>\n   <div id=\"slabs\"></div>\n   <div class=\"loom\" id=\"loom\"></div>\n  </main>\n\n  <aside class=\"col-r\" id=\"colR\">\n   <section class=\"panel proj pe\">\n    <div class=\"ph\"><span><b>02</b> / 织造项目 · PROJECT</span><span id=\"pjMeta\">07 SECTIONS</span></div>\n    <div class=\"pj\">\n     <div class=\"pj-id\" id=\"pjId\">—</div>\n     <div class=\"pj-pct\" id=\"pjPct\">0%</div>\n     <div class=\"pj-t\" id=\"pjT\">—</div>\n     <div class=\"pj-bar\"><i id=\"pjBar\"></i></div>\n    </div>\n    <ol class=\"steps\" id=\"steps\">\n     <li><span class=\"sn\">01 DISPATCH</span><span class=\"sl\">下达</span><i></i></li>\n     <li><span class=\"sn\">02 SPIN</span><span class=\"sl\">吐丝</span><i></i></li>\n     <li><span class=\"sn\">03 WEAVE</span><span class=\"sl\">织网</span><i></i></li>\n     <li><span class=\"sn\">04 VERIFY</span><span class=\"sl\">校验</span><i></i></li>\n     <li><span class=\"sn\">05 DELIVER</span><span class=\"sl\">交付</span><i></i></li>\n    </ol>\n    <div class=\"pm\">\n     <div><span>丝线总长</span><b id=\"mSilk\">0<small>m</small></b></div>\n     <div><span>结点</span><b id=\"mKnot\">0</b></div>\n     <div><span>织片</span><b id=\"mSec\">0/7</b></div>\n     <div><span>用时</span><b id=\"mEl\">00:00</b></div>\n    </div>\n    <div class=\"secs\" id=\"secs\"></div>\n   </section>\n   <section class=\"panel ev\">\n    <div class=\"ph\"><span><b>03</b> / 光丝活动 · SILK ACTIVITY</span><span>近 30s · 每格 2.5s</span></div>\n    <div class=\"heat\"><canvas id=\"heat\" aria-label=\"每台织机最近 30 秒的光丝喷射强度热力格\"></canvas></div>\n    <div class=\"logs\" id=\"log\" aria-label=\"实时请求事件流\"></div>\n   </section>\n   <section class=\"panel deliv\">\n    <div class=\"ph\"><span><b>04</b> / 交付记录 · DELIVERED</span><span id=\"delivMeta\">0 TOTAL</span></div>\n    <div class=\"dl\" id=\"dl\"></div>\n   </section>\n  </aside>\n\n  <footer class=\"sb\">\n   <span class=\"on\">SYSTEM ONLINE</span><span>今日交付 <b id=\"sbDel\">0</b></span><span>丝线总长 <b id=\"sbSilk\">0</b> km</span><span>结点 <b id=\"sbKnot\">0</b></span><span>当前项目 <b id=\"sbJob\">—</b></span><span class=\"wm\">DEVELOPED BY @赛博老爸</span>\n  </footer>\n </div>\n\n <div class=\"mini\" id=\"mini\">\n  <div class=\"m-top\">\n   <div class=\"m-title\">HEAVEN WORKS<i>天工开物 · 示例数据</i></div>\n   <div class=\"m-btns pe\">\n    <button class=\"tb\" type=\"button\" data-act=\"mode\">视角<b data-f=\"mode\">环绕</b></button>\n    <button class=\"tb\" type=\"button\" data-series-pick>主题</button>\n   </div>\n  </div>\n  <div class=\"m-bot\">\n   <div class=\"m-cap\" id=\"mCap\">—</div>\n   <div class=\"m-stats\"><div><span>当前项目</span><b id=\"mJob\">—</b></div><div><span>织网进度</span><b id=\"mProg\">—</b></div><div><span>今日交付</span><b id=\"mDel\">0</b></div></div>\n   <div class=\"m-wm\">DEVELOPED BY @赛博老爸</div>\n  </div>\n </div>\n</div></div>\n</div>\n<div class=\"glfail\" id=\"glFail\" hidden>这台设备的浏览器没法显示 3D 画面（WebGL 不可用），面板数据照常在跑。换 Chrome / Edge 打开即可看到机械与织造台。</div>";
+const GW_WORKS_CSS = "<style>\n/* Layout: 三栏作战大屏 —— 顶部正中是「总控卫星」，下方 8 台造型各异的织机（= 子 Agent）由牵引线挂在总控主环上，\n   向下吐出彩色光丝，汇入中部「织机光梁」的 7 个织位（织片 = 子任务），再由织位垂下的丝线在底部织造台上一针一针织出当前项目。\n   左栏机组阵列 + 执行代码，右栏织造项目 / 事件流 / 交付记录。左上标题、右上按钮与前几款同一套写法。\n   机械与织造台是原生 WebGL（不依赖 three.js），光丝画在 2D 画布上。深空单一深色。 */\n:host{\n  color-scheme:dark;\n  --bg:#04060a; --panel:rgba(8,11,17,.82); --card:rgba(5,8,12,.78);\n  --line:rgba(150,180,220,.13); --line-2:rgba(170,200,240,.28);\n  --fg:#dae2ee; --fg-2:#98a4b5; --fg-3:#5c6777;\n  --ice:#9cd0ff; --silk:#ffb98a; --ok:#86e3b6; --ink:#06080b;\n  --display:\"Syncopate\",\"Noto Sans SC\",system-ui,sans-serif;\n  --mono:\"JetBrains Mono\",\"Noto Sans SC\",\"PingFang SC\",ui-monospace,Menlo,monospace;\n  --cjk:\"Noto Sans SC\",\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;\n}\n:host{display:block;height:100%;position:relative;overflow:hidden;background:var(--bg);color:var(--fg);font-family:var(--mono);-webkit-font-smoothing:antialiased}\n[hidden]{display:none!important}\n*{box-sizing:border-box}\n.gl{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}\n.gl.drag{cursor:grabbing}\n.vig{position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 70% 80% at 50% 46%,transparent 56%,rgba(0,0,0,.55) 100%)}\n.fx{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}\n.nr{position:absolute;inset:0;pointer-events:none}\n.fit{position:absolute;inset:0;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));pointer-events:none}\n.fit-in{position:relative;width:100%;height:100%}\n.board{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform:translate(-50%,-50%) scale(var(--s,.5));pointer-events:none}\n.pe{pointer-events:auto}\n\n/* ---------- 左上标题（与 03–06 同款） ---------- */\n.topfade{position:absolute;left:-40px;top:0;width:900px;height:330px;background:radial-gradient(ellipse 700px 300px at 0 0,rgba(2,4,8,.92),rgba(2,4,8,.55) 55%,rgba(2,4,8,0) 85%)}\n.hd{position:absolute;left:24px;top:18px;width:max-content;text-shadow:0 0 6px var(--bg),0 0 14px var(--bg)}\n.eb{width:max-content;font-size:10px;letter-spacing:.26em;color:var(--fg-3);white-space:nowrap}\n.eb b{color:var(--ice);font-weight:500}\n.hd h1{margin:12px 0 0;font-family:var(--display);font-weight:700;font-size:44px;line-height:1.06;letter-spacing:.05em;color:var(--fg)}\n.hd h1 span{display:block;width:max-content;white-space:nowrap}\n.hd h1 .l1{display:flex;align-items:center;width:max-content}\n.hd h1 em{font-style:normal;font-family:var(--cjk);font-weight:900;font-size:36px;line-height:1;letter-spacing:.08em;margin-left:22px;text-shadow:none;background:linear-gradient(90deg,#b8dcff,#ffc29a);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;filter:drop-shadow(0 0 10px rgba(255,185,138,.3))}\n.sub{width:max-content;margin-top:12px;font-family:var(--cjk);font-size:14px;letter-spacing:.06em;color:var(--fg-2);white-space:nowrap}\n.sub2{width:max-content;margin-top:6px;font-size:10px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.sub2 b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}\n\n/* ---------- 右上按钮（与 03–06 同款） ---------- */\n.tools{position:absolute;right:24px;top:14px;display:flex;gap:6px}\nbutton.tb{font:500 11px/1 var(--mono);letter-spacing:.1em;color:var(--fg-2);background:rgba(6,9,14,.75);border:1px solid rgba(160,195,235,.3);padding:8px 11px;cursor:pointer;white-space:nowrap}\nbutton.tb b{color:var(--fg);font-weight:700;font-family:var(--cjk);margin-left:6px;letter-spacing:.04em}\nbutton.tb:hover{border-color:var(--ice);color:var(--fg)}\nbutton.tb:focus-visible{outline:1px solid var(--ice);outline-offset:2px}\n.strip{position:absolute;right:24px;top:52px;display:flex;gap:16px;font-size:9.5px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap}\n.strip b{color:var(--fg);font-weight:500;margin-left:5px;font-variant-numeric:tabular-nums}\n.strip .live::before{content:\"\";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px;box-shadow:0 0 6px var(--ok)}\n\n/* ---------- 框体 ---------- */\n.panel{position:relative;background:var(--panel);border:1px solid var(--line);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}\n.panel::before,.panel::after{content:\"\";position:absolute;width:9px;height:9px;pointer-events:none;border:1px solid var(--line-2);z-index:1}\n.panel::before{top:-1px;left:-1px;border-right:0;border-bottom:0}\n.panel::after{bottom:-1px;right:-1px;border-left:0;border-top:0}\n.ph{flex:none;display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:9px 12px 7px;border-bottom:1px solid var(--line);font-size:10px;letter-spacing:.14em;color:var(--fg-3);white-space:nowrap}\n.ph>span:first-child{color:var(--fg-2);overflow:hidden;text-overflow:ellipsis}\n.ph b{color:var(--fg);font-weight:500;margin-right:2px}\n.bar{display:block;height:4px;background:rgba(255,255,255,.06);position:relative;overflow:hidden}\n.bar i{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--c,var(--ice));opacity:.7;transition:width .12s linear}\n\n/* 左：机组阵列 + 执行代码 */\n.col-l{position:absolute;left:24px;top:206px;bottom:36px;width:384px;display:flex;flex-direction:column;gap:12px}\n.swarm{flex:none;height:476px}\n.sws{flex:1;display:grid;grid-template-rows:repeat(8,minmax(0,1fr));gap:5px;padding:7px 11px 9px 10px;min-height:0}\n.sw{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 92px;grid-template-rows:auto auto;column-gap:10px;align-content:center;padding:3px 8px 3px 10px;background:var(--card);border:1px solid rgba(160,190,220,.08);min-height:0;transition:border-color .45s,box-shadow .45s}\n.sw::before{content:\"\";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--c);opacity:.45;transition:opacity .4s}\n.sw-h{display:flex;align-items:baseline;gap:7px;font-size:9.5px;line-height:14px;white-space:nowrap;min-width:0}\n.sw-h .sid{color:var(--c);font-weight:700;letter-spacing:.06em}\n.sw-h .nm{color:var(--fg);letter-spacing:.05em}\n.sw-h .role{color:var(--fg-3);font-family:var(--cjk);font-size:9px}\n.sw-t{grid-column:1;font-family:var(--cjk);font-size:10.5px;line-height:15px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.sw-r{grid-column:2;grid-row:1/3;display:flex;flex-direction:column;justify-content:center;gap:4px;min-width:0}\n.sw-tag{align-self:flex-end;font-size:8px;line-height:11px;letter-spacing:.12em;padding:0 5px;border:1px solid var(--line-2);color:var(--fg-3);font-family:var(--cjk);white-space:nowrap}\n.sw-m{display:grid;grid-template-columns:minmax(0,1fr) 30px;gap:5px;align-items:center;font-size:8.5px;color:var(--fg-2);font-variant-numeric:tabular-nums;text-align:right}\n.sw-g{display:flex;align-items:flex-end;gap:1px;height:9px}\n.sw-g i{flex:1;background:var(--c);opacity:.35;min-height:1px}\n.sw::after{content:\"\";position:absolute;right:-2px;top:18%;bottom:18%;width:2px;background:repeating-linear-gradient(to bottom,var(--c) 0 1px,transparent 1px 4px);opacity:.5;animation:lmtick .35s linear infinite}\n@keyframes lmtick{from{background-position:0 0}to{background-position:0 4px}}\n.sw.on{border-color:var(--c);box-shadow:inset 0 0 24px -12px var(--c)}\n.sw.on::before{opacity:1}\n.sw.on .sw-t{color:var(--fg)}\n.sw.on .sw-tag{color:var(--c);border-color:var(--c)}\n.sw.on .sw-g i{opacity:.75}\n.sw.done .sw-tag{color:var(--ice)}\n.codep{flex:1}\n.code{flex:1;margin:0;padding:6px 10px 6px 0;list-style:none;font:400 9.5px/13.5px var(--mono);color:#7f8b9a;overflow:hidden;min-height:0}\n.code.sc{-webkit-mask-image:linear-gradient(180deg,transparent 0,#000 30px);mask-image:linear-gradient(180deg,transparent 0,#000 30px)}\n.code li{white-space:pre;overflow:hidden;text-overflow:ellipsis}\n.code li::before{content:attr(data-n);display:inline-block;width:4ch;padding-right:12px;text-align:right;color:var(--fg-3);opacity:.75}\n.code li.hl{color:var(--fg);background:linear-gradient(90deg,rgba(156,208,255,.12),transparent 90%);box-shadow:inset 2px 0 0 var(--ice)}\n.code li.hl.hot{background:linear-gradient(90deg,rgba(255,185,138,.13),transparent 90%);box-shadow:inset 2px 0 0 var(--silk)}\n.code li.hl::before{color:var(--fg-2);opacity:1}\n.code li.cur::after{content:\"\\258C\";color:var(--ice);margin-left:1px;animation:lmblink 1s steps(1) infinite}\n.code li.cur.hot::after{color:var(--silk)}\n.code li.cur.tp::after{animation:none}\n@keyframes lmblink{50%{opacity:0}}\n.code .xk{color:#b9a6ff}\n.code .xf{color:var(--ice)}\n.code .xs{color:#e8c18f}\n.code .xn{color:#8fe3b9}\n.code .xc{color:#66727f;font-family:var(--cjk)}\n\n/* 中：总控机械 / 织机 / 织位 / 织造台 */\n.mid{position:absolute;left:432px;right:432px;top:0;bottom:0}\n.core-cap{position:absolute;left:50%;top:238px;transform:translate(-50%,-50%);font-size:9px;font-weight:500;letter-spacing:.34em;color:#f2f6ff;white-space:nowrap;text-shadow:0 0 4px #04060a,0 0 10px #04060a,0 0 18px #04060a;padding:3px 6px 3px calc(6px + .34em);background:rgba(4,6,10,.42);border:1px solid rgba(200,220,255,.18)}\n.core-sub{position:absolute;left:50%;top:18px;transform:translateX(-50%);display:flex;align-items:baseline;gap:10px;font-size:9px;letter-spacing:.2em;color:var(--fg-3);white-space:nowrap}\n.core-sub b{font-family:var(--cjk);font-size:11px;font-weight:500;letter-spacing:.14em;color:var(--fg-2)}\n.core-sub i{font-style:normal;color:var(--silk)}\n.ch{position:absolute;top:78px;display:flex;flex-direction:column;gap:6px;font-size:8.5px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.ch.l{right:calc(50% + 236px);text-align:right;align-items:flex-end}\n.ch.r{left:calc(50% + 236px)}\n.ch .kv b{display:block;font-size:17px;font-weight:400;letter-spacing:.02em;color:var(--fg);font-variant-numeric:tabular-nums;margin-top:2px}\n.ch .kv b small{font-size:10px;color:var(--fg-3);margin-left:3px}\n.slab{position:absolute;width:132px;padding:5px 8px 6px;background:rgba(5,8,12,.82);border:1px solid rgba(160,190,220,.14);font-size:8.5px;color:var(--fg-3);transition:border-color .4s,background .4s}\n.slab.l{left:6px}\n.slab.r{right:6px;text-align:right}\n.slab .h{display:flex;gap:6px;align-items:baseline;white-space:nowrap}\n.slab.r .h{justify-content:flex-end}\n.slab .h b{color:var(--c);font-weight:700;letter-spacing:.06em}\n.slab .h span{color:var(--fg-2);letter-spacing:.06em;overflow:hidden;text-overflow:ellipsis}\n.slab .t{margin-top:3px;font-family:var(--cjk);font-size:10px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.slab .k{margin-top:2px;letter-spacing:.1em;white-space:nowrap;font-variant-numeric:tabular-nums}\n.slab.on{border-color:var(--c);background:rgba(8,12,18,.9)}\n.slab.on .t{color:var(--fg)}\n.slab.on .k{color:var(--c)}\n.loom{position:absolute;left:84px;right:84px;top:596px;height:74px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}\n.lc{position:relative;display:flex;flex-direction:column;gap:3px;padding:5px 7px 6px;background:rgba(5,8,12,.84);border:1px solid rgba(160,190,220,.14);min-width:0;pointer-events:auto;cursor:pointer;font:inherit;color:inherit;text-align:left;transition:border-color .35s,background .35s,box-shadow .35s}\n.lc::before{content:\"\";position:absolute;left:-1px;right:-1px;top:-1px;height:2px;background:var(--c);opacity:.5}\n.lc-h{display:flex;justify-content:space-between;gap:4px;font-size:8px;letter-spacing:.1em;color:var(--fg-3);white-space:nowrap}\n.lc-h b{color:var(--c);font-weight:700}\n.lc-h span{overflow:hidden;text-overflow:ellipsis}\n.lc-t{font-family:var(--cjk);font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.lc-b{display:flex;align-items:center;gap:6px;font-size:8.5px;color:var(--fg-3);font-variant-numeric:tabular-nums}\n.lc-b .bar{flex:1;height:3px}\n.lc:hover{border-color:rgba(160,190,220,.35)}\n.lc:focus-visible{outline:1px solid var(--fg);outline-offset:2px}\n.lc.on{border-color:var(--c);background:rgba(10,14,20,.92);box-shadow:0 0 26px -12px var(--c),inset 0 0 18px -10px var(--c)}\n.lc.on .lc-t{color:var(--fg)}\n.lc.on::before{opacity:1}\n.lc.done .lc-t{color:var(--fg)}\n.lc.done .lc-b{color:var(--ice)}\n.lc.focus{border-color:var(--fg)}\n.lc.idle{opacity:.55}\n.hud-b{position:absolute;left:14px;right:14px;bottom:42px;display:flex;justify-content:space-between;align-items:flex-end;gap:20px}\n.eyebrow{font-size:9px;letter-spacing:.2em;color:var(--fg-3);margin-bottom:7px;white-space:nowrap}\n.eyebrow i{display:inline-block;width:6px;height:6px;background:var(--silk);margin-right:8px;vertical-align:1px;animation:lmpulse 1.2s infinite}\n.now-title{font-family:var(--cjk);font-size:28px;font-weight:700;letter-spacing:.02em;line-height:1.12;white-space:nowrap;text-shadow:0 0 12px var(--bg)}\n.now-sub{font-size:10px;color:var(--fg-2);margin-top:6px;letter-spacing:.04em;font-family:var(--cjk);white-space:nowrap}\n.hud-br{text-align:right}\n.big{font-family:var(--mono);font-size:44px;font-weight:400;line-height:1;font-variant-numeric:tabular-nums;color:var(--fg);letter-spacing:-.02em}\n.big small{font-size:16px;color:var(--fg-3);margin-left:4px}\n.cap{font-size:8.5px;letter-spacing:.18em;color:var(--fg-3);margin-top:6px;white-space:nowrap}\n.hint{position:absolute;left:50%;bottom:48px;transform:translateX(-50%);font-size:8.5px;letter-spacing:.14em;color:var(--fg-3);opacity:.7;white-space:nowrap}\n@keyframes lmpulse{0%,100%{opacity:1}50%{opacity:.3}}\n\n/* 右：织造项目 / 事件流 / 交付 */\n.col-r{position:absolute;right:24px;top:80px;bottom:36px;width:384px;display:flex;flex-direction:column;gap:12px}\n.proj{flex:none;height:548px}\n.pj{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:10px 12px 9px;border-bottom:1px solid var(--line)}\n.pj-id{font-size:9px;letter-spacing:.16em;color:var(--fg-3);white-space:nowrap}\n.pj-pct{font-size:9px;color:var(--fg-2);text-align:right;font-variant-numeric:tabular-nums;letter-spacing:.08em}\n.pj-t{grid-column:1/-1;font-family:var(--cjk);font-size:17px;font-weight:700;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.pj-bar{grid-column:1/-1;height:3px;background:rgba(255,255,255,.07);position:relative;overflow:hidden;margin-top:2px}\n.pj-bar i{position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,var(--ice),var(--silk))}\n.steps{list-style:none;margin:0;padding:9px 12px 8px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;border-bottom:1px solid var(--line)}\n.steps li{position:relative;display:flex;flex-direction:column;gap:1px;padding-bottom:6px;font-size:8px;color:var(--fg-3);letter-spacing:.1em;white-space:nowrap;transition:color .4s}\n.steps .sl{font-family:var(--cjk);font-size:12px;letter-spacing:.08em}\n.steps i{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(160,190,220,.14)}\n.steps i::after{content:\"\";position:absolute;left:0;top:0;bottom:0;width:100%;background:var(--fg-2);transform-origin:left center;transform:scaleX(var(--p,0))}\n.steps li.done{color:var(--fg-2)}\n.steps li.on{color:var(--fg)}\n.steps li.on i::after{background:var(--ice);box-shadow:0 0 6px var(--ice)}\n.steps li.on.hot i::after{background:var(--silk);box-shadow:0 0 6px var(--silk)}\n.pm{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:8px 12px 9px;border-bottom:1px solid var(--line)}\n.pm div{display:flex;flex-direction:column;gap:2px;min-width:0}\n.pm span{font-size:8px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap;font-family:var(--cjk)}\n.pm b{font-size:15px;font-weight:400;color:var(--fg);font-variant-numeric:tabular-nums;white-space:nowrap}\n.pm b small{font-size:9px;color:var(--fg-3);margin-left:2px}\n.secs{flex:1;display:flex;flex-direction:column;justify-content:space-evenly;padding:4px 12px 6px;min-height:0}\n.sr{display:grid;grid-template-columns:18px minmax(0,1fr) 74px 34px;gap:8px;align-items:center;padding:3px 0;font-size:9px;color:var(--fg-3);border-bottom:1px dashed rgba(160,190,220,.08);cursor:pointer;pointer-events:auto;background:none;border-left:0;border-right:0;border-top:0;font-family:inherit;text-align:left}\n.sr:last-child{border-bottom:0}\n.sr .i{color:var(--fg-3);font-variant-numeric:tabular-nums}\n.sr .n{display:flex;flex-direction:column;min-width:0}\n.sr .n b{font-family:var(--cjk);font-size:11.5px;font-weight:500;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.sr .n span{font-size:8.5px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.06em}\n.sr .n span em{font-style:normal;color:var(--c)}\n.sr .bar{height:3px}\n.sr .p{text-align:right;color:var(--fg-2);font-variant-numeric:tabular-nums}\n.sr.on .n b{color:var(--fg)}\n.sr.on .p{color:var(--c)}\n.sr.done .p{color:var(--ice)}\n.sr.done .bar i{background:var(--ice)}\n.sr.focus .n b{color:var(--fg);text-decoration:underline;text-underline-offset:3px}\n.sr:focus-visible{outline:1px solid var(--fg);outline-offset:1px}\n.ev{flex:1}\n.heat{flex:1;position:relative;margin:9px 12px 8px;min-height:0}\n.heat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}\n.log,.logs{flex:1;padding:6px 12px;font-size:9px;line-height:16.5px;overflow:hidden;color:var(--fg-3);min-height:0}\n.lr{display:grid;grid-template-columns:52px 62px minmax(0,1fr);gap:8px;white-space:nowrap}\n.lr .a{color:var(--c)}\n.lr .x{color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;font-family:var(--cjk)}\n.lr.fresh .x{color:var(--fg)}\n.deliv{flex:none;height:150px}\n.dl{flex:1;display:flex;flex-direction:column;justify-content:space-evenly;padding:3px 12px 6px;font-size:9px}\n.dr{display:grid;grid-template-columns:38px 64px minmax(0,1fr) 38px;gap:9px;padding:3px 0;border-bottom:1px dashed rgba(160,190,220,.09);color:var(--fg-3);align-items:baseline;white-space:nowrap}\n.dr:last-child{border-bottom:0}\n.dr .t{color:var(--fg-2);font-family:var(--cjk);font-size:10.5px;overflow:hidden;text-overflow:ellipsis}\n.dr .d{text-align:right;font-variant-numeric:tabular-nums}\n.dr.new{animation:lmflash 2.2s ease-out}\n.dr.new .t{color:var(--fg)}\n@keyframes lmflash{0%{background:rgba(255,185,138,.18)}100%{background:transparent}}\n\n.sb{position:absolute;left:24px;right:24px;bottom:9px;display:flex;align-items:center;justify-content:center;gap:28px;font-size:9.5px;letter-spacing:.14em;color:var(--fg-3);white-space:nowrap;overflow:hidden}\n.sb b{color:var(--fg-2);font-weight:500;font-variant-numeric:tabular-nums}\n.sb .on::before{content:\"\";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-right:7px;vertical-align:1px;box-shadow:0 0 6px var(--ok)}\n.sb .wm{font-family:var(--display);font-size:9px;letter-spacing:.3em;color:#3c4552}\n\n/* ---------- 窄屏 / 竖屏 ---------- */\n.mini{display:none;position:absolute;inset:0;flex-direction:column;justify-content:space-between;pointer-events:none;padding-block:10px}\n.narrow .board{display:none}\n.narrow .mini{display:flex}\n.m-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}\n.m-title{font-family:var(--display);font-weight:700;font-size:17px;letter-spacing:.05em;line-height:1.1;text-shadow:0 0 8px var(--bg)}\n.m-title i{display:block;font-style:normal;font-family:var(--cjk);font-weight:700;font-size:12px;color:var(--silk);letter-spacing:.12em;margin-top:5px}\n.m-btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;max-width:210px}\n.m-btns .tb{padding:6px 8px;font-size:10px}\n.m-bot{background:linear-gradient(0deg,rgba(2,4,8,.92),rgba(2,4,8,.6) 70%,transparent);margin-inline:-16px;padding:24px 16px 0}\n.m-cap{font-family:var(--cjk);font-size:12px;color:var(--fg-2);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.m-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-top:1px solid var(--line-2);padding-top:8px;margin-top:8px}\n.m-stats div{display:grid;gap:2px;min-width:0}\n.m-stats span{font-size:9px;letter-spacing:.12em;color:var(--fg-3);white-space:nowrap}\n.m-stats b{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--cjk)}\n.m-wm{margin-top:6px;font-family:var(--display);font-weight:400;font-size:8.5px;letter-spacing:.3em;color:#3c4552;text-align:center}\n.glfail{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:340px;text-align:center;font-family:var(--cjk);font-size:13px;line-height:1.7;color:var(--fg-2);border:1px solid var(--line-2);padding:14px 18px;background:rgba(5,8,12,.85)}\n@media (prefers-reduced-motion:reduce){.eyebrow i{animation:none}.dr.new{animation:none}.sw::after{animation:none}.bar i{transition:none}.code li.cur::after{animation:none}}\n</style>";
+const GW_WORKS_HTML = "\n\n<canvas class=\"gl\" id=\"gl\" aria-label=\"天工开物：顶部总控卫星向 8 台织机下达任务，织机向下吐出彩色光丝汇入 7 个织位，再由织位垂下的丝线在底部织造台上织出当前项目。拖动旋转织造台，滚轮缩放，双击复位\"></canvas>\n<div class=\"vig\" aria-hidden=\"true\"></div>\n<canvas class=\"fx\" id=\"fx\" aria-hidden=\"true\"></canvas>\n<div class=\"nr\" id=\"nr\">\n<div class=\"fit\"><div class=\"fit-in\" id=\"fitIn\">\n <div class=\"board\" id=\"board\">\n  <div class=\"topfade\"></div>\n  <header class=\"hd\">\n   <div class=\"eb\">AGENT OPS · THEME <b>07</b> · ORBITAL BUILD</div>\n   <h1><span>HEAVEN</span><span class=\"l1\">WORKS<em>天工开物</em></span></h1>\n   <div class=\"sub\">总控卫星下令 · 8 台织机喷射光丝 · 项目在织造台上一滴一滴成形</div>\n   <div class=\"sub2\">真实请求 · 数据来自网关用量库 · <b id=\"clock\">--:--:--</b></div>\n  </header>\n  <div class=\"tools pe\">\n   <button class=\"tb\" type=\"button\" data-act=\"mode\">视角<b data-f=\"mode\">环绕</b></button>\n   <button class=\"tb\" type=\"button\" data-series-pick>主题</button>\n   <button class=\"tb\" type=\"button\" data-act=\"full\" data-f=\"full\">全屏</button>\n  </div>\n  <div class=\"strip\"><span class=\"live\">MASTER SAT</span><span>UNITS<b id=\"sSp\">8/8</b></span><span>今日成功<b id=\"sSilk\">0</b></span><span>今日积分<b id=\"sKnot\">0</b></span><span>FPS<b id=\"sFps\">60</b></span></div>\n\n  <aside class=\"col-l\" id=\"colL\">\n   <section class=\"panel swarm pe\">\n    <div class=\"ph\"><span><b>01</b> / 机组阵列 · LOOM UNITS</span><span id=\"swMeta\">8 ONLINE</span></div>\n    <div class=\"sws\" id=\"sws\"></div>\n   </section>\n   <section class=\"panel codep\">\n    <div class=\"ph\"><span><b>05</b> / 执行代码 · LOOM.PY</span><span id=\"codeMeta\">—</span></div>\n    <ol class=\"code\" id=\"code\" aria-label=\"织网脚本实时输出\"></ol>\n   </section>\n  </aside>\n\n  <main class=\"mid\" id=\"mid\">\n   <div class=\"core-cap\" id=\"coreCap\">LISTENING</div>\n   <div class=\"ch l\">\n    <div class=\"kv\">指令队列 · QUEUE<b id=\"cQ\">0</b></div>\n    <div class=\"kv\">心跳 · HEARTBEAT<b id=\"cHb\">0.82<small>Hz</small></b></div>\n   </div>\n   <div class=\"ch r\">\n    <div class=\"kv\">在线机组 · UNITS<b id=\"cSw\">8<small>/ 8</small></b></div>\n    <div class=\"kv\">丝线张力 · TENSION<b id=\"cTen\">0.00<small>kN</small></b></div>\n   </div>\n   <div class=\"core-sub\"><span>MASTER SAT</span><b>总控卫星</b><i id=\"coreSt\">待命</i></div>\n   <div id=\"slabs\"></div>\n   <div class=\"loom\" id=\"loom\"></div>\n  </main>\n\n  <aside class=\"col-r\" id=\"colR\">\n   <section class=\"panel proj pe\">\n    <div class=\"ph\"><span><b>02</b> / 织造项目 · PROJECT</span><span id=\"pjMeta\">07 SECTIONS</span></div>\n    <div class=\"pj\">\n     <div class=\"pj-id\" id=\"pjId\">—</div>\n     <div class=\"pj-pct\" id=\"pjPct\">0%</div>\n     <div class=\"pj-t\" id=\"pjT\">—</div>\n     <div class=\"pj-bar\"><i id=\"pjBar\"></i></div>\n    </div>\n    <ol class=\"steps\" id=\"steps\">\n     <li><span class=\"sn\">01 DISPATCH</span><span class=\"sl\">下达</span><i></i></li>\n     <li><span class=\"sn\">02 SPIN</span><span class=\"sl\">吐丝</span><i></i></li>\n     <li><span class=\"sn\">03 WEAVE</span><span class=\"sl\">织网</span><i></i></li>\n     <li><span class=\"sn\">04 VERIFY</span><span class=\"sl\">校验</span><i></i></li>\n     <li><span class=\"sn\">05 DELIVER</span><span class=\"sl\">交付</span><i></i></li>\n    </ol>\n    <div class=\"pm\">\n     <div><span>织造丝长</span><b id=\"mSilk\">0<small>m</small></b></div>\n     <div><span>织造结点</span><b id=\"mKnot\">0</b></div>\n     <div><span>织片</span><b id=\"mSec\">0/7</b></div>\n     <div><span>用时</span><b id=\"mEl\">00:00</b></div>\n    </div>\n    <div class=\"secs\" id=\"secs\"></div>\n   </section>\n   <section class=\"panel ev\">\n    <div class=\"ph\"><span><b>03</b> / 光丝活动 · SILK ACTIVITY</span><span>近 30s · 每格 2.5s</span></div>\n    <div class=\"heat\"><canvas id=\"heat\" aria-label=\"每台织机最近 30 秒的光丝喷射强度热力格\"></canvas></div>\n    <div class=\"logs\" id=\"log\" aria-label=\"实时请求事件流\"></div>\n   </section>\n   <section class=\"panel deliv\">\n    <div class=\"ph\"><span><b>04</b> / 交付记录 · DELIVERED</span><span id=\"delivMeta\">0 TOTAL</span></div>\n    <div class=\"dl\" id=\"dl\"></div>\n   </section>\n  </aside>\n\n  <footer class=\"sb\">\n   <span class=\"on\">SYSTEM ONLINE</span><span>今日成功 <b id=\"sbDel\">0</b></span><span>今日积分 <b id=\"sbSilk\">0</b></span><span>今日请求 <b id=\"sbKnot\">0</b></span><span>当前项目 <b id=\"sbJob\">—</b></span><span class=\"wm\">DEVELOPED BY @赛博老爸</span>\n  </footer>\n </div>\n\n <div class=\"mini\" id=\"mini\">\n  <div class=\"m-top\">\n   <div class=\"m-title\">HEAVEN WORKS<i>天工开物 · 实时流转</i></div>\n   <div class=\"m-btns pe\">\n    <button class=\"tb\" type=\"button\" data-act=\"mode\">视角<b data-f=\"mode\">环绕</b></button>\n    <button class=\"tb\" type=\"button\" data-series-pick>主题</button>\n   </div>\n  </div>\n  <div class=\"m-bot\">\n   <div class=\"m-cap\" id=\"mCap\">—</div>\n   <div class=\"m-stats\"><div><span>当前项目</span><b id=\"mJob\">—</b></div><div><span>织网进度</span><b id=\"mProg\">—</b></div><div><span>今日成功</span><b id=\"mDel\">0</b></div></div>\n   <div class=\"m-wm\">DEVELOPED BY @赛博老爸</div>\n  </div>\n </div>\n</div></div>\n</div>\n<div class=\"glfail\" id=\"glFail\" hidden>这台设备的浏览器没法显示 3D 画面（WebGL 不可用），面板数据照常在跑。换 Chrome / Edge 打开即可看到机械与织造台。</div>";
 function mountLoom(host, SR, opts){
 "use strict";
 opts = opts || {};
@@ -32,7 +32,9 @@ var AGENTS = (opts && opts.agents && opts.agents.length) ? opts.agents.slice(0, 
 var AGI = {};
 AGENTS.forEach(function (a, i) { AGI[a.id] = i; });
 
-var JOBS = (opts && opts.jobs && opts.jobs.length ? opts.jobs : []);
+var JOBS = (opts && opts.jobs && opts.jobs.length ? opts.jobs : JOB_KINDS.slice(0, 5).map(function (k, i) {
+  return { id: "FLOW-000" + (i + 1), title: "等待真实请求", kind: k, kindName: "FLOW 实时流转", check: AGENTS[i % AGENTS.length].id, secs: [] };
+}));
 
 /* =====================================================================
    2. 数学工具
@@ -575,6 +577,17 @@ AGENTS.forEach(function (a, i) {
     hv: [], rate: 0.6 + Math.random(), cls: "", txt: "", tagTxt: "", lastBeat: a.beat[0] });
 });
 
+/* 数据替换后同步左栏机组标签（阵列 DOM 只在 mount 时建一次） */
+function refreshAgentLabels() {
+  AGENTS.forEach(function (a, i) {
+    var s = SW[i];
+    if (!s) return;
+    var nm = s.el.querySelector(".nm"), role = s.el.querySelector(".role");
+    if (nm) nm.textContent = a.id.toUpperCase();
+    if (role) role.textContent = a.role;
+  });
+}
+
 /* 织机旁的标签（中栏两侧各 4 个） */
 var SPF = [[0.17, 336], [0.26, 290], [0.35, 352], [0.44, 304], [0.56, 304], [0.65, 352], [0.74, 290], [0.83, 336]];
 var SLOTY = [244, 300, 356, 412];
@@ -645,7 +658,7 @@ function renderDeliv() {
     return '<div class="dr' + (r.fresh ? " new" : "") + '"><span>' + r.t + "</span><span>" + r.id + '</span><span class="t">' + esc(r.title) + '</span><span class="d">' + r.d + "</span></div>";
   }).join("");
   DELIV.forEach(function (r) { r.fresh = false; });
-  $("delivMeta").textContent = TEL.deliv + " 笔请求";
+  $("delivMeta").textContent = TEL.deliv + " 笔成功";
 }
 
 /* =====================================================================
@@ -1052,7 +1065,7 @@ var CLAMP_A = [], PORT_TIP = [];
 })();
 var MASTER = MO.length - 1;
 
-var MODELS = JOBS.map(function (j) { var m = new MB(); MODEL_DEFS[j.kind](m); return compileModel(m, NARROW ? 0.018 : 0.011, 5200, { n: NARROW ? 1 : 2, r: 0.014, fill: NARROW ? 500 : 1100 }); });
+var MODELS = JOBS.map(function (j) { var m = new MB(); (MODEL_DEFS[j.kind] || MODEL_DEFS.bridge)(m); return compileModel(m, NARROW ? 0.018 : 0.011, 5200, { n: NARROW ? 1 : 2, r: 0.014, fill: NARROW ? 500 : 1100 }); });
 var SOLIDS = JOBS.map(function () { return { pos: new Float32Array(3), nrm: new Float32Array(3), att: new Float32Array(4), idx: new Uint16Array(3), n: 1, ni: 0, big: false }; });
 var GROUND = buildGround(), CLOUD = buildClouds();
 var SLABM = buildSlab();
@@ -1392,6 +1405,11 @@ function layout() {
   appR = host.getBoundingClientRect();
   L.w = Math.max(1, appR.width); L.h = Math.max(1, appR.height);
   L.narrow = L.w < 760 || L.w / L.h < 1.05;
+  /* 12 号粗体字体会让 min-content 变宽，columns 网格默认 auto 会横向撑破；minmax(0,1fr) 钉住三栏 */
+  if (mid && !mid.style.gridTemplateColumns) mid.style.gridTemplateColumns = "360px minmax(0,1fr) 420px";
+  /* 宿主没给高度（iframe/flex 内 100vh 失效、min-height 可能为 0）时按宽度取 16:9，底部越界也回收，宁可内部留白也不能整屏看不见 */
+  if (L.h < 200) { var hs = Math.round(L.w * 9 / 16); host.style.height = hs + "px"; host.style.minHeight = "0"; appR = host.getBoundingClientRect(); L.h = Math.max(1, appR.height); }
+  else if (appR.bottom > window.innerHeight && window.innerHeight > 240) { host.style.height = Math.max(240, window.innerHeight - appR.top - 12) + "px"; host.style.minHeight = "0"; appR = host.getBoundingClientRect(); L.h = Math.max(1, appR.height); }
   nr.classList.toggle("narrow", L.narrow);
   var fr = fitIn.getBoundingClientRect();
   L.bs = Math.min(fr.width / 1920, fr.height / 1080) || 0.2;
@@ -1449,8 +1467,11 @@ function projStage(v) {
    ===================================================================== */
 var PHASES = ["dispatch", "spin", "weave", "verify", "deliver", "unravel"];
 var PD = { dispatch: 2.8, spin: 2.3, verify: 2.8, deliver: 3.0, unravel: 2.2 };
-var ST = { job: 0, ph: 0, t: 0, prog: [], start: [], dur: [], doneF: [], startF: [], grow: 0, desc: 0, verY: -9, del: 0, dis: 0, pulse: -1, focus: -1, focusT: 0, jobT0: 0, weaveT: 14, cardsOn: 0, tension: 0.4 };
+var ST = { job: 0, ph: 0, t: 0, prog: [], start: [], dur: [], doneF: [], startF: [], grow: 0, desc: 0, verY: -9, del: 0, dis: 0, pulse: -1, focus: -1, focusT: 0, jobT0: 0, weaveT: 14, cardsOn: 0, tension: 0.4, evv: 0 };
 var now = 0;
+/* 已经进过事件流的 id：宿主每 2 秒重推整份列表，靠它只补新事件 */
+var seenEv = Object.create(null);
+var LIVE_EVENTS = [];
 function job() { return JOBS[ST.job]; }
 function phDur(k) { return k === "weave" ? ST.weaveT : PD[k]; }
 function planJob() {
@@ -1463,18 +1484,47 @@ function planJob() {
   }
   ST.weaveT = mx + 0.5;
 }
+/* 实时请求项目：工位 0 是进行中，工位 1..4 是已交付（最新在前），全部来自宿主推送的真实事件 */
+function liveJob() { return JOBS[0] || job(); }
+/* 阶段由耗时与结果回推（用量库里只有这两列）：失败→校验、≥30s→织网、≥5s→吐丝、其余→下达 */
+var EV_STAGES = ["dispatch", "spin", "weave", "verify"];
+function evStage(ev) { return EV_STAGES[clamp(Number(ev && ev.stage) || 0, 0, 3)]; }
+/* 最近 3 条真实事件进滚动条；没有真实事件时返回空数组，由组件自己的演示数据兜底 */
+function evRows() {
+  if (!ST.evv) return null;
+  /* 每次刷新都按最新一条重建，否则先到的旧事件会一直钉在滚动条上 */
+  return (LIVE_EVENTS || []).slice(0, 3).map(function (r) {
+    var en = evStage(r).toUpperCase(), tag = r.ok ? "OK" : "FAIL";
+    return { id: r.id, job: "FLOW-" + r.id, ag: gwText(r.account, "账号"), task: gwTrunc(gwText(r.quotaModel || r.model, "模型") + " · " + gwText(r.client, "调用端"), 22), st: pad(r.stage + 1, 2), en: en, tag: tag, stage: r.stage, credit: Number(r.credit) || 0, ok: r.ok };
+  });
+}
+/* 织造台进度全部来自真实用量（组件里剩下的硬编码节奏只作缺省数据时的兜底，一旦有真实事件就整体顶掉）：
+   已交付笔数 = 今日成功 - 今日请求（成功后即出事件），结点 = 今日请求总量 */
+function liveProgress() {
+  var reqs = Math.max(0, Number(TEL.knots) || 0), deliv = Math.max(0, Number(TEL.deliv) || 0);
+  var nsec = (liveJob().secs || []).length;
+  return { done: deliv, pending: Math.max(0, reqs - deliv), total: reqs, p: reqs ? clamp(deliv / reqs, 0, 1) : 0, knots: reqs, secs: Math.min(reqs, nsec || reqs), live: reqs };
+}
+/* 实时分支：按机组下标取当前真实事件（机组数组按模型名映射，每格 ag 指向对应模型机组） */
+function secOfLiveAgent(a) {
+  var secs = liveJob().secs || [];
+  for (var i = 0; i < secs.length; i++) if (secs[i] && secs[i].ag === "model-" + a) return i;
+  return -1;
+}
 function secOfAgent(a) { var s = job().secs; for (var i = 0; i < s.length; i++) if (AGI[s[i].ag] === a) return i; return -1; }
 function enterPhase() {
+  if (ST.evv) return;
   var k = PHASES[ST.ph], j = job();
   if (k === "dispatch") { ST.pulse = 0; log(null, "DISPATCH", "下达 " + j.id + " " + j.title + " · " + j.secs.length + " 个织片"); }
   if (k === "spin") log(null, "SPIN", "机组吐丝 · 挂上 " + j.secs.length + " 个织位");
   if (k === "weave") log(null, "WEAVE", "开始织网 · 3 路并行");
   if (k === "verify") log(AGI[j.check], "VERIFY", "全网校验 · " + fmt(curModel().n) + " 个结点");
-  if (k === "deliver") { TEL.deliv = Math.max(0, TEL.deliv - 1); ST.pulse = 0; log(null, "DELIVER", "交付 " + j.id + " " + j.title + " ✓"); addDelivery(j); }
+  if (k === "deliver") { ST.pulse = 0; log(null, "DELIVER", "交付 " + j.id + " " + j.title + " ✓"); addDelivery(j); }
   if (k === "unravel") log(null, "RESET", "收网 · 准备下一个项目");
   codePhase(k);
 }
 function addDelivery(j) {
+  if (ST.evv) return;
   DELIV.unshift({ t: hms().slice(0, 5), id: j.id, title: j.title, d: mmss((now - ST.jobT0) * 5), fresh: true });
   if (DELIV.length > 4) DELIV.length = 4;
   renderDeliv();
@@ -1483,7 +1533,8 @@ function nextJob() {
   ST.job = (ST.job + 1) % JOBS.length;
   ST.ph = 0; ST.t = 0; ST.jobT0 = now;
   DROPS.length = 0; SPL.length = 0;
-  planJob(); uploadModel(); syncCols(); buildJobDom(); buildStrands(); enterPhase();
+  /* 真实模式下只靠 2 秒轮询重排，不按动画过场换项目 */
+  planJob(); uploadModel(); syncCols(); if (!ST.evv) { buildJobDom(); buildStrands(); enterPhase(); }
 }
 function startSec(i) { var s = job().secs[i]; ST.startF[i] = 1; log(AGI[s.ag], "WEAVE", pad(i + 1, 2) + " " + s.n + " ← " + s.task); codeSecStart(i); }
 function doneSec(i) { var s = job().secs[i]; ST.doneF[i] = 1; ST.prog[i] = 1; log(AGI[s.ag], "COMMIT", s.task + " 完成 · " + fmt(curModel().secCount[i]) + " 结点"); codeSecDone(i); }
@@ -1511,7 +1562,6 @@ function updateState(dt) {
       if (q >= 1 && !ST.doneF[i]) doneSec(i);
       if (q > 0 && q < 1) act++;
     }
-    TEL.silk += dt * 0.0042 * act; TEL.knots += dt * (90 + Math.random() * 140) * act;
   }
   else if (k === "verify") { ST.grow = 1; ST.verY = -0.06 + 1.26 * ease(p); for (i = 0; i < n; i++) ST.prog[i] = 1; }
   else if (k === "deliver") { ST.grow = 1; ST.del = Math.sin(Math.PI * clamp(p, 0, 1)); }
@@ -1900,16 +1950,115 @@ var uiAcc = 0, beatAcc = 0, fpsAcc = 0, fpsN = 0, fpsVal = 60, histAcc = 0;
 var EYE = { dispatch: "下达任务 · DISPATCH", spin: "机组吐丝 · SPINNING", weave: "正在织网 · NOW WEAVING", verify: "全网校验 · VERIFYING", deliver: "交付卫星 · DELIVERING", unravel: "收网 · RELEASING" };
 var CAP = { dispatch: "DISPATCHING", spin: "SPINNING", weave: "WEAVING", verify: "VERIFYING", deliver: "RECEIVING", unravel: "LISTENING" };
 var CST = { dispatch: "下令中", spin: "吐丝中", weave: "织网中", verify: "校验中", deliver: "接收交付", unravel: "待命" };
-function stepIndex(k) { return k === "dispatch" ? 0 : k === "spin" ? 1 : k === "weave" ? 2 : k === "verify" ? 3 : 4; }
+/* 真实事件阶段：下达→0、吐丝→1、织网→2、校验→3；没有真实事件时才用组件自带过场 */
+function liveStep() {
+  var ms = 0, any = false, i, secs = liveJob().secs;
+  for (i = 0; i < secs.length; i++) { if (secs[i] && secs[i].ok !== null && secs[i].ok !== undefined) { any = true; ms = Math.max(ms, Number(secs[i].ms) || 0); } }
+  if (!ST.evv || !any) return null;
+  return ms >= 30000 ? 2 : ms >= 5000 ? 1 : 0;
+}
+function stepIndex(k) { var ls = liveStep(); return ls === null ? (k === "dispatch" ? 0 : k === "spin" ? 1 : k === "weave" ? 2 : k === "verify" ? 3 : 4) : ls; }
 function stepProgress(k) {
-  if (k === "deliver") return ST.t / (PD.deliver + PD.unravel);
-  if (k === "unravel") return (PD.deliver + ST.t) / (PD.deliver + PD.unravel);
+  var n = job().secs.length, i, doneN = 0;
+  /* 织网/校验按真实织片完成数，交付按「先织后交」，否则进度条与 0/N 自相矛盾 */
+  if (k === "weave" || k === "verify") { for (i = 0; i < n; i++) if (ST.prog[i] >= 1) doneN++; return n ? doneN / n : 0; }
+  if (k === "deliver") { var ls2 = liveStep(); if (ls2 !== null) return ls2 >= 3 ? 1 : 0.75 + 0.25 * (PD.deliver + ST.t) / (PD.deliver + PD.unravel); return clamp((PD.deliver + ST.t) / (PD.deliver + PD.unravel), 0, 1); }
+  if (k === "unravel") return 1;
   return ST.t / phDur(k);
+}
+/* 实时分支的织位卡：只用真实进度/结果，避免再走下面按组件节奏的分支 */
+function syncCardDom(n, k, si) {
+  var secs = liveJob().secs || [];
+  for (var i = 0; i < cardEls.length; i++) {
+    var ce = cardEls[i], se = secEls[i], p = ST.prog[i], sc = secs[i];
+    var on = !!sc && p > 0 && p < 1, dn = !!sc && (p >= 1 || sc.ok === false);
+    var cls = (!sc ? "idle" : on ? "on" : dn ? "done" : "");
+    setCls(ce, cls, "lc");
+    var pc = dn ? 100 : Math.round(p * 100);
+    if (sc) {
+      var tEl = ce.el.querySelector(".lc-t"), hEl = ce.el.querySelector(".lc-h span");
+      if (tEl) setTxt(tEl, gwText(sc.task, "实时请求"));
+      if (hEl) setTxt(hEl, pad(i + 1, 2) + " · " + gwText(sc.en, "FLOW"));
+      var nb = se.el.querySelector(".n b"), ne = se.el.querySelector(".n span em");
+      if (nb) setTxt(nb, gwText(sc.n, "请求") + " · " + gwText(sc.task, "实时请求"));
+      var ag = AGENTS[AGI[sc.ag]] || AGENTS[i];
+      if (ne && ag) setTxt(ne, "U" + pad((AGI[sc.ag] >= 0 ? AGI[sc.ag] : i) + 1, 2) + " " + ag.id);
+    }
+    setTxt(ce.p, !sc ? "0%" : dn ? (sc.ok === false ? "FAIL" : "✓ OK") : pc + "%");
+    ce.bar.style.width = pc + "%";
+    setCls(se, (on ? "on" : dn ? "done" : "") + (ST.focus === i ? " focus" : ""), "sr");
+    setTxt(se.p, !sc ? "0%" : dn ? (sc.ok === false ? "FAIL" : "✓ OK") : Math.round(p * 100) + "%");
+    se.bar.style.width = Math.round(p * 100) + "%";
+  }
 }
 function setCls(o, cls, base) { if (o.cls !== cls) { o.cls = cls; o.el.className = base + (cls ? " " + cls : ""); } }
 function setTxt(el, s) { if (el.textContent !== s) el.textContent = s; }
 function updateUI(dt) {
   var k = PHASES[ST.ph], j = job(), m = curModel(), n = j.secs.length, si = stepIndex(k), i;
+  var ld = ST.evv ? liveJob() : j;
+  /* 有真实事件后组件按真实数据定格：05 DELIVER（交付计数），进度条跟今日成功率，织位显示真实请求的进度/结果 */
+  if (ST.evv) {
+    var lp = liveProgress(), nsec = ld.secs.length || 1, secs = lp.secs, jq = 0;
+    ST.ph = 4; ST.t = 0; ST.dis = 0; ST.desc = 1; ST.grow = 1; ST.cardsOn = n, k = PHASES[ST.ph], si = stepIndex(k);
+    for (i = 0; i < n; i++) {
+      var sc = ld.secs[i];
+      var q0 = !sc ? 0 : sc.ok === false ? 0 : sc.ok ? 1 : clamp(0.15 + 0.7 * Math.min(1, (Number(sc.ms) || 0) / 30000), 0.15, 0.85);
+      ST.prog[i] = q0; ST.startF[i] = sc ? 1 : 0; ST.doneF[i] = sc && (q0 >= 1 || sc.ok === false) ? 1 : 0;
+      if (sc && (sc.ok === false || (q0 > 0 && q0 < 1))) jq++;
+    }
+    ST.del = clamp(lp.p, 0, 1);
+    setTxt($("mSec"), (ld.secs || []).filter(function (x) { return x && x.ok; }).length + "/" + nsec);
+    setTxt($("mKnot"), fmt(lp.knots));
+    setTxt($("mSilk"), fmt(lp.knots * 0.41) + "<small>m</small>");
+    setTxt($("pjId"), ld.id + " · " + gwText(ld.title, "实时流转"));
+    setTxt($("pjT"), gwText(ld.title, "实时流转"));
+    setTxt($("mEl"), ld.t0 ? fmt(ld.t0 / 1000) + "s" : "--");
+    setTxt($("cQ"), String(jq));
+    setTxt($("pjPct"), Math.round(lp.p * 100) + "%");
+    $("pjBar").style.width = (clamp(lp.p, 0, 1) * 100).toFixed(1) + "%";
+    $("cHb").innerHTML = (0.8 + 0.06 * Math.sin(now * 0.7) + Math.random() * 0.02).toFixed(2) + "<small>Hz</small>";
+    $("cTen").innerHTML = (ST.tension * 1.8 + Math.random() * 0.04).toFixed(2) + "<small>kN</small>";
+    /* 5 个阶段：按最新请求的耗时/结果定格（下达→吐丝→织网→校验），交付步跟今日交付比例 */
+    var ls = liveStep(), stab = si;
+    for (i = 0; i < 5; i++) {
+      var li = stepEls[i]; if (!li) continue;
+      li.className = i < stab ? "done" : i === stab ? "on" : "";
+      li.querySelector("i").style.setProperty("--p", i < stab ? 1 : i === stab ? (ls === 0 ? 0.55 + 0.45 * (lp.p || 0) : 1) : 0);
+    }
+    setTxt($("coreCap"), CAP[k]);
+    setTxt($("coreSt"), CST[k]);
+    setTxt($("codeMeta"), ld.id + " · " + (EV_STAGES[ls || 0] || "deliver").toUpperCase());
+    for (i = 0; i < 8; i++) {
+      var g2 = SW[i], sl2 = SLAB[i], a2 = AGENTS[i];
+      var sec2 = secOfLiveAgent(i);
+      var sp = sec2 >= 0 && ld.secs[sec2] ? ld.secs[sec2] : null;
+      var tagSt = sp ? (sp.ok === false ? "校验失败" : sp.ok ? "已交付" : "流转中") : "待命";
+      var tagEn = sp ? (sp.ok === false ? "FAIL" : sp.ok ? "DONE" : "FLOW") : "IDLE";
+      var task2 = sp ? sp.task : "等待真实请求";
+      g2.rate += ((sp ? 1.6 : 0.3) - g2.rate) * Math.min(1, dt * 4);
+      setCls(g2, sp && !sp.ok ? "done" : sp ? "on" : "", "sw");
+      setTxt(g2.t, task2);
+      setTxt(g2.tag, tagSt + " " + tagEn);
+      g2.bar.style.width = clamp(g2.rate / 6, 0.02, 1) * 100 + "%";
+      setTxt(g2.v, g2.rate.toFixed(1));
+      setCls(sl2, sp ? "on" : "", "slab " + sl2.side);
+      setTxt(sl2.t, sp ? sp.n + " · " + tagSt : "待命 · " + a2.role);
+      setTxt(sl2.k, tagEn + " · " + g2.rate.toFixed(1) + " m/s");
+    }
+    setTxt($("swMeta"), (ld.secs.length || 0) + " ACTIVE · 8 ONLINE");
+    setTxt($("sSilk"), fmt(TEL.silk)); setTxt($("sKnot"), fmt(TEL.knots));
+    setTxt($("sbDel"), fmt(TEL.deliv)); setTxt($("sbSilk"), fmt(TEL.silk)); setTxt($("sbKnot"), fmt(TEL.knots));
+    setTxt($("clock"), hms());
+    setTxt($("mCap"), CAP[k] + " · " + gwText(ld.title, "实时流转"));
+    setTxt($("mJob"), ld.id);
+    setTxt($("mProg"), (ld.secs || []).filter(function (x) { return x && x.ok; }).length + " / " + nsec);
+    setTxt($("mDel"), fmt(TEL.deliv));
+    setTxt($("sbJob"), ld.id);
+    setTxt($("delivMeta"), fmt(TEL.deliv) + " 笔成功");
+    syncCardDom(n, k, si);
+    renderHeat();
+    return;
+  }
   stepEls.forEach(function (li, idx) {
     var cls = idx < si ? "done" : idx === si ? "on" + (idx === 2 ? " hot" : "") : "";
     if (li.className !== cls) li.className = cls;
@@ -1921,18 +2070,20 @@ function updateUI(dt) {
   var doneN = 0, knots = 0, startedN = 0;
   for (i = 0; i < n; i++) { if (ST.prog[i] >= 1) doneN++; if (ST.prog[i] > 0) startedN++; knots += ST.prog[i] * m.secCount[i]; }
   if (k === "unravel") { doneN = n; knots = m.n; }
-  var jp = knots / m.n;
-  setTxt($("pjPct"), Math.round(jp * 100) + "%");
-  $("pjBar").style.width = (jp * 100).toFixed(1) + "%";
-  $("mSilk").innerHTML = fmt(knots * 0.41) + "<small>m</small>";
+  /* 真实数据在函数开头的 ST.evv 分支已处理并 return；这里只剩演示排程 */
+  var jp = k === "unravel" ? 1 : clamp(stepProgress(k), 0, 1);
   setTxt($("mKnot"), fmt(knots));
   setTxt($("mSec"), doneN + "/" + n);
   setTxt($("mEl"), mmss((now - ST.jobT0) * 5));
   setTxt($("cQ"), String(k === "dispatch" ? n - ST.cardsOn + 3 : k === "weave" ? n - startedN : 0));
+  setTxt($("mSilk"), fmt(knots * 0.41) + "<small>m</small>");
+  setTxt($("pjPct"), Math.round(jp * 100) + "%");
+  $("pjBar").style.width = (clamp(jp, 0, 1) * 100).toFixed(1) + "%";
   $("cHb").innerHTML = (0.8 + 0.06 * Math.sin(now * 0.7) + Math.random() * 0.02).toFixed(2) + "<small>Hz</small>";
   $("cTen").innerHTML = (ST.tension * 1.8 + Math.random() * 0.04).toFixed(2) + "<small>kN</small>";
+  var phLive = ST.evv >= 4 && ST.evv < 6;
   for (i = 0; i < cardEls.length; i++) {
-    var ce = cardEls[i], se = secEls[i], p = ST.prog[i], on = k === "weave" && p > 0 && p < 1, dn = p >= 1 || k === "unravel";
+    var ce = cardEls[i], se = secEls[i], p = ST.prog[i], on = (phLive || k === "weave") && p > 0 && p < 1, dn = p >= 1 || k === "unravel";
     var vis = k !== "dispatch" || i < ST.cardsOn;
     var cls = (!vis ? "idle" : on ? "on" : dn ? "done" : "") + (ST.focus === i ? " focus" : "");
     setCls(ce, cls, "lc");
@@ -1950,19 +2101,19 @@ function updateUI(dt) {
     g.rate = Math.max(0.05, g.rate);
     var cls2 = st.act >= 0.9 ? "on" : (st.en === "DONE" ? "done" : "");
     setCls(g, cls2, "sw");
-    var task = st.sec >= 0 ? j.secs[st.sec].task : (st.en === "VERIFY" || st.en === "PATROL" ? "全网巡检 · " + j.title : g.lastBeat);
+    var task = st.sec >= 0 && ld.secs[st.sec] ? ld.secs[st.sec].task : (st.en === "VERIFY" || st.en === "PATROL" ? "全网巡检 · " + j.title : g.lastBeat);
     setTxt(g.t, task);
     setTxt(g.tag, st.st + " " + st.en);
     g.bar.style.width = clamp(g.rate / 6, 0.02, 1) * 100 + "%";
     setTxt(g.v, g.rate.toFixed(1));
     setCls(sl, st.act >= 0.9 ? "on" : "", "slab " + sl.side);
-    setTxt(sl.t, st.sec >= 0 ? j.secs[st.sec].n + " · " + st.st : st.st + " · " + a.role);
+    setTxt(sl.t, st.sec >= 0 && ld.secs[st.sec] ? ld.secs[st.sec].n + " · " + st.st : st.st + " · " + a.role);
     setTxt(sl.k, st.en + " · " + g.rate.toFixed(1) + " m/s");
   }
   var act = 0; for (i = 0; i < 8; i++) if (SPS[i] && SPS[i].act >= 0.9) act++;
   setTxt($("swMeta"), act + " WEAVING · 8 ONLINE");
-  setTxt($("sSilk"), TEL.silk.toFixed(2)); setTxt($("sKnot"), fmt(TEL.knots));
-  setTxt($("sbDel"), fmt(TEL.deliv)); setTxt($("sbSilk"), TEL.silk.toFixed(2)); setTxt($("sbKnot"), fmt(TEL.knots));
+  setTxt($("sSilk"), fmt(TEL.deliv)); setTxt($("sKnot"), fmt(TEL.silk));
+  setTxt($("sbDel"), fmt(TEL.deliv)); setTxt($("sbSilk"), fmt(TEL.silk)); setTxt($("sbKnot"), fmt(TEL.knots));
   setTxt($("clock"), hms());
   renderHeat();
   setTxt($("mCap"), EYE[k] + " · " + j.title); setTxt($("mJob"), j.id); setTxt($("mProg"), doneN + " / " + n); setTxt($("mDel"), fmt(TEL.deliv));
@@ -2019,6 +2170,7 @@ function pushHist() {
   }
 }
 function heartbeat() {
+  if (ST.evv) return;
   var i = Math.floor(Math.random() * AGENTS.length), a = AGENTS[i], b = a.beat[Math.floor(Math.random() * a.beat.length)];
   SW[i].lastBeat = b;
   log(i, ["SYNC", "FETCH", "KNOT", "CHECK", "EMBED"][Math.floor(Math.random() * 5)], b);
@@ -2123,7 +2275,7 @@ function frame(ts) {
   now += sdt;
   if (!dragging) { yawDrag += yawVel * dt; pitchDrag += pitchVel * dt; yawVel *= Math.pow(0.04, dt); pitchVel *= Math.pow(0.04, dt); }
   VIEW = viewMat(dt);
-  updateState(sdt);
+  if (!ST.evv) updateState(sdt);
   computeSpiders(now);
   updateMachines(dt, now);
   var c = fx, d = L.dpr;
@@ -2153,7 +2305,7 @@ function frame(ts) {
   uiAcc += dt; beatAcc += dt; fpsAcc += dt; fpsN++; histAcc += dt;
   if (uiAcc > 0.12) { updateUI(uiAcc); uiAcc = 0; }
   if (histAcc > 0.14) { pushHist(); histAcc = 0; }
-  if (beatAcc > 1.5) { beatAcc = Math.random() * 0.6; if (PHASES[ST.ph] !== "weave" || Math.random() < 0.5) heartbeat(); }
+  if (beatAcc > 1.5) { beatAcc = Math.random() * 0.6; if (ST.evv || PHASES[ST.ph] !== "weave" || Math.random() < 0.5) heartbeat(); }
   if (fpsAcc > 0.5) { fpsVal = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; setTxt($("sFps"), String(fpsVal)); }
 }
 
@@ -2201,8 +2353,9 @@ var keyH = function (e) {
 document.addEventListener("keydown", keyH);
 (opts.cleanups || []).push(function () { document.removeEventListener("keydown", keyH); });
 
-/* ---------- 开场 ---------- */
+/* ---------- 开场：先量容器再建几何，宽容器直接用整块板面 ---------- */
 renderDeliv();
+layout();
 planJob(); syncCols(); buildJobDom(); buildStrands(); uploadModel();
 ST.jobT0 = 0;
 enterPhase();
@@ -2219,31 +2372,68 @@ layout();
 for (var w2 = 0; w2 < 24; w2++) pushHist();
 // 调试用：host.__jump('weave') / .__next() / .__ff(5)
   api.__gwReplaceData = function (data) {
+    data = data || {};
     if (!data.jobs || !data.jobs.length) return;
     for (var q = 0; q < Math.min(data.jobs.length, JOBS.length); q++) {
       JOBS[q] = data.jobs[q];
     }
     if (ST.job >= JOBS.length) ST.job = 0;
+    data.agents = Array.isArray(data.agents) ? data.agents : [];
+    /* 真实事件：按 id 去重后留在 LIVE_EVENTS，供滚动条与缺陷复检使用 */
+    if (data.events && data.events.length) {
+      var keep = [], has = Object.create(null);
+      (data.events || []).forEach(function (x) { if (x && x.id && !has[x.id]) { has[x.id] = 1; keep.push(x); } });
+      LIVE_EVENTS = keep.slice(0, 40).map(function (x) { x.stage = typeof x.stage === "number" ? x.stage : EV_STAGES.indexOf(evStage(x)); return x; });
+    }
+    /* 真实事件到达即入交付记录（交付台上织出的就是刚完成的那一条），宿主重推不会重复插 */
+    for (var dq = (data.events || []).length - 1; dq >= 0; dq--) {
+      var de = data.events[dq];
+      if (!de || !de.id || seenEv[String(de.id)] || !(de.ok || de.ts)) continue;
+      DELIV.unshift({ t: gwClock(de.ts), id: "FLOW-" + de.id, title: gwTrunc(gwText(de.client, "调用端") + " → " + gwText(de.account, "账号") + " · " + gwText(de.quotaModel || de.model, "模型"), 30), d: gwText(de.ms, "0") + "ms", fresh: true });
+    }
+    if (DELIV.length > 4) DELIV.length = 4;
+    if (DELIV.length) renderDeliv();
     for (var g = 0; g < Math.min(data.agents.length, AGENTS.length); g++) {
       AGENTS[g] = data.agents[g];
     }
     AGI = {}; AGENTS.forEach(function (a, i) { AGI[a.id] = i; });
-    buildJobDom(); syncButtons();
+    refreshAgentLabels();
+    /* 第一次收到真实事件：把组件自带的默认排程换成真实请求清单，让织片/代码/交付都指向真实请求 */
+    if (!ST.evv && data.events && data.events.length) {
+      JOBS.length = 0;
+      for (var rj = 0; rj < data.jobs.length; rj++) JOBS.push(data.jobs[rj]);
+      ST.job = 0; ST.ph = 0; ST.t = 0; ST.jobT0 = now; DROPS.length = 0; SPL.length = 0;
+      planJob(); uploadModel(); syncCols(); buildJobDom(); buildStrands();
+      ST.evv = data.events.length;
+      syncButtons();
+    }
+    /* 实时模式下宿主每 2 秒重推同一批 job：不再重建卡片 DOM，避免每轮重置进度与焦点 */
+    if (ST.evv && ST.job >= JOBS.length) ST.job = 0;
+    // 遥测落地：即使本次没有新事件，顶部真实数字也必须刷新
+    if (data.telemetry) { TEL = data.telemetry; renderDeliv(); }
+    // 交付记录由组件按事件到达顺序自己入队，宿主重复推送同一条不会再插一次
     if (!data.events || !data.events.length) {
       LOG = [];
-      if (logBox) logBox.innerHTML = "";
+      if (logBox) logBox.innerHTML = '<div class="lr"><span>--:--</span><span class="x">暂无流转事件</span></div>';
       return;
     }
-    LOG = [];
-    var changed = [];
-    for (var e = 0; e < Math.min(data.events.length, 6); e++) {
-      var ev = data.events[e];
-      changed.push({ t: hms(), a: null, v: ev.ok ? "OK" : "FAIL", x: gwText(ev.client, "调用端") + " → " + gwText(ev.account, "账号") + " · " + gwText(ev.quotaModel || ev.model, "模型"), fresh: true });
+    /* 宿主每次推送整个事件列表，最新在前：按时间正序补新、最旧的插到顶部，否则 6 条永远不变 */
+    var changed = [], fresh = [], q;
+    for (q = data.events.length - 1; q >= 0; q--) {
+      var ev0 = data.events[q], eid = String(ev0.id);
+      if (!ev0.id || !seenEv[eid]) fresh.push(ev0);
     }
-    if (changed.length) { LOG = changed.concat(LOG).slice(0, 14); logBox.innerHTML = LOG.map(function (r) { var who = r.a == null ? '<span class="a" style="--c:#9cd0ff">GW</span>' : '<span class="a" style="--c:' + AGENTS[r.a].c + '">U' + pad(r.a + 1, 2) + "</span>"; return '<div class="lr' + (r.fresh ? ' fresh' : '') + '"><span>' + r.t + "</span>" + who + '<span class="x">' + esc(r.v + " · " + r.x) + "</span></div>"; }).join(""); LOG.forEach(function (r) { r.fresh = false; }); }
-    if (data.delivery && data.delivery.list && data.delivery.list.length) { DELIV = data.delivery.list.slice(0, 4); renderDeliv(); }
-    LOG = [];
-    if (data.telemetry) { TEL = data.telemetry; renderDeliv(); }
+    for (q = 0; q < fresh.length; q++) seenEv[String(fresh[q].id)] = 1;
+    ST.evv = data.events.length;
+    for (var e = 0; e < fresh.length; e++) {
+      var ev = fresh[e];
+      changed.push({ t: gwText(ev.time, hms().slice(0, 5)), a: null, v: ev.ok ? "OK" : "FAIL", x: gwText(ev.client, "调用端") + " → " + gwText(ev.account, "账号") + " · " + gwText(ev.quotaModel || ev.model, "模型"), fresh: true });
+    }
+    if (changed.length) {
+      LOG = changed.concat(LOG).slice(0, 14);
+      logBox.innerHTML = LOG.map(function (r) { var who = r.a == null ? '<span class="a" style="--c:#9cd0ff">GW</span>' : '<span class="a" style="--c:' + AGENTS[r.a].c + '">U' + pad(r.a + 1, 2) + "</span>"; return '<div class="lr' + (r.fresh ? ' fresh' : '') + '"><span>' + r.t + "</span>" + who + '<span class="x">' + esc(r.v + " · " + r.x) + "</span></div>"; }).join("");
+      LOG.forEach(function (r) { r.fresh = false; });
+    }
   };
 api.__jump = function (phase) {
   var i = PHASES.indexOf(phase), n = job().secs.length, q; if (i < 0) return;
@@ -2252,58 +2442,124 @@ api.__jump = function (phase) {
 };
 api.__next = function () { nextJob(); };
 api.__ff = function (sec) { for (var t = 0; t < sec; t += 0.05) { now += 0.05; updateState(0.05); computeSpiders(now); updateMachines(0.05, now); stepDrops(0.05); codeStep(0.05); } };
-api.__st = function () { var m = curModel(); return { job: job().id, phase: PHASES[ST.ph], t: ST.t, pts: m.n, idx: m.ni, ground: GROUND.n, mesh: MO.map(function (o) { return o.V.length / 3; }).join(","), prog: ST.prog.slice(), heads: HEADS.map(function (h) { return [+h.p[0].toFixed(2), +h.w.toFixed(2), +h.p[2].toFixed(2)]; }) }; };
+api.__st = function () { var m = curModel(); return { job: job().id, live: ST.evv ? liveProgress() : null, phase: PHASES[ST.ph], t: ST.t, pts: m.n, idx: m.ni, ground: GROUND.n, mesh: MO.map(function (o) { return o.V.length / 3; }).join(","), prog: ST.prog.slice(), heads: HEADS.map(function (h) { return [+h.p[0].toFixed(2), +h.w.toFixed(2), +h.p[2].toFixed(2)]; }) }; };
 var stopped = false, rafId = 0;
 function safeFrame(ts) { if (stopped) return; frame(ts); rafId = requestAnimationFrame(safeFrame); }
 api.__gwStop = function () { if (stopped) return; stopped = true; if (rafId) cancelAnimationFrame(rafId); (opts.cleanups || []).forEach(function (fn) { try { fn(); } catch (e) {} }); };
 rafId = requestAnimationFrame(safeFrame);
 return api;
 }
+function gwTrunc(v, n) { var s = gwText(v, ''); return s.length > n ? s.slice(0, n) + '…' : s; }
 function gwText(v, fallback) { var s = v == null ? '' : String(v); return s.trim() || fallback; }
+/* 事件时间只有数字 ts（毫秒时间戳），统一换算成上海时区的 HH:MM */
+function gwClock(ts) {
+  var n = Number(ts);
+  if (!isFinite(n) || n <= 0) return "--:--";
+  if (n < 1e12) n = n * 1000;
+  var d = new Date(n + 8 * 3600 * 1000);
+  var hh = d.getUTCHours(), mm = d.getUTCMinutes();
+  return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm;
+}
 function gwColor(i) { var palette = ['#8fe3b9','#8cc8ff','#f2b872','#f0a6c4','#72d4d0','#b9a6ff','#d6df7c','#ff9f8c']; return palette[i % palette.length]; }
 function gwCeil(n, size) { return Math.max(1, Math.ceil((Number(n) || 0) / size)); }
 function gwLabel(value, prefix) { var s = gwText(value, ''); return s ? prefix + s.slice(0, 8) : ''; }
+/* 6 种织机造型（MODEL_DEFS 的键）：挂载时就要逐一建模，空列表会直接让 mountLoom 抛错 */
+var JOB_KINDS = ['bridge', 'stadium', 'web', 'drone', 'dc', 'pagoda'];
+
 function gwMapData(data) {
   var CJK = /[\u3400-\u9fff]/;
   function trunc(v, n) { var s = gwText(v, ''); return s.length > n ? s.slice(0, n) + '…' : s; }
   function en(v) { var s = gwText(v, ''); return CJK.test(s) ? 'CN' : s.toUpperCase().replace(/[^A-Z0-9]+/g, '-').slice(0, 16) || 'ITEM'; }
 
-  var d = data || {}, accounts = Array.isArray(d.accounts) ? d.accounts : [], events = Array.isArray(d.events) ? d.events : [], groups = Array.isArray(d.usage && d.usage.groups) ? d.usage.groups : (Array.isArray(d.groups) ? d.groups : []);
+  var d = data || {};
+  var accounts = Array.isArray(d.accounts) ? d.accounts : [];
+  var events = Array.isArray(d.events) ? d.events : [];
+  var usage = d.usage || {};
+  var groups = Array.isArray(usage.groups) ? usage.groups : (Array.isArray(d.groups) ? d.groups : []);
+  var summary = usage.summary || d.summary || null;
+
+  /* 模型名：分组 key（groupBy=model 的真实模型）→ 账号模型清单 → 事件里回显的模型 */
   var modelNames = [], seen = Object.create(null);
-  for (var a0 = 0; a0 < accounts.length; a0++) { var am0 = gwText(accounts[a0].models && accounts[a0].models[0], ''); if (am0 && !seen[am0]) { seen[am0] = 1; modelNames.push(am0); } }
-  for (var i = 0; i < events.length; i++) { var m = gwText(events[i].quotaModel || events[i].model, ''); if (m && !seen[m]) { seen[m] = 1; modelNames.push(m); } }
-  for (var j = 0; j < groups.length; j++) { var mg = gwText(groups[j].model || groups[j].name, ''); if (mg && !seen[mg]) { seen[mg] = 1; modelNames.push(mg); } }
-  if (!modelNames.length) modelNames.push('未识别模型');
+  function pushModel(v) { var s = gwText(v, ''); if (s && !seen[s]) { seen[s] = 1; modelNames.push(s); } }
+  for (var j = 0; j < groups.length; j++) pushModel(groups[j].key || groups[j].model || groups[j].name);
+  /* 分组缺省时才退回账号/事件里的模型名，避免同屏混入两套口径 */
+  if (!modelNames.length) {
+    for (var a0 = 0; a0 < accounts.length; a0++) pushModel(accounts[a0].models && accounts[a0].models[0]);
+  }
+  if (!modelNames.length) {
+    for (var i = 0; i < events.length; i++) pushModel(events[i].quotaModel || events[i].model);
+  }
+  if (!modelNames.length) modelNames.push('暂无数据');
   if (modelNames.length > 8) modelNames = modelNames.slice(0, 8);
+
   var palette = ['#8fe3b9','#8cc8ff','#f2b872','#f0a6c4','#72d4d0','#b9a6ff','#d6df7c','#ff9f8c'];
   var agents = modelNames.map(function (name, idx) { return { id: 'model-' + idx, role: trunc(name, 12), c: palette[idx], beat: ['映射真实请求', '模型通道在线', '等待新事件'] }; });
-  var slotCount = Math.min(7, Math.max(1, accounts.length | 0));
-  var bucketSize = Math.max(1, gwCeil(events.length, slotCount));
-  var kindList = ['bridge','loom','web','sat','flow','mesh','rack','core'];
-  var pool = accounts.length ? accounts : [{ nickname: '未识别账号' }];
-  var jobs = [];
-  for (var b = 0; b < bucketSize; b++) {
-    var secs = [];
-    for (var s = 0; s < slotCount; s++) { var ev = events[b * slotCount + s]; var acc = ev && ev.account; var slot = pool[(b * slotCount + s) % pool.length]; var label = gwText(acc || slot.nickname || slot.id, '未识别账号'); secs.push({ n: trunc(label, 5), en: en(label), task: trunc(gwText(ev && (ev.quotaModel || ev.model), '等待流转') + (ev ? ' · ' + (ev.ok ? '成功' : gwText(ev.errorKind, '失败')) : ''), 28), ag: 'model-' + (((b * slotCount + s) % agents.length)) }); }
-    jobs.push({ id: 'FLOW-' + String(b + 1).padStart(4, '0'), title: '实时请求流转 ' + (b + 1), kind: kindList[b % kindList.length], kindName: 'FLOW 实时流转', check: agents[b % agents.length].id, secs: secs });
+
+  /* 实时请求项目：工位 0 是进行中，1..4 是已交付（最新在前）。事件是按时间正序推来的，最新在末尾 */
+  /* kind 必须落在 MODEL_DEFS 里：组件只为这 6 种造型定义了建模函数，写错会整屏挂载失败 */
+  var slotCount = 5, kindList = JOB_KINDS.slice(0, 5);
+  var pool = accounts.length ? accounts : [{ nickname: '暂无数据' }];
+  var jobs = [], usedAg = {}, seq = 0;
+  for (var b = 0; b < slotCount; b++) {
+    var secs = [], evi = events.length - 1 - b;
+    for (var s = 0; s < 5; s++) {
+      var ev = evi >= 0 ? events[evi] : null;
+      if (ev) evi -= 5;
+      var slot = pool[(ev ? Number(ev.id) || 0 : b * 5 + s) % pool.length];
+      var label = gwText((ev && ev.account) || slot.nickname || slot.id, '暂无数据');
+      var what = ev ? gwText(ev.quotaModel || ev.model, '等待流转') + ' · ' + (ev.ok ? '成功' : gwText(ev.errorKind, '失败')) : '等待流转';
+      var ai = b * 5 + s, guard = 0;
+      while (usedAg[ai % agents.length] && guard < agents.length) { ai++; guard++; }
+      usedAg[ai % agents.length] = 1;
+      secs.push({ n: trunc(label, 5), en: en(label), task: trunc(what, 28), ag: 'model-' + (ai % agents.length), id: ev && ev.id ? ev.id : null, ok: ev ? !!ev.ok : null, credit: ev ? Number(ev.credit) || 0 : 0, ms: ev ? Number(ev.ms) || 0 : 0, stage: ev ? ev.stage | 0 : 0 });
+    }
+    seq = Math.max(seq, secs.reduce(function (mx, x) { return x.id ? Math.max(mx, Number(x.id)) : mx; }, 0));
+    var latest = secs.filter(function (x) { return x.id; }).sort(function (x, y) { return y.id - x.id; })[0];
+    jobs.push({
+      id: 'FLOW-' + String(latest ? latest.id : b + 1).padStart(4, '0'),
+      title: latest ? trunc(gwText(latest.task, '实时流转'), 26) : '等待真实事件',
+      kind: kindList[b % kindList.length], kindName: 'FLOW 实时流转', check: agents[b % agents.length].id, secs: secs,
+      t0: latest ? Number(latest.ms) || 0 : 0, ok: latest ? latest.ok : null, credit: latest ? latest.credit : 0,
+    });
   }
-  var delivery = { list: events.slice(0, 8).map(function (e, i) { return { t: gwText(e.time, '现在').slice(11, 16), id: 'FLOW-' + (e.id || i + 1), title: trunc(gwText(e.client, '调用端') + ' → ' + gwText(e.account, '账号') + ' · ' + gwText(e.quotaModel || e.model, '模型'), 30), d: gwText(e.ms, '0') + 'ms' }; }) };
-  var telemetry = { deliv: events.length, silk: Number(d.summary && (d.summary.credit || d.summary.totalCredit)) || 0, knots: Number(d.summary && (d.summary.requests || d.summary.totalRequests)) || 0 };
+
+  /* 交付记录：事件只有数字 ts，时间必须由 ts 换算，不能读不存在的 e.time */
+  var delivery = {
+    list: events.slice(0, 8).map(function (e, i) {
+      return {
+        t: gwClock(e.ts || e.createdAt || e.at),
+        id: 'FLOW-' + (e.id || i + 1),
+        title: trunc(gwText(e.client, '调用端') + ' → ' + gwText(e.account, '账号') + ' · ' + gwText(e.quotaModel || e.model, '模型'), 30),
+        d: gwText(e.ms, '0') + 'ms',
+      };
+    }),
+  };
+
+  /* 遥测：今日成功 / 今日积分 / 今日请求，只从 summary 取，缺省 0 */
+  var telemetry = {
+    deliv: Number(summary && (summary.ok != null ? summary.ok : summary.requests)) || 0,
+    silk: Number(summary && (summary.credit != null ? summary.credit : summary.totalCredit)) || 0,
+    knots: Number(summary && (summary.requests != null ? summary.requests : summary.totalRequests)) || 0,
+  };
+
   var normalizedEvents = events.slice(0, 200).map(function (e) {
     var out = Object.assign({}, e);
-    out.time = gwText(e.time || e.ts || e.createdAt || e.at, "");
-    if (!out.time && e.id) out.time = "FLOW-" + e.id;
+    out.time = gwClock(e.ts || e.createdAt || e.at);
+    if (out.stage == null) {
+      var ms = Number(e.ms) || 0;
+      out.stage = e.ok === false ? 3 : ms >= 30000 ? 2 : ms >= 5000 ? 1 : 0;
+    }
     return out;
   });
   return { agents: agents, jobs: jobs, delivery: delivery, telemetry: telemetry, events: normalizedEvents };
 }
-
 window.GwWorksFlowWall = {
   mount: function (host, opts) {
     var config = opts || {};
-    var initial = gwMapData(config.getData ? config.getData() : config);
+    var initial = gwMapData(config);
     var shadow = document.createElement("div");
-    shadow.style.cssText = "width:100%;height:calc(100vh - 170px);min-height:620px;position:relative;overflow:hidden;border-radius:12px;border:1px solid #2a3542;background:#060c14";
+    /* 高度交给宿主：宿主给了高度就用（calc(100vh-170px) 这类），没给就按宽度 16:9 自撑 */
+    shadow.style.cssText = "width:100%;height:100%;position:relative;overflow:hidden;border-radius:12px;border:1px solid #2a3542;background:#060c14";
     host.appendChild(shadow);
     var root = shadow.attachShadow ? shadow.attachShadow({ mode: "open" }) : shadow;
     root.innerHTML = GW_WORKS_CSS + GW_WORKS_HTML;
@@ -2324,12 +2580,7 @@ window.GwWorksFlowWall = {
       if (!api.__gwReplaceData) return;
       api.__gwReplaceData(next);
     }
-    if (config.getData) {
-      api._timer = setInterval(function () {
-        if (shadow.hidden || host.hidden) return;
-        ingest(config.getData());
-      }, 2000);
-    }
+    // 数据只由宿主（ui.html 的 syncFlowWall）推送；组件自己再起轮询会与宿主双写、反复重建 DOM
     api.ingest = ingest;
     var oldDestroy = api && api.destroy;
     api.destroy = function () {
@@ -2339,6 +2590,8 @@ window.GwWorksFlowWall = {
       if (host.firstChild === shadow) host.removeChild(shadow);
     };
     return api;
-  }
+  },
+  // 映射函数导出：供离线单测覆盖数据契约（不参与运行时逻辑）
+  __mapData: gwMapData
 };
 })();

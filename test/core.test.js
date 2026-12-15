@@ -548,3 +548,97 @@ test('余额分级不得破坏并发占位（pick 内不做网络请求）', asy
   for (const item of picked) dist[item.account.nickname] = (dist[item.account.nickname] ?? 0) + 1
   assert.equal(Object.keys(dist).length, 3, `9 并发应覆盖 3 个账号，实际 ${JSON.stringify(dist)}`)
 })
+
+
+// ── 015：账号级 restricted 冷却 ─────────────────────────────────
+
+test('015 受限：首次 200109 冷却 3h，翻倍封顶 24h，冷却期内幂等', async () => {
+  const { store } = await tempStore()
+  const a = toAccountEntry(fakeCredential('甲'), { nickname: '甲', provider: 'raccoon' })
+  await store.mutate(state => ({ ...state, accounts: [a] }))
+  const pool = new Pool({ store })
+  const t0 = 1_800_000_000_000
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: '风控', now: t0 })
+  let st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t0 + 3 * 3600_000)
+  assert.equal(st.restrictedCount, 1)
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: '重复', now: t0 + 1000 })
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t0 + 3 * 3600_000, '冷却期内重复命中不延长')
+  assert.equal(st.restrictedCount, 1)
+  // 到期后再次命中 → 翻倍 6h
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: '再次', now: t0 + 3 * 3600_000 + 1 })
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedCount, 2)
+  assert.equal(st.restrictedUntil, t0 + 3 * 3600_000 + 1 + 6 * 3600_000)
+  // 连续翻倍封顶 24h
+  let t = st.restrictedUntil + 1
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: 'x', now: t })
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t + 12 * 3600_000)
+  t = st.restrictedUntil + 1
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: 'x', now: t })
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t + 24 * 3600_000, '12h 翻倍封顶 24h')
+  t = st.restrictedUntil + 1
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: 'x', now: t })
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t + 24 * 3600_000, '继续封顶 24h')
+  // 成功清计数
+  await pool.reportSuccess(a.id, 'm')
+  st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedCount, 0)
+  assert.equal(st.restrictedUntil, 0)
+})
+
+test('015 受限：200108 基准 12h，选号跳过受限账号，list 暴露字段', async () => {
+  const { store } = await tempStore()
+  const a = toAccountEntry(fakeCredential('甲'), { nickname: '甲', provider: 'raccoon' })
+  const b = toAccountEntry(fakeCredential('乙'), { nickname: '乙', provider: 'raccoon' })
+  await store.mutate(state => ({ ...state, accounts: [a, b] }))
+  const pool = new Pool({ store })
+  const t0 = 1_800_000_000_000
+  await pool.reportRestricted(a.id, { errorCode: 200108, reason: 'r', now: t0 })
+  const st = (await store.read()).accounts[0]
+  assert.equal(st.restrictedUntil, t0 + 12 * 3600_000)
+  // 真实当前时间下，a 受限但 b 可用
+  await pool.reportRestricted(a.id, { errorCode: 200109, reason: 'r2', now: Date.now() })
+  const picked = await pool.pick('m', new Set(), 'raccoon')
+  assert.equal(picked.account.id, b.id, '受限账号应被跳过')
+  const listed = await pool.list()
+  const la = listed.find(x => x.id === a.id)
+  assert.ok(la.restrictedUntil > Date.now())
+  assert.equal(la.restrictedErrorCode, 200109)
+  assert.equal(la.restrictedReason, 'r2')
+})
+
+test('015 受限：allRestrictedFor 2/3 不触发，3/3 才触发；10 分钟窗口', async () => {
+  const { store } = await tempStore()
+  const accounts = ['甲','乙','丙'].map(n => toAccountEntry(fakeCredential(n), { nickname: n, provider: 'raccoon' }))
+  await store.mutate(state => ({ ...state, accounts }))
+  const pool = new Pool({ store })
+  const now = Date.now()
+  await pool.reportRestricted(accounts[0].id, { errorCode: 200109, now })
+  await pool.reportRestricted(accounts[1].id, { errorCode: 200109, now })
+  let r = await pool.allRestrictedFor('raccoon', 10 * 60 * 1000, now)
+  assert.equal(r.all, false)
+  await pool.reportRestricted(accounts[2].id, { errorCode: 200109, now })
+  r = await pool.allRestrictedFor('raccoon', 10 * 60 * 1000, now)
+  assert.equal(r.all, true)
+  assert.equal(r.ids.length, 3)
+  // 超出窗口不算 burst
+  r = await pool.allRestrictedFor('raccoon', 10 * 60 * 1000, now + 11 * 60 * 1000)
+  assert.equal(r.all, false)
+})
+
+test('015 受限：全部账号受限时 allLimitedFor 给出 429 最早解禁时间', async () => {
+  const { store } = await tempStore()
+  const a = toAccountEntry(fakeCredential('甲'), { nickname: '甲', provider: 'raccoon' })
+  await store.mutate(state => ({ ...state, accounts: [a] }))
+  const pool = new Pool({ store })
+  const now = Date.now()
+  await pool.reportRestricted(a.id, { errorCode: 200109, now })
+  const limited = await pool.allLimitedFor('m')
+  assert.ok(limited !== null)
+  assert.ok(limited.resetAt > now)
+})

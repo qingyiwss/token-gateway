@@ -292,6 +292,38 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
    *   否则用量页看不出钱花在哪
    * - 全部失败才报错，且错误里说明试过哪些
    */
+  /**
+   * 全渠道账号在 10 分钟内全部进入 restricted 时，自动暂停该渠道 1 小时。
+   * 单账号中招只冷却该账号；buddy 等其它渠道不受影响（它们不会产生 restricted 错误）。
+   */
+  async function maybePauseChannelForBurst(channelId, error) {
+    if (channelStore === null) return
+    const id = String(channelId)
+    const now = Date.now()
+    const burst = await pool.allRestrictedFor(id, 10 * 60 * 1000, now)
+    if (!burst.all) return
+    const until = now + 3600 * 1000
+    await channelStore.trip(id, {
+      reason: '渠道全部账号在 10 分钟内被上游风控受限，自动暂停 1 小时',
+      errorCode: Number(error?.code ?? 0),
+      sample: String(error?.rawBody ?? error?.message ?? '').slice(0, 500),
+      until,
+    }).catch(tripError => {
+      log(`[breaker] 写自动暂停状态失败：${tripError?.message ?? tripError}`)
+    })
+    await pool.refreshTripped().catch(() => null)
+    log(`[breaker] 渠道 ${id} 全部账号受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN')}`)
+    const settingsForNotify = await config.load().catch(() => ({}))
+    void notifyWebhook(settingsForNotify.wecomWebhookUrl, {
+      title: `渠道自动暂停：${id}`,
+      lines: [
+        `**原因**：全部账号在 10 分钟内被上游风控受限`,
+        `**错误码**：${Number(error?.code ?? 0) || '(无)'}`,
+        `**暂停至**：${new Date(until).toLocaleString('zh-CN')}（到期自动恢复）`,
+      ],
+    })
+  }
+
   async function handleComboChat(req, res, body, tenant, ctx) {
     const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = ctx
     const name = comboNameOf(model)
@@ -329,6 +361,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
     const attempted = []
     let lastError = null
+    let capacityTimedOut = false
 
     for (const step of plan) {
       if (signal?.aborted) break
@@ -353,8 +386,14 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
         if (signal?.aborted) break
 
-        const picked = await pool.pick(step.model, tried, step.provider)
+        const pickOpts = { signal }
+        const picked = await pool.pick(step.model, tried, step.provider, pickOpts)
         if (picked === null) {
+          if (pickOpts.capacityTimedOut === true) {
+            // 018：所有可用账号都满载，等待槽位超时 → 429 + Retry-After。
+            capacityTimedOut = true
+            break
+          }
           // 本渠道没有更多可用账号，进下一个 step。
           // ⚠️ 这里必须打日志：否则「组合总是落到某个渠道」时，
           // 运维只能看到成功那侧，看不到另一侧是被跳过了还是失败了。
@@ -382,6 +421,11 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           const response = await provider.chat(picked.credential, memberBody, {
             signal,
             timeoutMs: settings.upstreamTimeoutMs,
+            llmContext: {
+              sessionId: requestId,
+              turnId: `${requestId}:${attempt + 1}`,
+              callKind: 'combo',
+            },
           })
           const outcome = await relay(response, res, wantsStream, step.model)
           await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
@@ -410,6 +454,27 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
           attempted.push(`${step.provider}/${step.model}@${picked.account.nickname}(${error?.kind ?? 'error'})`)
           log(`[combo] ${name} ${step.provider}/${step.model} 账号 ${picked.account.nickname} 失败：${error?.kind ?? 'error'} ${String(error?.message ?? '').slice(0, 80)}`)
 
+          // 账号级风控受限：账号冷却而非整渠道永久熔断；只有全渠道账号都在 10 分钟内
+          // 陆续受限，才自动暂停该渠道 1 小时（到期自动恢复）。
+          if (error?.kind === 'restricted') {
+            await pool.reportRestricted(picked.account.id, {
+              errorCode: Number(error?.code ?? 200109),
+              reason: error?.message ?? '',
+            }).catch(() => null)
+            await maybePauseChannelForBurst(step.provider, error).catch(() => null)
+          }
+
+          if (error?.kind === 'rate_limited') {
+            let resetAtMs = error.resetAtMs
+            if (error?.modelRateLimited === true) {
+              const configured = Number(settings.raccoonModelRateLimitMs)
+              if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
+            }
+            await pool.reportLimited(picked.account.id, step.model, resetAtMs).catch(() => null)
+            log(`[combo] ${name} 账号 ${picked.account.nickname} 对 ${step.model} 限流，换号重试`)
+            continue
+          }
+
           // 不可重试的错误（模板拦截等）换号也没意义，放弃整个渠道
           if (error?.retryable === false) break
           // 否则继续试本渠道的下一个号
@@ -417,6 +482,12 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       }
 
       if (signal?.aborted) break
+    }
+
+    if (capacityTimedOut) {
+      track({ ok: false, status: 429, errorKind: 'rate_limited' })
+      capacityLimited(res, settings, name)
+      return
     }
 
     // 全部失败
@@ -586,18 +657,24 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       modelCatalog.filter(m => String(m.id) === String(model)).map(m => String(m.provider ?? 'buddy')),
     )]
 
+    let capacityTimedOut = false
     for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
       // ⚠️ 必须用 pickForModel 而不是 pick。
       //
       // pick(model, tried) 是全局混排，会让商汤的模型落到 CodeBuddy 账号上
       // （模型 ID 跨渠道不通用，上游必然报 "service info not found"）。
       // pickForModel 先按模型目录定渠道，再在渠道内选号。
+      const pickOpts = { signal }
       const picked = await pool.pickForModel(
         model,
         tried,
         channelsForModel.length > 0 ? channelsForModel : null,
+        pickOpts,
       )
-      if (picked === null) break
+      if (picked === null) {
+        if (pickOpts.capacityTimedOut === true) capacityTimedOut = true
+        break
+      }
       tried.add(picked.account.id)
 
       // 按这个账号实际归属的渠道发请求。
@@ -616,6 +693,11 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         const response = await accountProvider.chat(picked.credential, body, {
           signal,
           timeoutMs: settings.upstreamTimeoutMs,
+          llmContext: {
+            sessionId: requestId,
+            turnId: `${requestId}:${attempt + 1}`,
+            callKind: 'chat',
+          },
         })
         // ⚠️ 先把响应交给下游，成功再记成功。
         // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
@@ -649,6 +731,19 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         // 有些错误不是「这个号不行」，而是「这个渠道的协议特征被识破了」。
         // 这时候换号继续试只会让更多号被封（实测商汤 200109 就是这样）。
         // 所以先看是不是渠道级问题：是的话整条渠道停下来，等人处理。
+        // raccoon 的 200108/200109 等风控：账号级 restricted 冷却，换号重试；
+        // 不再把整个渠道永久熔断（旧行为会让其他正常账号一起下线）。
+        if (error?.kind === 'restricted') {
+          const channelId = String(picked.account.provider ?? 'buddy')
+          await pool.reportRestricted(picked.account.id, {
+            errorCode: Number(error?.code ?? 200109),
+            reason: error?.message ?? '',
+          }).catch(() => null)
+          await maybePauseChannelForBurst(channelId, error).catch(() => null)
+          log(`[chat] 账号 ${picked.account.nickname} 风控受限，账号级冷却后换号重试`)
+          continue
+        }
+
         const risk = classifyHighRisk(Number(error?.status ?? 0), String(error?.rawBody ?? error?.message ?? ''))
         if (risk.highRisk && channelStore !== null) {
           const channelId = String(picked.account.provider ?? 'buddy')
@@ -690,7 +785,12 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         // 不能只认一种。统一看 retryable 这个契约字段。
         if (error?.retryable !== true) break
         if (error.kind === 'rate_limited') {
-          await pool.reportLimited(picked.account.id, model, error.resetAtMs)
+          let resetAtMs = error.resetAtMs
+          if (error?.modelRateLimited === true) {
+            const configured = Number(settings.raccoonModelRateLimitMs)
+            if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
+          }
+          await pool.reportLimited(picked.account.id, model, resetAtMs)
           log(`[chat] 账号 ${picked.account.nickname} 对 ${model} 限流，换号重试`)
           continue
         }
@@ -704,6 +804,12 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       } finally {
         pool.release(picked.account.id)
       }
+    }
+
+    if (capacityTimedOut) {
+      track({ ok: false, status: 429, errorKind: 'rate_limited' })
+      capacityLimited(res, settings, model)
+      return
     }
 
     // 走到这里说明一个成功的都没有。优先给「全限流」这个最有解释力的答案。
@@ -737,6 +843,29 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       errorKind,
       lastError?.message ?? '上游没有返回可用响应',
     )
+  }
+
+  /** 018：所有可用账号都在并发上限上，等待槽位超时。429 + Retry-After，不返回 no_account。 */
+  function capacityLimited(res, settings, model) {
+    const queueMs = Number(settings?.raccoonQueueTimeoutMs)
+    const retryAfterSec = Math.max(1, Math.ceil((Number.isFinite(queueMs) && queueMs > 0 ? queueMs : 30_000) / 1000))
+    const payload = {
+      error: {
+        message: `模型 ${model} 当前所有账号都在处理中（并发已满），请 ${retryAfterSec} 秒后重试`,
+        type: 'rate_limit_error',
+        code: 'rate_limited',
+      },
+    }
+    if (res.headersSent) {
+      res.end()
+      return
+    }
+    res.writeHead(429, {
+      'content-type': 'application/json; charset=utf-8',
+      'retry-after': String(retryAfterSec),
+      ...corsHeaders(),
+    })
+    res.end(JSON.stringify(payload))
   }
 
   /** 统一 429 响应：一定带 reset_at，让调用方能决定何时重试。 */
@@ -1630,6 +1759,8 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
             triggeredAt: hit?.triggeredAt ?? null,
             sample: hit?.sample ?? null,
             occurrences: hit?.occurrences ?? 0,
+            until: Number(hit?.until ?? 0) || null,
+            autoPaused: Number(hit?.until ?? 0) > 0,
           }
         }),
       })
@@ -1930,14 +2061,18 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
     const collected = []
     for (const providerId of providerIds) {
       try {
-        const picked = await pool.pick('', new Set(), providerId)
+        const picked = await pool.pick('', new Set(), providerId, { queueTimeoutMs: 0 })
         if (picked === null) {
           log(`[models] ${providerId} 无可用账号，跳过`)
           continue
         }
-        const models = await getProvider(providerId).fetchModels(picked.credential)
-        for (const m of models ?? []) {
-          collected.push({ ...m, provider: providerId })
+        try {
+          const models = await getProvider(providerId).fetchModels(picked.credential)
+          for (const m of models ?? []) {
+            collected.push({ ...m, provider: providerId })
+          }
+        } finally {
+          pool.release(picked.account.id)
         }
       } catch (error) {
         // 单个渠道失败只记日志，不影响其它渠道

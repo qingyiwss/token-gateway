@@ -46,10 +46,8 @@ const RISK_PATTERNS = [
   /risk\s+control/i,
 ]
 
-/** 账号级封停错误码。 */
-const RISK_CODES = new Set([
-  200109,  // 商汤：检测到异常调用或非官方客户端访问
-])
+/** 账号级风控错误码：属于账号临时受限（由 pool 做账号级冷却，不直接触发渠道熔断）。 */
+export const ACCOUNT_RESTRICTED_CODES = new Set([200108, 200109])
 
 /**
  * 判断一个上游错误是否为高危（渠道级）。
@@ -67,9 +65,10 @@ export function classifyHighRisk(status, bodyText) {
     body?.error?.message ?? body?.message ?? body?.msg ?? bodyText ?? '',
   ).slice(0, 500)
 
-  // 1. 明确的封停错误码
-  if (RISK_CODES.has(code)) {
-    return { highRisk: true, reason: message || `封停错误码 ${code}`, code }
+  // 1. 账号级风控码（200108/200109）：由调用方走账号 restricted 冷却；
+  // 只有全渠道账号在 10 分钟内都受限时才由 server 自动暂停渠道。
+  if (ACCOUNT_RESTRICTED_CODES.has(code)) {
+    return { highRisk: false, reason: message || `账号受限错误码 ${code}`, code, accountRestricted: true }
   }
 
   // 2. 风控/封禁文案
@@ -148,13 +147,18 @@ export class ChannelStore {
   }
 
   /** 某渠道是否被熔断。 */
-  async isTripped(channelId) {
+  async isTripped(channelId, now = Date.now()) {
     const state = await this.read()
-    return state.channels[String(channelId)]?.disabled === true
+    const entry = state.channels[String(channelId)]
+    if (entry?.disabled !== true) return false
+    const until = Number(entry.until ?? 0)
+    // until 为 0/缺省表示永久熔断（旧记录兼容）；有 until 时到期自动解除
+    if (until > 0 && until <= now) return false
+    return true
   }
 
   /** 熔断一个渠道。已有记录时保留首次触发时刻（不因重复触发而刷新）。 */
-  async trip(channelId, { reason, errorCode = 0, sample = '' } = {}) {
+  async trip(channelId, { reason, errorCode = 0, sample = '', until = null } = {}) {
     const id = String(channelId)
     return this.#mutate(draft => {
       const existing = draft.channels[id]
@@ -169,6 +173,7 @@ export class ChannelStore {
         source: 'auto',
         sample: String(sample ?? '').slice(0, 500),
         occurrences: Number(existing?.occurrences ?? 0) + 1,
+        until: Number(until) > 0 ? Number(until) : 0,
       }
       return draft
     })
@@ -193,12 +198,13 @@ export class ChannelStore {
     })
   }
 
-  /** 所有被熔断的渠道。 */
-  async list() {
+  /** 所有被熔断的渠道；until 已到期的自动暂停项不返回（过期自动恢复）。 */
+  async list(now = Date.now()) {
     const state = await this.read()
     return Object.entries(state.channels)
       .filter(([, v]) => v?.disabled === true)
-      .map(([id, v]) => ({ id, ...v }))
+      .filter(([, v]) => { const until = Number(v.until ?? 0); return !(until > 0 && until <= now) })
+      .map(([id, v]) => ({ id, ...v, until: Number(v.until ?? 0) }))
   }
 }
 

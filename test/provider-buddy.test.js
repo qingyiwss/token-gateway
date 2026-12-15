@@ -192,7 +192,7 @@ test('契约：raccoon 错误分类（402 换号 / 400 不换号）', async () =
 
   // 风控封号 → 必须可换号，且要给冷却时刻，否则会反复撞同一个号
   const risk = classifyRaccoonError(429, JSON.stringify({ error: { code: 200109, message: '检测到异常调用或非官方客户端访问' } }))
-  assert.equal(risk.kind, 'rate_limited')
+  assert.equal(risk.kind, 'restricted')
   assert.equal(risk.retryable, true)
   assert.ok(risk.resetAtMs > Date.now() + 3600_000, '风控要给小时级的冷却，不是秒级')
 
@@ -221,48 +221,40 @@ test('契约：raccoon 手机号加密能被自己解密回来', async () => {
 })
 
 
-// ── 商汤客户端指纹（来自真实抓包）──────────────────────────
+// ── 商汤客户端指纹（按官方本地 Agent 对齐）──────────────────────
 
-test('商汤：客户端头字段与抓包实测值一致', async () => {
+test('商汤：客户端头字段与官方本地 Agent 对齐', async () => {
   const { RACCOON_CLIENT, RACCOON_USER_AGENT } = await import('../src/providers/raccoon.js')
 
-  // 这四个值全部来自 mitmproxy 拦截官方客户端得到的真实请求头。
-  // 改错任何一个都会让请求看起来不像官方客户端。
-  assert.equal(RACCOON_CLIENT.platform, 'desktop-windows')
-  assert.equal(RACCOON_CLIENT.version, '1.3.0', 'version 没有 v 前缀')
-  assert.equal(RACCOON_CLIENT.name, 'raccoon-work', '不是包名 @raccoonoffice-desktop')
-  assert.equal(RACCOON_CLIENT.origin, 'raccoon-desktop://shell', 'Origin 是自定义协议')
-
-  // UA 必须含产品名与真实内核版本
-  assert.ok(RACCOON_USER_AGENT.includes('商汤小浣熊/1.3.0'))
-  assert.ok(RACCOON_USER_AGENT.includes('Chrome/146.0.7680.72'), '内核版本要对上，否则与 Electron 版本矛盾')
-  assert.ok(RACCOON_USER_AGENT.includes('Electron/41.0.1'))
+  // 2026-12-12 从官方本地 Agent 的宿主代码与 PYZ 字节码里取到的权威构造链。
+  // 旧的网页/埋点头部值（raccoon-work / desktop-windows / 中文产品 UA）
+  // 不属于当前 Box-Agent 的 OpenAI LLM 请求身份。
+  assert.equal(RACCOON_CLIENT.name, '@raccoon/office-desktop')
+  assert.equal(RACCOON_CLIENT.platform, 'desktop-windows-x64')
+  assert.equal(RACCOON_CLIENT.version, '1.3.0', 'Box-Agent 发送时去掉 v 前缀')
+  assert.equal(RACCOON_CLIENT.channel, 'official')
+  assert.equal(RACCOON_CLIENT.osVersion, '10.0.26300')
+  assert.equal(RACCOON_CLIENT.origin, 'raccoon-desktop://shell')
+  assert.equal(RACCOON_USER_AGENT, 'AsyncOpenAI/Python 2.8.0')
 })
 
-test('商汤：UA 含中文，必须转成字节形态才能放进 HTTP 头', async () => {
+test('商汤：官方本地 Agent 的 OpenAI SDK UA 可直接放进 HTTP 头', async () => {
   const { RACCOON_USER_AGENT, RACCOON_USER_AGENT_WIRE } = await import('../src/providers/raccoon.js')
+  assert.equal(RACCOON_USER_AGENT, 'AsyncOpenAI/Python 2.8.0')
+  assert.equal(RACCOON_USER_AGENT_WIRE, RACCOON_USER_AGENT)
+  assert.doesNotThrow(() => new Headers({ 'User-Agent': RACCOON_USER_AGENT_WIRE }))
+})
 
-  // 原始形态含中文「商汤小浣熊」，直接放进 Headers 会抛
-  // "Cannot convert argument to a ByteString"
-  assert.throws(
-    () => new Headers({ 'User-Agent': RACCOON_USER_AGENT }),
-    /ByteString/,
-    '这是为什么需要 wire 形态——先把这条失败固定下来',
-  )
-
-  // wire 形态可用，且能无损还原
-  const headers = new Headers({ 'User-Agent': RACCOON_USER_AGENT_WIRE })
-  assert.ok(headers.get('user-agent').length > 0)
-  assert.equal(
-    Buffer.from(RACCOON_USER_AGENT_WIRE, 'latin1').toString('utf8'),
-    RACCOON_USER_AGENT,
-    'wire 形态必须能还原成原文，否则发出去的字节与客户端不一致',
-  )
-  // 字节层面与客户端一致
-  assert.equal(
-    Buffer.from(RACCOON_USER_AGENT_WIRE, 'latin1').toString('hex'),
-    Buffer.from(RACCOON_USER_AGENT, 'utf8').toString('hex'),
-  )
+test('商汤：鉴权请求头带齐官方 OpenAI SDK 默认标识头', async () => {
+  const { raccoonProvider } = await import('../src/providers/raccoon.js')
+  const headers = raccoonProvider.headerBuilder({ access_token: 'x' }, { stream: true })
+  assert.equal(headers['User-Agent'], 'AsyncOpenAI/Python 2.8.0')
+  assert.equal(headers['X-Stainless-Lang'], 'python')
+  assert.equal(headers['X-Stainless-Package-Version'], '2.8.0')
+  assert.equal(headers['X-Stainless-OS'], 'Windows')
+  assert.equal(headers['X-Stainless-Arch'], 'x64')
+  assert.equal(headers['X-Stainless-Runtime'], 'CPython')
+  assert.equal(headers['X-Stainless-Runtime-Version'], '3.12.6')
 })
 
 
@@ -290,7 +282,7 @@ test('商汤身份：无环境变量时用凭据里的 deviceId', async () => {
     env: {},   // 空环境：不能读真实文件，也不能用别的
   })
   assert.equal(id.deviceId, 'from-credential')
-  assert.equal(id.platform, 'desktop-windows', '没有覆盖时用抓包实测的默认值')
+  assert.equal(id.platform, 'desktop-windows-x64', '没有覆盖时用官方本地 Agent 默认值')
   assert.equal(id.version, '1.3.0')
 })
 
@@ -308,7 +300,7 @@ test('商汤身份：空字符串环境变量不算覆盖', async () => {
     credential: {},
     env: { RACCOON_CLIENT_PLATFORM: '   ', RACCOON_CLIENT_VERSION: '' },
   })
-  assert.equal(id.platform, 'desktop-windows', '空白值应被忽略而非当成覆盖')
+  assert.equal(id.platform, 'desktop-windows-x64', '空白值应被忽略而非当成覆盖')
   assert.equal(id.version, '1.3.0')
 })
 
@@ -350,4 +342,44 @@ test('脏数据不抛异常', () => {
   // 没有 role 的对象不是 system/developer，应原样返回（同一个引用）
   const obj = { content: 'x' }
   assert.equal(neutralizeSystem(obj), obj)
+})
+
+
+// ── 015：稳定设备 id 派生 + 200108/200109 账号级 restricted ─────────
+
+test('015 设备：deriveDeviceId 由 uid 稳定派生 56 字符，不同 uid 不同值', async () => {
+  const { deriveDeviceId } = await import('../src/providers/raccoon.js')
+  const a = deriveDeviceId('user-123')
+  const b = deriveDeviceId('user-123')
+  const c = deriveDeviceId('user-456')
+  assert.equal(a, b, '同 uid 多次派生必须同值')
+  assert.notEqual(a, c, '不同 uid 必须不同')
+  assert.equal(a.length, 56, 'dev(3)+16+-(1)+uuid(36)=56 ≤ 64')
+  assert.match(a, /^dev[0-9a-f]{16}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  assert.equal(deriveDeviceId(''), '')
+})
+
+test('015 设备：没有环境变量/凭据/本机文件时，用 credential.user_id 派生稳定 deviceId', async () => {
+  const { resolveClientIdentity, deriveDeviceId } = await import('../src/providers/raccoon.js')
+  const id = resolveClientIdentity({ credential: { user_id: 'pu-abc' }, env: {} })
+  assert.equal(id.deviceId, deriveDeviceId('pu-abc'))
+  assert.equal(resolveClientIdentity({ credential: { user_id: '' }, env: {} }).deviceId, undefined, '无 uid 时仍省略')
+})
+
+test('015 分类：200109 为 restricted 3h，200108 为 restricted 12h', async () => {
+  const { classifyRaccoonError } = await import('../src/providers/raccoon.js')
+  const now = Date.now()
+  const a = classifyRaccoonError(429, JSON.stringify({ error: { code: 200109, message: '检测到异常调用或非官方客户端访问' } }))
+  assert.equal(a.kind, 'restricted')
+  assert.equal(a.retryable, true)
+  assert.equal(a.code, 200109)
+  assert.ok(a.resetAtMs >= now + 3 * 3600_000 - 1000 && a.resetAtMs <= now + 3 * 3600_000 + 2000)
+  const b = classifyRaccoonError(429, JSON.stringify({ code: 200108, message: '风控限制' }))
+  assert.equal(b.kind, 'restricted')
+  assert.equal(b.code, 200108)
+  assert.ok(b.resetAtMs >= now + 12 * 3600_000 - 1000 && b.resetAtMs <= now + 12 * 3600_000 + 2000)
+  const c = classifyRaccoonError(403, JSON.stringify({ message: '检测到异常调用或非官方客户端访问' }))
+  assert.equal(c.kind, 'restricted')
+  const plain = classifyRaccoonError(429, '{}')
+  assert.equal(plain.kind, 'rate_limited', '普通 429 仍走限流')
 })

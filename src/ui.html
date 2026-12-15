@@ -140,6 +140,32 @@
     max-width: 1240px;
   }
 
+  /* 流转大屏作为首页：解除主区限宽并固定视口高度，板面自身在剩余空间内缩放 */
+  body.view-flow .shell { height: 100dvh; min-height: 0; }
+  body.view-flow main {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    max-width: none;
+    padding: 12px 16px;
+  }
+  body.view-flow #panel {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  body.view-flow #view-flow {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  #worksFlowHost {
+    flex: 1;
+    width: 100%;
+    min-height: 480px;
+  }
+
   .view[hidden] { display: none; }
 
   .view-head {
@@ -494,11 +520,18 @@
 
   /* ── 移动端：侧边栏折叠到顶部 ───────────────────────────── */
   @media (max-width: 720px) {
-    .shell { grid-template-columns: 1fr; }
+    .shell { grid-template-columns: minmax(0, 1fr); }
     .sidebar { position: static; height: auto; }
     .nav { display: flex; overflow-x: auto; gap: 4px; }
     .nav button { white-space: nowrap; width: auto; margin-bottom: 0; }
     main { padding: 16px; }
+
+    /* 手机端流转大屏：导航在顶部，板面吃掉剩余高度，不产生整页滚动 */
+    body.view-flow .shell { grid-template-rows: auto minmax(0, 1fr); }
+    body.view-flow .sidebar { height: auto; min-height: 0; }
+    body.view-flow .sidebar-foot { display: none; }
+    body.view-flow main { height: auto; min-width: 0; max-width: 100vw; padding: 10px 12px 12px; }
+    body.view-flow #worksFlowHost { min-height: 0; }
   }
 </style>
 </head>
@@ -515,12 +548,12 @@
     </div>
 
     <nav class="nav" id="nav" aria-label="主导航">
-      <button data-view="accounts" aria-current="page">账号 <span class="count" id="navAccounts"></span></button>
+      <button data-view="flow" aria-current="page">流转</button>
+      <button data-view="accounts">账号 <span class="count" id="navAccounts"></span></button>
       <button data-view="login">添加账号</button>
       <button data-view="tenants">租户 <span class="count" id="navTenants"></span></button>
       <button data-view="combos">组合路由 <span class="count" id="navCombos"></span></button>
       <button data-view="usage">用量</button>
-      <button data-view="flow">流转</button>
       <button data-view="models">模型</button>
       <button data-view="access">接入方式</button>
     </nav>
@@ -1187,7 +1220,8 @@ const $ = id => document.getElementById(id)
 const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access']
 
 function showView(name, { focus = false } = {}) {
-  const target = VIEWS.includes(name) ? name : 'accounts'
+  const target = VIEWS.includes(name) ? name : 'flow'
+  document.body.classList.toggle('view-flow', target === 'flow')
   for (const view of VIEWS) {
     const el = $('view-' + view)
     if (el) el.hidden = view !== target
@@ -1201,13 +1235,8 @@ function showView(name, { focus = false } = {}) {
   }
   if (target === 'flow' && !state.flowWall && window.GwWorksFlowWall) {
 
-    state.flowWall = window.GwWorksFlowWall.mount($('worksFlowHost'), {
-      getData: () => ({
-        accounts: state.accounts,
-        events: state.flow.log,
-        usage: { summary: state.flow.summary, groups: state.flow.groupsByAccount },
-      }),
-    });
+    state.flowWall = window.GwWorksFlowWall.mount($('worksFlowHost'), {})
+    syncFlowWall()
   }
   if (target === 'flow' && state.adminKey) startFlowPolling()
   document.querySelectorAll('#nav button[data-view]').forEach(btn => {
@@ -1243,7 +1272,7 @@ const state = {
   adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [],
   pollTimer: null, serviceEnabled: true, flowWall: null,
   flow: {
-    accounts: [], models: [], summary: null, groupsByAccount: [], groupsByModel: [],
+    summary: null, groupsByModel: [],
     cursor: 0, latestId: 0, status: 'online', successStreak: 0,
     lastSuccessAt: null, lagMs: null, failedCount: 0, queryErrorCount: 0, truncated: false,
     log: [], bootstrapped: false, polling: false, meterTimer: null, meterLoading: false,
@@ -1285,7 +1314,7 @@ async function enter(key) {
     $('authGate').hidden = true
     $('panel').hidden = false
     // 恢复上次所在视图，否则刷新后总跳回概览
-    showView((location.hash || '').replace('#', '') || 'accounts')
+    showView((location.hash || '').replace('#', '') || 'flow')
     syncFlowWall()
     render()
     await loadModels()
@@ -1300,6 +1329,7 @@ async function enter(key) {
     renderProviderCards()
   } catch (error) {
     if (state.flowWall) { state.flowWall.destroy(); state.flowWall = null }
+    document.body.classList.remove('view-flow')
     localStorage.removeItem('cbg.adminKey')
     toast('密钥不正确：' + error.message, 'bad')
   }
@@ -1308,6 +1338,7 @@ async function enter(key) {
 /** 显式退出：清除本地凭证并停止所有轮询，避免退出后仍读到受保护数据。 */
 function leave() {
   stopFlowPolling()
+  document.body.classList.remove('view-flow')
   state.adminKey = ''
   localStorage.removeItem('cbg.adminKey')
   $('panel').hidden = true
@@ -1396,13 +1427,13 @@ function paintChannelWarning() {
   host.innerHTML = tripped.map(c => `
     <div class="danger-banner" role="alert">
       <div style="flex:1;min-width:0">
-        <b>渠道「${escapeHtml(c.displayName)}」已停止使用</b>
+        <b>渠道「${escapeHtml(c.displayName)}」${c.until ? `已自动暂停至 ${escapeHtml(new Date(c.until).toLocaleString('zh-CN', { hour12: false }))}` : '已停止使用'}</b>
         <div style="font-size:12.5px;margin-top:4px">
           ${escapeHtml(String(c.reason || '触发高危错误').slice(0, 200))}
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px">
           ${c.errorCode ? `错误码 ${c.errorCode} · ` : ''}${c.triggeredAt ? '触发于 ' + fmtAgo(c.triggeredAt) : ''}
-          ${c.occurrences > 1 ? ` · 重复 ${c.occurrences} 次` : ''}
+          ${c.occurrences > 1 ? ` · 重复 ${c.occurrences} 次` : ''}${c.until ? ' · 到期自动恢复，也可手动解除' : ''}
         </div>
       </div>
       <button data-clear-channel="${escapeHtml(c.id)}">解除熔断</button>
@@ -2047,7 +2078,7 @@ function renderAccounts() {
     const head = `<div class="channel-head">
       <b>${escapeHtml(displayName)}</b>
       <span class="tag">${list.length} 个账号</span>
-      ${tripped ? '<span class="tag bad">已熔断</span>' : ''}
+      ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
       <span class="spacer"></span>
       ${tripped
         ? `<button data-clear-channel="${escapeHtml(channelId)}">解除熔断</button>`
@@ -2090,6 +2121,14 @@ function accountRow(account) {
   else if (account.needsRelogin) tags.push('<span class="tag bad">需重新登录</span>')
   else if (account.expired) tags.push('<span class="tag bad">已过期</span>')
   else tags.push('<span class="tag ok">可用</span>')
+
+  const restrictedUntil = Number(account.restrictedUntil ?? 0)
+  const restricted = restrictedUntil > Date.now()
+  if (restricted) {
+    const untilText = new Date(restrictedUntil).toLocaleString('zh-CN', { hour12: false })
+    const why = account.restrictedReason ? ` title="${escapeHtml(String(account.restrictedReason).slice(0, 200))}"` : ''
+    tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
+  }
 
   const limits = (account.activeLimits || [])
     .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)
@@ -3278,8 +3317,23 @@ function syncFlowWall() {
   state.flowWall.ingest({
     accounts: state.accounts,
     events: state.flow.log,
-    usage: { summary: state.flow.summary, groups: state.flow.groupsByAccount },
+    usage: { summary: state.flow.summary, groups: state.flow.groupsByModel },
   })
+}
+
+// 首屏回填：/flow/events 的 latest 只给游标不给行，历史必须走 /usage/recent
+async function bootstrapFlow() {
+  const f = state.flow
+  const data = await api('/usage/recent?limit=40')
+  const rows = (data.rows || []).slice().reverse()
+  const seen = new Set(f.log.map(r => r.id))
+  for (const row of rows) {
+    f.cursor = Math.max(f.cursor, row.id)
+    if (seen.has(row.id)) continue
+    f.log.unshift({ ...row, stage: 0, activeStage: null })
+  }
+  f.log = f.log.slice(0, 200)
+  f.bootstrapped = true
 }
 
 async function pollFlow() {
@@ -3287,9 +3341,12 @@ async function pollFlow() {
   if (f.polling) return
   f.polling = true
   try {
-    const params = new URLSearchParams({ limit: '40' })
-    if (f.bootstrapped) params.set('cursor', String(f.cursor))
-    else params.set('cursor', 'latest')
+    if (!f.bootstrapped) {
+      await bootstrapFlow()
+      syncFlowWall()
+      return
+    }
+    const params = new URLSearchParams({ limit: '40', cursor: String(f.cursor) })
     const data = await api(`/flow/events?${params}`)
     f.lastSuccessAt = data.lastSuccessAt || null
     f.lagMs = data.lagMs
@@ -3297,12 +3354,6 @@ async function pollFlow() {
     f.queryErrorCount = 0
     f.truncated = data.truncated === true
     f.latestId = data.latestId || f.latestId
-    if (!f.bootstrapped) {
-      f.cursor = data.latestId || f.cursor
-      f.bootstrapped = true
-      syncFlowWall()
-      return
-    }
     for (const row of data.rows || []) {
       f.cursor = Math.max(f.cursor, row.id)
       f.log.unshift({ ...row, stage: 0, activeStage: null })
@@ -3324,13 +3375,9 @@ async function loadFlowMeters() {
   if (f.meterLoading) return
   f.meterLoading = true
   try {
-    const [a, m] = await Promise.all([
-      api('/usage?groupBy=account'),
-      api('/usage?groupBy=model'),
-    ])
-    f.summary = a.summary || null
-    f.groupsByAccount = a.groups || []
-    f.groupsByModel = m.groups || []
+    const usage = await api('/usage?groupBy=model')
+    f.summary = usage.summary || null
+    f.groupsByModel = usage.groups || []
     syncFlowWall()
   } catch { /* 计量失败不阻断流转动画 */ }
   finally { f.meterLoading = false }
@@ -3338,14 +3385,6 @@ async function loadFlowMeters() {
 
 async function startFlowPolling() {
   stopFlowPolling()
-  state.flow.accounts = state.accounts.slice()
-  try {
-    const boot = await api('/flow/events?cursor=latest&limit=1')
-    if (!state.adminKey) return
-    state.flow.cursor = boot.latestId || 0
-    state.flow.latestId = boot.latestId || 0
-    state.flow.bootstrapped = true
-  } catch { /* 首帧 pollFlow 有兜底 bootstrap */ }
   if (!state.adminKey) return
   loadFlowMeters()
   void pollFlow()

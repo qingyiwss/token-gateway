@@ -44,6 +44,10 @@ export class Config {
       // 环境变量优先于配置文件：容器部署时用 CBG_WECOM_WEBHOOK 更省事，
       // 也避免把 webhook key 写进挂载的 config.json。
       wecomWebhookUrl: String(env.CBG_WECOM_WEBHOOK ?? stored?.wecomWebhookUrl ?? ''),
+      // raccoon 渠道的并发节流（018）：单账号在途上限、满载排队超时、模型级限流冷却。
+      raccoonMaxConcurrency: numberOr(env.CBG_RACCOON_MAX_CONCURRENCY, stored?.raccoonMaxConcurrency, 2),
+      raccoonQueueTimeoutMs: numberOr(env.CBG_RACCOON_QUEUE_TIMEOUT_MS, stored?.raccoonQueueTimeoutMs, 30_000),
+      raccoonModelRateLimitMs: numberOr(env.CBG_RACCOON_MODEL_RATE_LIMIT_MS, stored?.raccoonModelRateLimitMs, 25 * 60 * 1000),
     }
 
     let dirty = stored === null

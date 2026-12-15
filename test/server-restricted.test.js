@@ -1,0 +1,233 @@
+/**
+ * 015 服务端集成测试：账号级风控受限、会话头透传、全池受限自动暂停 1 小时。
+ * 全部离线：用假 provider 替掉真实上游，不碰网络。
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { Store, toAccountEntry } from '../src/store.js'
+import { Pool } from '../src/pool.js'
+import { ChannelStore, ACCOUNT_RESTRICTED_CODES } from '../src/breaker.js'
+import { ComboStore } from '../src/combo-store.js'
+import { openUsageDb, closeUsageDb } from '../src/usage.js'
+import { createTenant } from '../src/tenant.js'
+import { registerProvider, __clearProviders } from '../src/providers/registry.js'
+import { createServer } from '../src/server.js'
+
+function sseResponse(model, text) {
+  const chunks = [
+    `data: ${JSON.stringify({ id: 'chatcmpl-test', model, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}`,
+    `data: ${JSON.stringify({ id: 'chatcmpl-test', model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}`,
+    'data: [DONE]',
+  ]
+  return new Response(chunks.join('\n\n') + '\n\n', {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function restrictedError(code = 200109) {
+  const error = new Error('检测到异常调用或非官方客户端访问，账号已临时限制使用')
+  error.name = 'RaccoonError'
+  error.status = 429
+  error.code = code
+  error.kind = 'restricted'
+  error.retryable = true
+  error.resetAtMs = Date.now() + 3 * 3600_000
+  error.rawBody = JSON.stringify({ code, message: error.message })
+  return error
+}
+
+function fakeProvider(id, handler) {
+  return {
+    id,
+    displayName: id,
+    modelPrefixes: [],
+    chat: handler,
+    fetchModels: async () => [{ id: 'sn-test', name: 'sn-test', object: 'model' }],
+    fetchBalance: async () => null,
+    beginLogin: async () => ({ state: 's', authUrl: '' }),
+    pollLogin: async () => null,
+    refreshCredential: async credential => credential,
+    classifyError: (status, bodyText) => new Error(`${status}:${bodyText}`),
+  }
+}
+
+async function setup({ accounts = 2, providerChat, combos = null } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-restricted-'))
+  const store = new Store(path.join(dir, 'accounts.json'))
+  const entries = []
+  for (let i = 0; i < accounts; i += 1) {
+    const entry = toAccountEntry(
+      { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 3600_000), nickname: `号${i}`, user_id: `uid-${i}` },
+      { nickname: `号${i}`, provider: 'raccoon' },
+    )
+    entries.push(entry)
+  }
+  await store.mutate(state => ({ ...state, accounts: entries }))
+  const channelStore = new ChannelStore(dir)
+  const pool = new Pool({ store, channelStore })
+  await pool.refreshTripped()
+  const usageDb = openUsageDb(path.join(dir, 'usage.db'))
+  const { key } = createTenant(usageDb, { id: 't015', name: 't015' })
+  const comboFile = path.join(dir, 'combos.json')
+  if (combos !== null) fs.writeFileSync(comboFile, JSON.stringify({ combos, version: 1 }))
+  const settings = {
+    port: 0, host: '127.0.0.1', adminKey: 'test-admin-key',
+    modelsTtlMs: 300000, upstreamTimeoutMs: 5000, maxRetries: 2, wecomWebhookUrl: '',
+  }
+  const config = { load: async () => settings }
+  const calls = []
+  __clearProviders()
+  registerProvider(fakeProvider('raccoon', async (credential, body, opts) => {
+    calls.push({ credential, body, opts })
+    return providerChat(credential, body, opts, calls.length)
+  }))
+  const srv = createServer({
+    config, pool, store, usageDb,
+    comboStore: combos === null ? null : new ComboStore(comboFile),
+    channelStore, log: () => {},
+  })
+  srv.primeKeys(settings)
+  await srv.listen()
+  const port = srv.server.address().port
+  const base = `http://127.0.0.1:${port}`
+  const close = async () => {
+    await srv.close()
+    closeUsageDb(usageDb)
+    __clearProviders()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  return { base, store, pool, channelStore, usageDb, key, settings, calls, close, entries }
+}
+
+test('015 直连：200109 只冷却当前账号并换号成功，透传 llmContext，渠道不熔断', async () => {
+  const ctx = await setup({ accounts: 2, providerChat: async (credential, body, opts, n) => {
+    if (n === 1) throw restrictedError(200109)
+    return sseResponse(body.model, 'ok')
+  } })
+  try {
+    const response = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.choices[0].message.content, 'ok')
+    const requestId = response.headers.get('x-request-id')
+    assert.match(requestId, /^req-/)
+
+    assert.equal(ctx.calls.length, 2, '失败的号换另一个号重试')
+    for (const call of ctx.calls) {
+      assert.equal(call.opts.llmContext.sessionId, requestId)
+      assert.equal(call.opts.llmContext.callKind, 'chat')
+      assert.match(call.opts.llmContext.turnId, new RegExp(`^${requestId}:\\d+$`))
+    }
+    assert.notEqual(ctx.calls[0].opts.llmContext.turnId, ctx.calls[1].opts.llmContext.turnId)
+    assert.notEqual(ctx.calls[0].credential.access_token, ctx.calls[1].credential.access_token)
+
+    const failed = ctx.entries.find(e => e.credential.access_token === ctx.calls[0].credential.access_token)
+    const succeeded = ctx.entries.find(e => e.credential.access_token === ctx.calls[1].credential.access_token)
+    const state = await ctx.store.read()
+    const failedAccount = state.accounts.find(a => a.id === failed.id)
+    const succeededAccount = state.accounts.find(a => a.id === succeeded.id)
+    const now = Date.now()
+    assert.ok(failedAccount.restrictedUntil > now + 2.9 * 3600_000, '200109 基础冷却 3 小时')
+    assert.ok(failedAccount.restrictedUntil < now + 3.1 * 3600_000)
+    assert.equal(failedAccount.restrictedErrorCode, 200109)
+    assert.equal(failedAccount.restrictedCount, 1)
+    assert.equal(succeededAccount.restrictedUntil, 0, '成功账号不受影响')
+    assert.equal(succeededAccount.restrictedCount, 0)
+
+    const channels = await ctx.channelStore.list()
+    assert.equal(channels.length, 0, '只有单个账号受限，不熔断/不暂停渠道')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小时（until 非永久）并返回 429', async () => {
+  const ctx = await setup({ accounts: 2, providerChat: async () => { throw restrictedError(200109) } })
+  try {
+    const before = Date.now()
+    const response = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(response.status, 429)
+    const body = await response.json()
+    assert.equal(body.error.code, 'rate_limited')
+    assert.ok(body.error.reset_at, '429 带 reset_at')
+
+    const state = await ctx.store.read()
+    for (const account of state.accounts) {
+      assert.ok(account.restrictedUntil > Date.now(), '两个账号都应进入受限冷却')
+    }
+    const channelState = await ctx.channelStore.read()
+    const hit = channelState.channels['raccoon']
+    assert.ok(hit, '整渠道全部账号受限后应写入自动暂停')
+    assert.equal(hit.disabled, true)
+    assert.ok(hit.until > before + 3500_000, '暂停约 1 小时')
+    assert.ok(hit.until < before + 3700_000)
+    assert.equal(hit.errorCode, 200109)
+
+    const channelsRes = await fetch(`${ctx.base}/admin/api/channels`, {
+      headers: { authorization: 'Bearer test-admin-key' },
+    })
+    assert.equal(channelsRes.status, 200)
+    const channelsBody = await channelsRes.json()
+    const raccoon = channelsBody.channels.find(c => c.id === 'raccoon')
+    assert.equal(raccoon.disabled, true)
+    assert.equal(raccoon.autoPaused, true)
+    assert.equal(raccoon.until, hit.until)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('015 combo：受限错误同样只冷却账号并换号重试，llmContext.callKind=combo', async () => {
+  const ctx = await setup({
+    accounts: 2,
+    combos: [{
+      name: 'c1', description: '组合', enabled: true,
+      members: [{ provider: 'raccoon', model: 'sn-test', weight: 1, fallbackOnly: false, enabled: true }],
+    }],
+    providerChat: async (credential, body, opts, n) => {
+      if (n === 1) throw restrictedError(200109)
+      return sseResponse(body.model, 'combo-ok')
+    },
+  })
+  try {
+    const response = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'combo/c1', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.choices[0].message.content, 'combo-ok')
+    const requestId = response.headers.get('x-request-id')
+    assert.equal(ctx.calls.length, 2)
+    for (const call of ctx.calls) {
+      assert.equal(call.opts.llmContext.sessionId, requestId)
+      assert.equal(call.opts.llmContext.callKind, 'combo')
+      assert.match(call.opts.llmContext.turnId, new RegExp(`^${requestId}:\\d+$`))
+    }
+    const channels = await ctx.channelStore.list()
+    assert.equal(channels.length, 0, '未全池受限，不暂停渠道')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('015 breaker：200108/200109 是账号级受限码，不直接触发渠道永久熔断', () => {
+  assert.equal(ACCOUNT_RESTRICTED_CODES.has(200108), true)
+  assert.equal(ACCOUNT_RESTRICTED_CODES.has(200109), true)
+})
+

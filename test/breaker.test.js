@@ -17,7 +17,6 @@ import { checkModelAllowed, normalizeAllowedModels } from '../src/tenant.js'
 
 test('高危：风控文案命中', () => {
   const cases = [
-    [429, '{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问"}}'],
     [403, '{"message":"账号已限制使用"}'],
     [400, '{"message":"违反服务条款"}'],
     [429, '{"message":"abnormal call detected"}'],
@@ -29,10 +28,13 @@ test('高危：风控文案命中', () => {
   }
 })
 
-test('高危：账号级封停错误码命中', () => {
-  const r = classifyHighRisk(429, '{"error":{"code":200109}}')
-  assert.equal(r.highRisk, true)
-  assert.equal(r.code, 200109)
+test('高危：200108/200109 属于账号级风控，不直接判渠道熔断', () => {
+  for (const code of [200108, 200109]) {
+    const r = classifyHighRisk(429, JSON.stringify({ error: { code } }))
+    assert.equal(r.highRisk, false)
+    assert.equal(r.accountRestricted, true)
+    assert.equal(r.code, code)
+  }
 })
 
 test('高危：限流但无任何重置线索时命中', () => {
@@ -164,4 +166,21 @@ test('白名单：归一化把旧数组包成 * 渠道', () => {
     normalizeAllowedModels({ buddy: ['x'] }),
     { buddy: ['x'] },
   )
+})
+
+
+// ── 015：渠道自动暂停（until 到期自动失效）──────────────────────
+
+test('015 熔断：until 到期的自动暂停会自动失效，永久熔断仍保持', async () => {
+  const dir = tempDir()
+  const store = new ChannelStore(dir)
+  const now = 1_800_000_000_000
+  await store.trip('raccoon', { reason: '全池受限', until: now + 3600_000 })
+  assert.equal(await store.isTripped('raccoon', now), true, '暂停期内仍生效')
+  assert.equal(await store.isTripped('raccoon', now + 3600_001), false, '到期自动恢复')
+  assert.equal((await store.list(now)).length, 1, '未到期仍在列表中')
+  assert.equal((await store.list(now + 3600_001)).length, 0, '到期后列表不再返回')
+  await store.trip('raccoon', { reason: '永久熔断' })
+  const permanent = (await store.list(now + 999999_999))[0]
+  assert.equal(permanent.until, 0, '缺省 until 保持永久熔断兼容')
 })

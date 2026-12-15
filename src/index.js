@@ -98,7 +98,7 @@ async function main() {
   const store = new Store(path.join(dataDir, 'accounts.json'))
   // 渠道熔断状态。与账号池同目录。必须在 pool 之前建好——pool 构造时要拿到它。
   const channelStore = new ChannelStore(dataDir)
-  const pool = new Pool({ store, channelStore, log })
+  const pool = new Pool({ store, channelStore, log, config })
 
   // 注册渠道适配器。顺序无关，按 id 查找。
   //

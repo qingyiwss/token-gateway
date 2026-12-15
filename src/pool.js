@@ -40,6 +40,17 @@ const AUTH_FAILURE_THRESHOLD = 3
 /** 计数窗口：超出这个跨度就重新计数，避免「一天里零散失败三次」被判死。 */
 const AUTH_FAILURE_WINDOW_MS = 10 * 60 * 1000
 
+/** 账号级风控受限（200108/200109）：基准冷却 200109=3h、200108=12h，连续命中翻倍，封顶 24h。 */
+const RESTRICTED_BASE_MS = { 200108: 12 * 3600 * 1000, 200109: 3 * 3600 * 1000 }
+const RESTRICTED_MAX_MS = 24 * 3600 * 1000
+
+/** 全渠道账号在此时长内陆续受限，视为整体风控，需要自动暂停渠道。 */
+const RESTRICTED_BURST_WINDOW_MS = 10 * 60 * 1000
+
+/** raccoon 并发节流默认值（018）：配置缺失时兜底。 */
+const DEFAULT_RACCOON_MAX_CONCURRENCY = 2
+const DEFAULT_RACCOON_QUEUE_TIMEOUT_MS = 30_000
+
 /**
  * 提前续期的窗口宽度。
  *
@@ -83,10 +94,17 @@ export class Pool {
    */
   #tripped = new Set()
 
-  constructor({ store, channelStore = null, log = () => {} }) {
+  /** 配置（018）：读取 raccoon 并发上限/排队超时；为 null 时用默认常量。 */
+  #config = null
+
+  /** 满载等待者（018）：release() 时唤醒，让 pick 重新读状态并同步占位。 */
+  #waiters = []
+
+  constructor({ store, channelStore = null, log = () => {}, config = null }) {
     this.#store = store
     this.#channelStore = channelStore
     this.#log = log
+    this.#config = config
   }
 
   /** 渠道熔断状态。为 null 时不做熔断过滤（测试/降级场景）。 */
@@ -164,7 +182,7 @@ export class Pool {
    * @param {Set} exclude 已试过的账号 id
    * @param {string[]} candidateChannels 该模型可能所属的渠道（由模型目录决定）
    */
-  async pickForModel(model, exclude = new Set(), candidateChannels = null) {
+  async pickForModel(model, exclude = new Set(), candidateChannels = null, opts = {}) {
     const state = await this.#store.read()
     const now = Date.now()
 
@@ -199,7 +217,7 @@ export class Pool {
     scored.sort((a, b) => a.earliestUsed - b.earliestUsed)
 
     for (const { channelId } of scored) {
-      const picked = await this.pick(model, exclude, channelId)
+      const picked = await this.pick(model, exclude, channelId, opts)
       if (picked !== null) return picked
       // 这个渠道没号可用（限流/冷却），试下一个渠道
     }
@@ -296,6 +314,11 @@ export class Pool {
         refreshable: isRefreshable(account.credential),
         needsRelogin: account.needsRelogin === true,
         activeLimits: limits,
+        restrictedUntil: Number(account.restrictedUntil ?? 0),
+        restrictedCount: Number(account.restrictedCount ?? 0),
+        restrictedErrorCode: account.restrictedErrorCode ?? null,
+        restrictedAt: Number(account.restrictedAt ?? 0),
+        restrictedReason: account.restrictedReason ?? null,
         authFailures: Number(account.authFailures ?? 0),
         lastError: account.lastError ?? null,
       }
@@ -309,67 +332,177 @@ export class Pool {
    * @param exclude 已试过、本次请求内不该再选的账号 id
    * @returns {{ account, credential }} ；没有任何可用账号时返回 null
    */
-  async pick(model, exclude = new Set(), providerFilter = null) {
-    const state = await this.#store.read()
-    const now = Date.now()
-
-    const candidates = state.accounts.filter(account => {
-      if (account.enabled === false) return false
-      if (this.#inReloginCooldown(account, now)) return false
-      if (exclude.has(account.id)) return false
-      // combo 要求「必须来自某个渠道」时按 provider 过滤
-      if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
-      // 被熔断的渠道整体不参与选号
-      if (this.#tripped.has(String(account.provider ?? 'buddy'))) return false
-      const resetAt = account.limits?.[model]
-      if (resetAt !== undefined && Number(resetAt) > now) return false
-      return true
-    })
-
-    if (candidates.length === 0) return null
-
-    // 先试没有过期风险的；同组内按「最久未用 + 当前在途数」排序。
-    const fresh = candidates.filter(account => {
-      const expiresAt = expiresAtMs(account.credential)
-      return expiresAt === undefined || expiresAt - now > REFRESH_AHEAD_MS
-    })
-    const pool = fresh.length > 0 ? fresh : candidates
-
-    // ⚠️ 并发公平分配必须在**任何 await 之前**同步完成。
-    //
-    // `lastUsedAt` 只在请求完成后才更新，所以同一瞬间发出的多个请求会看到同一份
-    // 旧排序，全部压到同一个账号上（实测 9 并发 9/9 落同一号）。这在上游「限流是
-    // 账号×模型 二维」的前提下会提前撞额度，也让「轮换」名不副实。
-    //
-    // 关键在顺序：如果先 await #ensureFresh 再占位，9 个并发都会在 await 让出
-    // 控制权之前算出同一个顺序——占位就白做了。所以这里同步选出目标并立即记账。
-    // 余额分级：只用**已缓存**的余额，不在这里查上游。
-    //
-    // ⚠️ 为什么不能在这里 await 查余额：占位必须在这个函数让出控制权之前完成，
-    // 否则并发的多个请求会算出同一个顺序、全压到一个账号上（实测 9 并发 9/9 落同号）。
-    // 所以余额的**抓取**在 pick 之外预热（见 warmBalances），这里只读缓存。
-    // 缓存缺失时该账号按「未知」处理，排在已知有余额的之后，但不影响并存请求的分配。
-    const ordered = [...pool].sort((a, b) => {
-      const tierA = this.#cachedBalanceTier(a.id)
-      const tierB = this.#cachedBalanceTier(b.id)
-      if (tierA !== tierB) return tierA - tierB
-      const inflightA = this.#inflight.get(a.id) ?? 0
-      const inflightB = this.#inflight.get(b.id) ?? 0
-      if (inflightA !== inflightB) return inflightA - inflightB
-      return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
-    })
-
-    for (const account of ordered) {
-      // 同步占位：直到 release() 之前，其它并发请求会看到这个账号在途 +1。
-      this.#inflight.set(account.id, (this.#inflight.get(account.id) ?? 0) + 1)
-      const credential = await this.#ensureFresh(account)
-      if (credential !== null) {
-        return { account, credential }
-      }
-      // 这个账号这次用不了，把占位还回去再试下一个。
-      this.release(account.id)
+  async #raccoonSettings() {
+    let loaded = null
+    if (this.#config !== null) {
+      try { loaded = await this.#config.load() } catch { loaded = null }
     }
-    return null
+    const concurrency = Number(loaded?.raccoonMaxConcurrency)
+    const queueTimeout = Number(loaded?.raccoonQueueTimeoutMs)
+    return {
+      maxConcurrency: Number.isFinite(concurrency) && concurrency >= 0
+        ? concurrency
+        : DEFAULT_RACCOON_MAX_CONCURRENCY,
+      queueTimeoutMs: Number.isFinite(queueTimeout) && queueTimeout >= 0
+        ? queueTimeout
+        : DEFAULT_RACCOON_QUEUE_TIMEOUT_MS,
+    }
+  }
+
+  async pick(model, exclude = new Set(), providerFilter = null, opts = {}) {
+    const signal = opts?.signal
+    const throttling = await this.#raccoonSettings()
+    const limit = throttling.maxConcurrency > 0 ? throttling.maxConcurrency : Infinity
+    const queueTimeoutMs = Number.isFinite(Number(opts?.queueTimeoutMs))
+      ? Math.max(0, Number(opts.queueTimeoutMs))
+      : throttling.queueTimeoutMs
+    let deadline = null
+    let loggedWait = false
+
+    for (;;) {
+      if (signal?.aborted) return null
+      const state = await this.#store.read()
+      const now = Date.now()
+
+      const base = state.accounts.filter(account => {
+        if (account.enabled === false) return false
+        if (this.#inReloginCooldown(account, now)) return false
+        if (exclude.has(account.id)) return false
+        // combo 要求「必须来自某个渠道」时按 provider 过滤
+        if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
+        // 被熔断的渠道整体不参与选号
+        if (this.#tripped.has(String(account.provider ?? 'buddy'))) return false
+        const resetAt = account.limits?.[model]
+        if (resetAt !== undefined && Number(resetAt) > now) return false
+        return true
+      })
+
+      // 账号级风控受限 + raccoon 并发上限 + 半开单探测（018）
+      const candidates = []
+      const busy = []
+      for (const account of base) {
+        const restrictedCount = Number(account.restrictedCount ?? 0)
+        const restrictedUntil = Number(account.restrictedUntil ?? 0)
+        // 账号级风控受限期间不参选（到期自动恢复）
+        if (restrictedUntil > now) continue
+        const provider = String(account.provider ?? 'buddy')
+        const inflight = this.#inflight.get(account.id) ?? 0
+        const atLimit = provider === 'raccoon' && inflight >= limit
+        // 半开态（受限冷却刚到期且之前受限过）：只允许在途为 0 时单探测
+        const halfOpen = restrictedCount > 0 && restrictedUntil <= now
+        if (atLimit || (halfOpen && inflight > 0)) {
+          busy.push(account)
+          continue
+        }
+        candidates.push(account)
+      }
+
+      if (candidates.length === 0) {
+        if (busy.length === 0) return null
+        if (deadline === null) deadline = Date.now() + queueTimeoutMs
+        const names = busy.map(a => a.nickname ?? a.id).join(',')
+        if (!loggedWait) {
+          loggedWait = true
+          const inflightText = busy.map(a => `${a.nickname ?? a.id}=${this.#inflight.get(a.id) ?? 0}`).join(',')
+          this.#log(`[pool] 满载等待 模型=${model || '*'} 账号=${names} 在途=${inflightText} 上限=${limit === Infinity ? '∞' : limit}`)
+        }
+        const remaining = deadline - Date.now()
+        if (queueTimeoutMs <= 0 || remaining <= 0) {
+          const inflightText = busy.map(a => this.#inflight.get(a.id) ?? 0).join(',')
+          this.#log(`[pool] 满载等待超时 模型=${model || '*'} 账号=${names} 在途=${inflightText}`)
+          if (opts !== null && typeof opts === 'object') opts.capacityTimedOut = true
+          return null
+        }
+        const outcome = await this.#waitForSlot(signal, remaining)
+        if (outcome === 'timeout') {
+          const inflightText = busy.map(a => this.#inflight.get(a.id) ?? 0).join(',')
+          this.#log(`[pool] 满载等待超时 模型=${model || '*'} 账号=${names} 在途=${inflightText}`)
+          if (opts !== null && typeof opts === 'object') opts.capacityTimedOut = true
+          return null
+        }
+        if (outcome === 'aborted') return null
+        continue
+      }
+
+      // 先试没有过期风险的；同组内按「最久未用 + 当前在途数」排序。
+      const fresh = candidates.filter(account => {
+        const expiresAt = expiresAtMs(account.credential)
+        return expiresAt === undefined || expiresAt - now > REFRESH_AHEAD_MS
+      })
+      const pool = fresh.length > 0 ? fresh : candidates
+
+      // ⚠️ 并发公平分配必须在**任何 await 之前**同步完成。
+      //
+      // `lastUsedAt` 只在请求完成后才更新，所以同一瞬间发出的多个请求会看到同一份
+      // 旧排序，全部压到同一个账号上（实测 9 并发 9/9 落同一号）。这在上游「限流是
+      // 账号×模型 二维」的前提下会提前撞额度，也让「轮换」名不副实。
+      //
+      // 关键在顺序：如果先 await #ensureFresh 再占位，9 个并发都会在 await 让出
+      // 控制权之前算出同一个顺序——占位就白做了。所以这里同步选出目标并立即记账。
+      // 余额分级：只用**已缓存**的余额，不在这里查上游。
+      const ordered = [...pool].sort((a, b) => {
+        const tierA = this.#cachedBalanceTier(a.id)
+        const tierB = this.#cachedBalanceTier(b.id)
+        if (tierA !== tierB) return tierA - tierB
+        const inflightA = this.#inflight.get(a.id) ?? 0
+        const inflightB = this.#inflight.get(b.id) ?? 0
+        if (inflightA !== inflightB) return inflightA - inflightB
+        return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
+      })
+
+      for (const account of ordered) {
+        const provider = String(account.provider ?? 'buddy')
+        const restrictedCount = Number(account.restrictedCount ?? 0)
+        const restrictedUntil = Number(account.restrictedUntil ?? 0)
+        const halfOpen = restrictedCount > 0 && restrictedUntil <= now
+        const inflightNow = this.#inflight.get(account.id) ?? 0
+        // 同步再校验一次：循环中前面的 await 可能让别的请求先占了槽位。
+        if (provider === 'raccoon' && inflightNow >= limit) continue
+        if (halfOpen && inflightNow > 0) continue
+        if (halfOpen) {
+          this.#log(`[pool] 账号 ${account.nickname ?? account.id} 半开探测 模型=${model || '*'} 在途=${inflightNow}`)
+        }
+        // 同步占位：直到 release() 之前，其它并发请求会看到这个账号在途 +1。
+        this.#inflight.set(account.id, inflightNow + 1)
+        const credential = await this.#ensureFresh(account)
+        if (credential !== null) {
+          return { account, credential }
+        }
+        // 这个账号这次用不了，把占位还回去再试下一个。
+        this.release(account.id)
+      }
+      // 全部在循环中被并发抢走槽位：重新读状态，进入等待或返回 null。
+      continue
+    }
+  }
+
+  /** 等待槽位释放（018）：release 唤醒、超时、abort 三选一。 */
+  #waitForSlot(signal, timeoutMs) {
+    return new Promise(resolve => {
+      if (signal?.aborted) {
+        resolve('aborted')
+        return
+      }
+      let settled = false
+      let timer = null
+      let onAbort = null
+      const waiter = { release: () => finish('released') }
+      const finish = reason => {
+        if (settled) return
+        settled = true
+        if (timer !== null) clearTimeout(timer)
+        if (onAbort !== null && signal) signal.removeEventListener('abort', onAbort)
+        const index = this.#waiters.indexOf(waiter)
+        if (index !== -1) this.#waiters.splice(index, 1)
+        resolve(reason)
+      }
+      if (signal) {
+        onAbort = () => finish('aborted')
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      timer = setTimeout(() => finish('timeout'), Math.max(0, timeoutMs))
+      this.#waiters.push(waiter)
+    })
   }
 
   /** 请求结束（无论成败）时释放占位。 */
@@ -377,6 +510,11 @@ export class Pool {
     const current = this.#inflight.get(accountId) ?? 0
     if (current <= 1) this.#inflight.delete(accountId)
     else this.#inflight.set(accountId, current - 1)
+    if (this.#waiters.length > 0) {
+      const waiters = this.#waiters
+      this.#waiters = []
+      for (const waiter of waiters) waiter.release()
+    }
   }
 
   /**
@@ -466,12 +604,21 @@ export class Pool {
 
   /** 记一次成功：更新最后使用时间并清掉之前的小错误。 */
   async reportSuccess(accountId, model) {
+    let recovered = null
     await this.#store.mutate(state => {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
       target.lastUsedAt = Date.now()
       target.authFailures = 0
       target.lastError = null
+      // 成功请求说明账号已恢复正常：清掉受限冷却与计数。
+      const wasRestricted = Number(target.restrictedCount ?? 0) > 0 || Number(target.restrictedUntil ?? 0) > 0
+      target.restrictedUntil = 0
+      target.restrictedCount = 0
+      target.restrictedErrorCode = null
+      target.restrictedAt = 0
+      target.restrictedReason = null
+      if (wasRestricted) recovered = target.nickname ?? accountId
       // 请求成功说明该模型已解禁，顺手清掉过期标记。
       if (target.limits !== undefined && model !== undefined) {
         const resetAt = target.limits[model]
@@ -481,6 +628,10 @@ export class Pool {
       }
       return state
     })
+    if (recovered !== null) {
+      const inflight = this.#inflight.get(accountId) ?? 0
+      this.#log(`[pool] 账号 ${recovered} 风控恢复 模型=${model ?? '*'} 在途=${inflight}`)
+    }
   }
 
   /** 记一次限流：按上游给的精确重置时刻记忆。 */
@@ -553,6 +704,12 @@ export class Pool {
         target.needsRelogin = false
         target.reloginUntil = undefined
         target.refreshFailedAt = undefined
+        // 人工启用是明确干预，同时解除风控受限冷却。
+        target.restrictedUntil = 0
+        target.restrictedCount = 0
+        target.restrictedErrorCode = null
+        target.restrictedAt = 0
+        target.restrictedReason = null
       }
       return pool
     })
@@ -574,9 +731,67 @@ export class Pool {
       target.reloginUntil = undefined
       target.refreshFailedAt = undefined
       target.lastError = null
+      target.restrictedUntil = 0
+      target.restrictedCount = 0
+      target.restrictedErrorCode = null
+      target.restrictedAt = 0
+      target.restrictedReason = null
       return pool
     })
     return state.accounts.some(entry => entry.id === accountId)
+  }
+
+  /**
+   * 记一次账号级风控受限（200108/200109）。
+   * - 首次：按错误码取基准（200109=3h，200108=12h）
+   * - 冷却期外再次命中：连续次数 +1，时长翻倍，封顶 24h
+   * - 冷却期内重复命中：不升级、不重置截止时刻，只更新最近原因
+   */
+  async reportRestricted(accountId, { errorCode = 200109, reason = '', now = Date.now() } = {}) {
+    const code = Number(errorCode) === 200108 ? 200108 : 200109
+    const baseMs = RESTRICTED_BASE_MS[code]
+    let result = null
+    await this.#store.mutate(state => {
+      const target = state.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return state
+      const currentUntil = Number(target.restrictedUntil ?? 0)
+      target.restrictedErrorCode = code
+      target.restrictedReason = String(reason ?? '')
+      if (currentUntil > now) {
+        // 冷却期内重复命中：不升级、不重置，只刷新原因
+        return state
+      }
+      const count = Number(target.restrictedCount ?? 0) + 1
+      const multiplier = 2 ** (count - 1)
+      const duration = Math.min(baseMs * multiplier, RESTRICTED_MAX_MS)
+      target.restrictedCount = count
+      target.restrictedUntil = now + duration
+      target.restrictedAt = now
+      result = { restrictedUntil: target.restrictedUntil, restrictedCount: count }
+      return state
+    })
+    this.#log(`[pool] 账号 ${accountId} 风控受限 ${code}：${reason}（至 ${new Date(result?.restrictedUntil ?? now).toLocaleString('zh-CN')}）`)
+    return result
+  }
+
+  /**
+   * 判断某渠道全部启用账号是否都在 windowMs 内进入受限。
+   * 只有“全部可用账号”中招才返回 all=true，避免个别账号中招就误停整个渠道。
+   */
+  async allRestrictedFor(providerId, windowMs = RESTRICTED_BURST_WINDOW_MS, now = Date.now()) {
+    const state = await this.#store.read()
+    const accounts = state.accounts.filter(
+      account => account.enabled !== false && String(account.provider ?? 'buddy') === String(providerId),
+    )
+    if (accounts.length === 0) return { all: false, ids: [] }
+    const ids = []
+    for (const account of accounts) {
+      const until = Number(account.restrictedUntil ?? 0)
+      const at = Number(account.restrictedAt ?? 0)
+      if (!(until > now && at >= now - windowMs)) return { all: false, ids: [] }
+      ids.push(account.id)
+    }
+    return { all: true, ids }
   }
 
   /**
@@ -594,7 +809,9 @@ export class Pool {
 
     const resets = []
     for (const account of active) {
-      const limitedUntil = Number(account.limits?.[model] ?? 0)
+      const limitUntil = Number(account.limits?.[model] ?? 0)
+      const restrictedUntil = Number(account.restrictedUntil ?? 0)
+      const limitedUntil = Math.max(limitUntil, restrictedUntil)
       if (limitedUntil > now) resets.push(limitedUntil)
       else if (this.#inReloginCooldown(account, now)) {
         const until = Number(account.reloginUntil ?? 0)
@@ -664,7 +881,9 @@ export class Pool {
     )
     if (active.length === 0) return { empty: true, resetAt: null, count: 0 }
     const resets = active.map(account => {
-      const resetAt = Number(account.limits?.[model] ?? 0)
+      const limitReset = Number(account.limits?.[model] ?? 0)
+      const restrictedUntil = Number(account.restrictedUntil ?? 0)
+      const resetAt = Math.max(limitReset, restrictedUntil)
       return resetAt > now ? resetAt : 0
     })
     if (resets.every(resetAt => resetAt > now)) {
