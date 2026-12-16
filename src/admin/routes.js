@@ -59,21 +59,31 @@ if (sub === '/accounts/import' && method === 'POST') {
   const updated = []
   for (const item of items) {
     const credential = item?.credential ?? item
-    if (typeof credential?.access_token !== 'string' || credential.access_token === '') {
+    const providerId = String(item?.provider ?? body?.provider ?? 'buddy')
+    // 渠道不同，凭据形态不同：Buddy/Raccoon 是 access_token，CodeArts 是 AK/SK。
+    // 认不出任何可用凭据的条目跳过，不静默导入一条永远调不通的账号。
+    const hasToken = typeof credential?.access_token === 'string' && credential.access_token !== ''
+    const hasAkSk = typeof credential?.ak === 'string' && credential.ak !== ''
+      && typeof credential?.sk === 'string' && credential.sk !== ''
+    if (!hasToken && !hasAkSk) {
       continue
     }
+    if (!hasProvider(providerId)) continue
     // 去重：同一个上游账号（按 user_id，缺失时退到 access_token）重复导入
     // 应该**更新**已有条目，而不是再加一条。否则同一账号在池里出现两次，
     // pick() 会把它当成两个独立账号交替使用，等于对上游把并发翻倍；
     // 重新登录一个已 needsRelogin 的账号也会留下永久死条目。
-    const identity = identityOf(credential, providerId)
+    const adapter = getProvider(providerId)
+    const identity = typeof adapter.identityOf === 'function'
+      ? String(adapter.identityOf(credential) ?? '')
+      : identityOf(credential, providerId)
     const existing = await pool.findByIdentity(identity)
     if (existing !== null) {
       await pool.replaceCredential(existing.id, credential)
       updated.push({ id: existing.id, nickname: existing.nickname })
       continue
     }
-    const entry = toAccountEntry(credential, { nickname: item?.nickname })
+    const entry = toAccountEntry(credential, { nickname: item?.nickname, provider: providerId })
     await pool.add(entry)
     added.push({ id: entry.id, nickname: entry.nickname })
   }
@@ -159,9 +169,16 @@ if (sub === '/login/start' && method === 'POST') {
     const started = await provider.beginLogin()
     // 会话里记住渠道——轮询时要用同一个适配器去问结果，
     // 否则拿 raccoon 的 code 去问 buddy 会一直是 pending。
-    loginSessions.set(started.state, { at: Date.now(), done: false, provider: providerId })
+    loginSessions.set(started.state, {
+      at: Date.now(),
+      done: false,
+      provider: providerId,
+      // 渠道自己的会话期：CodeArts 的粘贴式登录给 10 分钟，Buddy/Raccoon 用默认 5 分钟。
+      expiresInMs: started.expiresInMs ?? LOGIN_TTL_MS,
+    })
     for (const [key, value] of loginSessions) {
-      if (Date.now() - value.at > LOGIN_TTL_MS) loginSessions.delete(key)
+      const ttl = Number(value.expiresInMs) > 0 ? Number(value.expiresInMs) : LOGIN_TTL_MS
+      if (Date.now() - value.at > ttl) loginSessions.delete(key)
     }
     json(res, 200, {
       state: started.state,
@@ -171,6 +188,8 @@ if (sub === '/login/start' && method === 'POST') {
       // 商汤会说 expires_in=300 / poll_interval=2，buddy 不说。
       expiresInMs: started.expiresInMs ?? LOGIN_TTL_MS,
       pollIntervalMs: started.pollIntervalMs ?? null,
+      // 前端据此决定展示二维码还是「粘贴回调链接」输入框。
+      loginMode: typeof getProvider(providerId).loginMode === 'string' ? getProvider(providerId).loginMode : 'poll',
     })
   } catch (error) {
     json(res, 502, { error: String(error?.message ?? error) })
@@ -178,16 +197,23 @@ if (sub === '/login/start' && method === 'POST') {
   return
 }
 
-if (sub === '/login/poll' && method === 'GET') {
+if (sub === '/login/poll' && (method === 'GET' || method === 'POST')) {
   const state = url.searchParams.get('state') ?? ''
+  // 粘贴式登录（CodeArts）不是轮询上游，而是「用户把回调链接贴回来」，
+  // 所以它需要带上一次 POST。GET 只有 state 也能工作，靠 ?code=… 兜底。
+  const pasted = method === 'POST'
+    ? String((await readJson(req))?.code ?? '')
+    : (url.searchParams.get('code') ?? '')
   const session = loginSessions.get(state)
   if (session === undefined) {
     json(res, 404, { error: '登录会话不存在或已过期，请重新点击登录' })
     return
   }
-  if (Date.now() - session.at > LOGIN_TTL_MS) {
+  // 渠道可以自己给更长的会话期（CodeArts 的真实轮询在进程内，给 10 分钟）。
+  const sessionTtlMs = Number(session.expiresInMs) > 0 ? Number(session.expiresInMs) : LOGIN_TTL_MS
+  if (Date.now() - session.at > sessionTtlMs) {
     loginSessions.delete(state)
-    json(res, 410, { error: '登录超时（5 分钟），请重新点击登录' })
+    json(res, 410, { error: `登录超时（${Math.round(sessionTtlMs / 60000)} 分钟），请重新点击登录` })
     return
   }
   try {
@@ -199,7 +225,9 @@ if (sub === '/login/poll' && method === 'GET') {
       return
     }
     const provider = getProvider(providerId)
-    const credential = await provider.pollLogin(state)
+    // 绑定在渠道上的失败（粘贴内容解析失败、换票被拒）不该杀掉整个会话——
+    // 用户要能改一个字重贴。只有换票成功才结束会话。
+    const credential = await provider.pollLogin(state, pasted)
     if (credential === null) {
       json(res, 200, { done: false })
       return
@@ -210,7 +238,10 @@ if (sub === '/login/poll' && method === 'GET') {
       provider: providerId,
     })
     // 与导入路径同一去重规则：重新登录一个已有的上游账号应更新原条目。
-    const identity = identityOf(credential)
+    // 身份键必须带渠道（CodeArts 的 user_id 与 Buddy 的无关）。
+    const identity = typeof provider.identityOf === 'function'
+      ? String(provider.identityOf(credential) ?? '')
+      : identityOf(credential, providerId)
     const existing = await pool.findByIdentity(identity)
     let accountId
     let nickname
@@ -443,6 +474,17 @@ if (sub === '/claims/run' && method === 'POST') {
         results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
         if (outcome.kind === 'needs-manual') {
           log(`[claim] ${account.nickname} 商汤：${outcome.message}`)
+        }
+      } else if (providerId === 'codearts') {
+        // 码道的签到是 /v1/ops/* 三步（列表 → 领取 → 确认），由适配器一次跑完。
+        // 返回的 kind 已经是前端认得的那一套（claimed / already-claimed / inactive / failed）。
+        const adapter = getProvider(providerId)
+        const outcome = typeof adapter.runCheckin === 'function'
+          ? await adapter.runCheckin(account.credential)
+          : { kind: 'failed', message: '该渠道未提供签到实现' }
+        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+        if (outcome.kind === 'claimed') {
+          log(`[claim] ${account.nickname} 码道：${outcome.message ?? '领取成功'}`)
         }
       }
     } catch (error) {
@@ -685,16 +727,8 @@ if (sub === '/accounts/refresh-all' && method === 'POST') {
   for (const account of candidates) {
     const providerId = String(account.provider ?? 'buddy')
     try {
-      if (!isRefreshable(account.credential)) {
-        results.push({
-          id: account.id,
-          nickname: account.nickname,
-          provider: providerId,
-          ok: false,
-          reason: '没有 refresh_token，需要重新登录',
-        })
-        continue
-      }
+      // 续期的判据按渠道来：Buddy/Raccoon 看 refresh_token，CodeArts 看 AK/SK
+      //（AK/SK 没有 refresh_token 这个字段，用 isRefreshable 会全部误判为不可续期）。
       if (!hasProvider(providerId)) {
         results.push({
           id: account.id,
@@ -705,7 +739,21 @@ if (sub === '/accounts/refresh-all' && method === 'POST') {
         })
         continue
       }
-      const fresh = await getProvider(providerId).refreshCredential(account.credential)
+      const adapter = getProvider(providerId)
+      const canRefresh = providerId === 'buddy' || providerId === 'raccoon'
+        ? isRefreshable(account.credential)
+        : typeof adapter.refreshCredential === 'function'
+      if (!canRefresh) {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          ok: false,
+          reason: '没有 refresh_token，需要重新登录',
+        })
+        continue
+      }
+      const fresh = await adapter.refreshCredential(account.credential)
       await pool.updateCredential(account.id, fresh)
       results.push({ id: account.id, nickname: account.nickname, provider: providerId, ok: true })
     } catch (error) {

@@ -207,7 +207,10 @@ async function dailyClaim() {
     showResultModal('签到结果', results, (r) => {
       if (r.kind === 'claimed') {
         const bonus = r.isStreakDay ? '（连签奖励）' : ''
-        return `+${r.credit} credit · 连续 ${r.streakDays} 天${bonus}`
+        // CodeArts 的签到返回积分/奖励而不是 credit，两者都可能缺省。
+        if (Number.isFinite(r.credit)) return `+${r.credit} credit · 连续 ${r.streakDays} 天${bonus}`
+        if (Number.isFinite(r.reward) && r.reward > 0) return `+${r.reward} 积分`
+        return r.message || '领取成功'
       }
       if (r.kind === 'already-claimed') return '今天已领过'
       if (r.kind === 'inactive') return '当前无资格'

@@ -22,6 +22,7 @@ import { fetchRaccoonClaimStatus } from './claim/raccoon.js'
 import { registerProvider, listProviders, getProvider } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
+import { codeartsProvider } from './providers/codearts/index.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -107,6 +108,7 @@ async function main() {
   // 当前支持的渠道，出问题时一眼看出"是不是某个渠道没加载"。
   registerProvider(buddyProvider)
   registerProvider(raccoonProvider)
+  registerProvider(codeartsProvider)
 
   // 用量库。与账号池同目录，便于一起备份。
   const usageDb = openUsageDb(path.join(dataDir, 'usage.db'))
@@ -143,6 +145,12 @@ async function main() {
               : status.claimable === false
                 ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
                 : { kind: 'failed', message: status.reason ?? '查询失败' }
+            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
+          } else if (providerId === 'codearts') {
+            const adapter = getProvider(providerId)
+            const outcome = typeof adapter.runCheckin === 'function'
+              ? await adapter.runCheckin(account.credential)
+              : { kind: 'failed', message: '该渠道未提供签到实现' }
             results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
           }
         } catch (error) {

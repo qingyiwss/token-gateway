@@ -1,3 +1,18 @@
+## [Unreleased]
+
+### Added / 新增
+
+- 新增 CodeArts（华为云码道）渠道：对话走 `/api/v2/chat/completions`（SigV4 签名 + 临时安全令牌），登录是「浏览器授权 → 粘贴回调链接」，凭据用 STS `refresh_token` + DPoP 提前 30 分钟静默续期；支持模型清单、积分余额、每日签到（`/v1/ops/*` 三步：列表 → 领取 → 确认）· New CodeArts channel: chat via `/api/v2/chat/completions` (SigV4 signing with a temporary security token), paste-the-callback-link sign-in, silent renewal 30 minutes before expiry using the STS `refresh_token` + DPoP, plus model catalog, credit balance and daily check-in (`/v1/ops/*`: list → claim → confirm)
+- `src/pool.js` 把渠道差异收敛成适配器钩子（`identityOf` / `expiresAtMs` / `needsRefresh` / `renewalWindowMs` / `refreshCredential`），渠道未注册时退回原有 Buddy 规则且不抛 · `src/pool.js` now delegates channel differences to adapter hooks (`identityOf` / `expiresAtMs` / `needsRefresh` / `renewalWindowMs` / `refreshCredential`), falling back to the original Buddy rules (never throwing) when a channel is unregistered
+
+### Fixed / 修复
+
+- `/admin/api/accounts/import` 引用了未定义的 `providerId`（带 provider 导入必崩），且忽略 `toAccountEntry` 的 `provider` 参数——任何导入的账号都会落到默认渠道 · `/admin/api/accounts/import` referenced an undefined `providerId` (any import carrying a provider crashed) and dropped `toAccountEntry`'s `provider` option, so every imported account landed on the default channel
+- 登录轮询用 `identityOf` 直接算身份键，CodeArts 的 `user_id` 会与 Buddy 撞键；改为优先用渠道自己的 `identityOf` · The login poll computed the identity key with the Buddy helper, so CodeArts `user_id` values collided with Buddy ones; it now prefers each channel's own `identityOf`
+- 登录会话的 TTL 固定 5 分钟，与渠道声明的有效期（CodeArts 为 10 分钟）不一致，改为按发起时的 `expiresInMs` 判定 · Login-session TTL was pinned to 5 minutes regardless of the TTL a channel declared (CodeArts needs 10); it now uses the `expiresInMs` recorded when the session starts
+- `/accounts/refresh-all` 用 `isRefreshable`（只看 `refresh_token`）判断续期资格，把 AK/SK 渠道全部误判为「需要重新登录」· `/accounts/refresh-all` judged renewability with `isRefreshable` (a `refresh_token` check), marking every AK/SK channel as requiring a new login
+- `scripts/check-redaction.sh` 扫描范围包含 `.gitignore` 里的 `.tmp/`/`data/` 等目录，本地调试产物会让门禁误报；改为按 git 的「将被提交的文件」集合扫描 · `scripts/check-redaction.sh` scanned ignored directories such as `.tmp/` and `data/`, so local scratch files failed the gate; it now scans the set of files git would commit
+
 ## [1.13.0] - 2026-12-15
 
 ### Changed / 变更

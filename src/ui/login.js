@@ -22,6 +22,15 @@ const PROVIDERS = {
     pendingHint: '用手机微信扫描左边的二维码，并在手机上确认登录。',
     qr: true,
   },
+  codearts: {
+    name: 'CodeArts（华为云码道）',
+    summary: '华为云码道，浏览器授权后粘贴回跳链接',
+    explanation: '点击下面的按钮会打开华为云登录页。授权后浏览器会跳到一个本机打不开的地址——把地址栏里的整段链接复制粘贴到下面，账号就会自动添加。',
+    linkLabel: '打开华为云授权页 →',
+    // 不是轮询上游的登录：用户点「开始」后要自己粘贴一次回调链接。
+    paste: true,
+    pendingHint: '在打开的页面里完成授权，然后把它跳转后的地址栏整段粘贴到下面，再点「提交授权结果」。',
+  },
 }
 
 state.loginProvider = null
@@ -112,6 +121,9 @@ async function beginLogin() {
     $('loginLink').href = payload.authUrl
     $('loginPendingHint').textContent = info.pendingHint
     paintLoginStage('pending')
+    // 粘贴式登录（CodeArts）：告诉前端要展示输入框，而非只等轮询。
+    const pasteBox = $('loginPasteBox')
+    if (pasteBox !== null) pasteBox.hidden = info.paste !== true
 
     if (info.qr === true) {
       // 扫码类渠道：不弹窗，直接把二维码画在页面上。
@@ -122,9 +134,70 @@ async function beginLogin() {
       window.open(payload.authUrl, '_blank', 'noopener')
     }
 
-    startPolling(payload.state, payload.expiresInMs, id, payload.pollIntervalMs)
+    // 粘贴式登录不自动轮询：用户提交一次就换一次票，定时轮询只会白打上游。
+    if (info.paste === true) {
+      stopPolling()
+      state.pasteSession = { state: payload.state, providerId: id }
+      const statusEl = $('loginStatus')
+      if (statusEl !== null) statusEl.textContent = '等待粘贴授权结果…'
+      // 粘贴框里回车也提交
+      const pasteInput = $('loginPasteInput')
+      if (pasteInput !== null) {
+        pasteInput.onkeydown = event => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+            void submitPastedCode()
+          }
+        }
+      }
+      const submitBtn = $('btnSubmitPaste')
+      if (submitBtn !== null) submitBtn.onclick = () => void submitPastedCode()
+    } else {
+      startPolling(payload.state, payload.expiresInMs, id, payload.pollIntervalMs)
+    }
   } catch (error) {
     toast('发起登录失败：' + error.message, 'bad')
+  }
+}
+
+/** 提交粘贴回来的回调链接（CodeArts）。失败不清会话，用户可以改一个字重贴。 */
+async function submitPastedCode() {
+  const session = state.pasteSession
+  if (session === null || session === undefined) return
+  const input = $('loginPasteInput')
+  const pasted = String(input?.value ?? '').trim()
+  const statusEl = $('loginStatus')
+  if (pasted === '') {
+    if (statusEl !== null) {
+      statusEl.textContent = '请先粘贴授权后跳转的完整链接'
+      statusEl.className = 'tag bad'
+    }
+    return
+  }
+  if (statusEl !== null) {
+    statusEl.textContent = '正在换取凭据…'
+    statusEl.className = 'tag info'
+  }
+  try {
+    const result = await api('/login/poll?state=' + encodeURIComponent(session.state), {
+      method: 'POST',
+      body: JSON.stringify({ code: pasted }),
+    })
+    if (result.done) {
+      stopPolling()
+      state.pasteSession = null
+      paintLoginStage('done')
+      toast('账号已添加：' + (result.account?.nickname || ''), 'ok')
+      void refreshAccountsAndModels()
+    } else if (statusEl !== null) {
+      statusEl.textContent = '还没拿到结果，请确认已完整粘贴并提交'
+      statusEl.className = 'tag bad'
+    }
+  } catch (error) {
+    if (statusEl !== null) {
+      statusEl.textContent = '换票失败：' + error.message
+      statusEl.className = 'tag bad'
+    }
   }
 }
 

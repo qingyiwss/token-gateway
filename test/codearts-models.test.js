@@ -1,0 +1,107 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  parseModels,
+  normalizeEntry,
+  resolveModel,
+  isExcludedEntry,
+  canonicalName,
+} from '../src/providers/codearts/models.js'
+
+// 2026-11 实测形态：顶层 builtinModels
+test('解析：真实上游形态 builtinModels + 关键字段', () => {
+  const models = parseModels({
+    builtinModels: [
+      {
+        id: 'glm-5.3',
+        name: 'GLM-5.3',
+        context_window: 1000000,
+        max_tokens: 65536,
+        credit: [{ ratio: 0.7, ratio_display: '0.7x' }],
+        supports_images: true,
+        supportsReasoning: true,
+      },
+    ],
+  })
+  assert.equal(models.length, 1)
+  const m = models[0]
+  assert.equal(m.id, 'glm-5.3')
+  assert.equal(m.name, 'GLM-5.3')
+  assert.equal(m.upstreamKey, 'glm-5.3')
+  assert.equal(m.contextLength, 1000000)
+  assert.equal(m.maxTokens, 65536)
+  assert.equal(m.rate, 0.7)
+  assert.equal(m.supportsImage, true)
+  assert.deepEqual(m.efforts, ['low', 'medium', 'high'])
+})
+
+test('解析：多种包裹形态（数组 / data / models / data.builtinModels / result）', () => {
+  const one = [{ id: 'a' }]
+  assert.equal(parseModels(one).length, 1)
+  assert.equal(parseModels({ data: [{ id: 'a' }] }).length, 1)
+  assert.equal(parseModels({ models: [{ id: 'a' }] }).length, 1)
+  assert.equal(parseModels({ data: { builtinModels: [{ id: 'a' }] } }).length, 1)
+  assert.equal(parseModels({ data: { models: [{ id: 'a' }] } }).length, 1)
+  assert.equal(parseModels({ result: [{ id: 'a' }] }).length, 1)
+})
+
+test('解析：认不出的响应返回空数组而不是抛错', () => {
+  assert.deepEqual(parseModels(null), [])
+  assert.deepEqual(parseModels('oops'), [])
+  assert.deepEqual(parseModels({ message: 'no models' }), [])
+})
+
+test('剔除「智速模式」：id=speed / name=智速模式，大小写与空格容忍', () => {
+  const models = parseModels({
+    builtinModels: [
+      { id: 'speed' },
+      { id: 'x1', name: ' 智速模式 ' },
+      { id: 'glm-5.3', name: 'GLM-5.3' },
+    ],
+  })
+  assert.deepEqual(models.map(m => m.id), ['glm-5.3'])
+  assert.equal(isExcludedEntry({ id: 'SPEED' }), true)
+  assert.equal(isExcludedEntry({ id: 'x', name: '智速模式' }), true)
+  assert.equal(isExcludedEntry({ id: 'glm' }), false)
+})
+
+test('单条目：字段别名（model_id / model / modelId；contextLength / maxInputTokens）', () => {
+  const a = normalizeEntry({ model_id: 'm1', model_name: 'M One', contextLength: 128000 })
+  assert.equal(a.id, 'm1')
+  assert.equal(a.name, 'M One')
+  assert.equal(a.contextLength, 128000)
+
+  const b = normalizeEntry({ model: 'm2', maxInputTokens: 256000, upstreamKey: 'up-2' })
+  assert.equal(b.id, 'm2')
+  assert.equal(b.name, 'm2')
+  assert.equal(b.upstreamKey, 'up-2')
+
+  const c = normalizeEntry({ modelId: 'm3', supports_images: false })
+  assert.equal(c.id, 'm3')
+  assert.equal(c.supportsImage, false)
+})
+
+test('单条目：无 id / name、非对象都返回 null（一条坏条目不能拖垮整表）', () => {
+  assert.equal(normalizeEntry({}), null)
+  assert.equal(normalizeEntry(null), null)
+  assert.equal(normalizeEntry('str'), null)
+  assert.equal(normalizeEntry([]), null)
+})
+
+test('倍率：ratio_display 优先，其次 rate，其次 credit[0].ratio', () => {
+  assert.equal(normalizeEntry({ id: 'a', credit: [{ ratio: 0.5, ratio_display: '0.7x' }] }).rate, 0.7)
+  assert.equal(normalizeEntry({ id: 'a', rate: 1.5, credit: [{ ratio: 0.5 }] }).rate, 1.5)
+  assert.equal(normalizeEntry({ id: 'a', credit: [{ ratio: 0.5 }] }).rate, 0.5)
+  assert.equal(normalizeEntry({ id: 'a' }).rate, undefined)
+})
+
+test('resolveModel：id / name / upstreamKey 任一命中，canonical 归一', () => {
+  const models = parseModels({ builtinModels: [{ id: 'glm-5.3', name: 'GLM 5.3', upstreamKey: 'up-a' }] })
+  assert.equal(resolveModel(models, 'GLM-5.3').id, 'glm-5.3')
+  assert.equal(resolveModel(models, 'glm 5.3').id, 'glm-5.3')
+  assert.equal(resolveModel(models, '  UP-A ').id, 'glm-5.3')
+  assert.equal(resolveModel(models, 'nope'), null)
+  assert.equal(resolveModel(models, ''), null)
+  assert.equal(canonicalName(' A   B '), 'a b')
+})

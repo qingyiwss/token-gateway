@@ -49,6 +49,18 @@ ACCOUNT_MARKS=(
 VENDOR_MARKS=( "腾""讯" "Ten""cent" )
 
 # ── 扫描范围：进公开仓库的文件 ─────────────────────────────────────
+# 用 git 的「会被提交的文件」集合（已跟踪 + 未被忽略的新文件），这样 .tmp/、
+# data/、*.log 等 .gitignore 里的东西不会误报，也不会漏掉新加但尚未提交的文件。
+# 不在 git 仓库里时退回 find（沿用旧范围）。
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  mapfile -t FILES < <(
+    git ls-files --cached --others --exclude-standard \
+      | grep -v '^docs/specs/' \
+      | sed 's|^|./|' \
+      | grep -v "^\./$SELF\$" \
+      | sort
+  )
+else
 mapfile -t FILES < <(
   find . -type f \
     -not -path './.git/*' \
@@ -59,6 +71,7 @@ mapfile -t FILES < <(
     -not -name "$SELF" \
     | sort
 )
+fi
 
 # 厂商字眼检查的范围（排除协议常量所在文件）
 mapfile -t VENDOR_FILES < <(

@@ -904,6 +904,12 @@
                 <p class="muted" style="margin:10px 0 0;font-size:12.5px" id="loginPendingHint"></p>
                 <a id="loginLink" href="#" target="_blank" rel="noopener"
                    class="subtle-link" style="font-size:12px;display:inline-block;margin-top:10px">或在新窗口打开 →</a>
+                <div id="loginPasteBox" hidden style="margin-top:12px">
+                  <label class="muted" for="loginPasteInput" style="margin:0 0 6px;font-size:12px;display:block">授权后会跳到一个打不开的本地地址，把地址栏整段复制粘贴到这里：</label>
+                  <textarea id="loginPasteInput" rows="2" style="width:100%;box-sizing:border-box;font-size:12px"
+                            placeholder="https://codearts.huaweicloud.com/… 或 http://127.0.0.1:17389/oauth/callback?code=…"></textarea>
+                  <button class="primary" id="btnSubmitPaste" style="margin-top:8px">提交授权结果</button>
+                </div>
               </div>
             </div>
             <button id="btnCancelLogin" style="margin-top:14px">取消</button>

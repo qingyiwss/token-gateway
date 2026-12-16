@@ -55,6 +55,20 @@ export async function collectClaimStatus(ctx) {
     }
 
     if (providerId !== 'buddy') {
+      // CodeArts：签到走 /v1/ops/*（只签名，不查状态端点）——只能「去领」，
+      // 所以它和 buddy 一样是 supported:true，状态列用上次领取结果近似。
+      if (providerId === 'codearts' && typeof provider.runCheckin === 'function') {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          supported: true,
+          ok: true,
+          claimable: true,
+          note: '点击「立即领取」后逐个账号查询可领活动并领取',
+        })
+        continue
+      }
       results.push({
         id: account.id,
         nickname: account.nickname,

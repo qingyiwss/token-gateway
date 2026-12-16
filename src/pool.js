@@ -77,12 +77,119 @@ const REFRESH_WINDOW_MS = 6 * 3600 * 1000
 const BALANCE_TTL_MS = 60 * 1000
 const BALANCE_ERROR_TTL_MS = 5 * 1000
 
-/** 上游账号身份：优先 user_id，缺失时退到 access_token。与 server.js 的 identityOf 同规则。 */
-function identifyAccount(credential) {
+/**
+ * 渠道宿主钩子。渠道可以在适配器上提供自己的实现，pool 不再硬编码字段名：
+ *   identityOf(credential) → 去重用的身份键
+ *   expiresAtMs(credential) → 有效期（毫秒），0 = 未知
+ *   needsRefresh(credential) → 是否已进入续期窗口
+ *   refreshCredential(credential) → 续期（缺省退回 upstream.js 的实现）
+ *
+ * 没有实现这些钩子的渠道（buddy / raccoon / 测试里的假渠道）走 Buddy 规则，
+ * 与改动前完全一致。取不到适配器时（渠道未注册）一律走 Buddy 规则，不抛。
+ */
+function providerOf(account) {
+  const id = String(account?.provider ?? 'buddy')
+  return hasProvider(id) ? getProvider(id) : null
+}
+
+/** 渠道身份键；不认识的渠道按 Buddy 规则（跑在本地判断里，不能抛）。 */
+export function identityFor(credential, provider = 'buddy') {
+  const id = String(provider ?? 'buddy')
+  if (hasProvider(id)) {
+    const adapter = getProvider(id)
+    if (typeof adapter.identityOf === 'function') return String(adapter.identityOf(credential) ?? '')
+  }
   const userId = typeof credential?.user_id === 'string' ? credential.user_id.trim() : ''
-  if (userId !== '') return `uid:${userId}`
+  if (userId !== '') return `${id}|uid:${userId}`
   const token = typeof credential?.access_token === 'string' ? credential.access_token : ''
-  return token === '' ? '' : `tok:${token}`
+  return token === '' ? '' : `${id}|tok:${token}`
+}
+
+/** 有效期（毫秒）；undefined 表示该渠道不提供有效期，0 表示未知。 */
+export function expiresAtFor(account) {
+  const adapter = providerOf(account)
+  if (adapter !== null && typeof adapter.expiresAtMs === 'function') {
+    const at = Number(adapter.expiresAtMs(account.credential))
+    return Number.isFinite(at) && at > 0 ? at : undefined
+  }
+  return expiresAtMs(account.credential)
+}
+
+/** 是否可续期。 */
+export function refreshableFor(account) {
+  const adapter = providerOf(account)
+  if (adapter !== null && typeof adapter.needsRefresh === 'function') {
+    // 有续期钩子 = 有续期材料（钩子内部已判 refreshToken 是否存在）。
+    return adapter.needsRefresh(account.credential) || adapterHasRenewableSecret(account.credential)
+  }
+  return isRefreshable(account.credential)
+}
+
+/** 凭据里带着续期材料（refresh_token 或 CodeArts 的 refreshToken）。 */
+function adapterHasRenewableSecret(credential) {
+  const secret = credential?.refresh_token ?? credential?.refreshToken
+  return typeof secret === 'string' && secret !== ''
+}
+
+/** 调渠道续期；渠道没提供时退回 upstream.js。 */
+function callRefresh(account) {
+  const adapter = providerOf(account)
+  if (adapter !== null && typeof adapter.refreshCredential === 'function'
+    && String(account?.provider ?? 'buddy') !== 'buddy') {
+    return adapter.refreshCredential(account.credential)
+  }
+  return refreshCredential(account.credential)
+}
+
+/**
+ * 是否已进入续期窗口。
+ *
+ * 渠道提供 needsRefresh 钩子时按渠道自己的提前量（CodeArts 30 分钟）；
+ * 否则退回 Buddy 的规则：有效期未知或还早在窗口外 = 不需要续期。
+ */
+export function needsRenewalFor(account, now = Date.now()) {
+  const adapter = providerOf(account)
+  if (adapter !== null && typeof adapter.needsRefresh === 'function') {
+    return adapter.needsRefresh(account.credential) === true
+  }
+  const expiresAt = expiresAtFor(account)
+  return expiresAt !== undefined && expiresAt - now <= REFRESH_AHEAD_MS
+}
+
+/**
+ * 定时巡检的续期窗口宽度。
+ *
+ * Buddy 用 6 小时（见 mostExpiring 的推导）；提供了 needsRefresh 钩子的渠道
+ * 用自己的窗口（CodeArts 是「剩余 ≤30 分钟」）——它的 token 只有 15 分钟量级的
+ * 寿命，套 6 小时窗口会让巡检队列被它长期占满，Buddy 的续期被挤后。
+ */
+export function renewalWindowOf(account) {
+  const adapter = providerOf(account)
+  if (adapter === null) return null
+  const windowMs = Number(adapter.renewalWindowMs)
+  return Number.isFinite(windowMs) && windowMs > 0 ? windowMs : null
+}
+
+/** 强制续期时，把凭据的「有效期」字段推到已过期，两种字段名都要处理。 */
+function forceExpiredCredential(account) {
+  const credential = { ...account.credential }
+  if (Object.hasOwn(credential, 'expiresAt')) credential.expiresAt = 0
+  else credential.expires_at = 0
+  return credential
+}
+
+/**
+ * 续期后凭据是否真的换了。
+ *
+ * Buddy 看 access_token；其它渠道的 AK/SK 每次续期都轮换，用 AK 判断。
+ * 用同一个判断区分「续期失败但返回旧凭据」与真正成功。
+ */
+function credentialReplaced(account, refreshed) {
+  if (refreshed === null || refreshed === undefined) return false
+  if (typeof refreshed.access_token === 'string') {
+    return refreshed.access_token !== account.credential?.access_token
+  }
+  return refreshed.ak !== account.credential?.ak || refreshed.securityToken !== account.credential?.securityToken
 }
 
 export class Pool {
@@ -319,7 +426,7 @@ export class Pool {
     const state = await this.#store.read()
     const now = Date.now()
     return state.accounts.map(account => {
-      const expiresAt = expiresAtMs(account.credential)
+      const expiresAt = expiresAtFor(account)
       const limits = Object.entries(account.limits ?? {})
         .filter(([, resetAt]) => Number(resetAt) > now)
         .map(([model, resetAt]) => ({ model, resetAt: Number(resetAt) }))
@@ -510,8 +617,9 @@ export class Pool {
 
       // 先试没有过期风险的；同组内按「最久未用 + 当前在途数」排序。
       const fresh = candidates.filter(account => {
-        const expiresAt = expiresAtMs(account.credential)
-        return expiresAt === undefined || expiresAt - now > REFRESH_AHEAD_MS
+        const expiresAt = expiresAtFor(account)
+        if (expiresAt === undefined) return true
+        return !needsRenewalFor(account, now)
       })
       const pool = fresh.length > 0 ? fresh : candidates
 
@@ -609,11 +717,11 @@ export class Pool {
    * 返回 null 表示这个账号这次用不了，调用方应该换下一个。
    */
   async #ensureFresh(account) {
-    const expiresAt = expiresAtMs(account.credential)
-    if (expiresAt !== undefined && expiresAt - Date.now() > REFRESH_AHEAD_MS) {
+    const expiresAt = expiresAtFor(account)
+    if (expiresAt !== undefined && !needsRenewalFor(account)) {
       return account.credential
     }
-    if (!isRefreshable(account.credential)) {
+    if (!refreshableFor(account)) {
       // 没有 refresh_token 且已过期 → 只能重新登录。
       if (expiresAt !== undefined && expiresAt <= Date.now()) {
         await this.#markRelogin(account.id, '凭证已过期且无 refresh_token')
@@ -638,12 +746,12 @@ export class Pool {
 
     const task = (async () => {
       try {
-        const refreshed = await refreshCredential(account.credential)
+        const refreshed = await callRefresh(account)
         await this.#store.mutate(state => {
           const target = state.accounts.find(entry => entry.id === account.id)
           if (target === undefined) return state
           target.credential = refreshed
-          target.expiresAt = expiresAtMs(refreshed)
+          target.expiresAt = expiresAtFor({ provider: account.provider, credential: refreshed })
           target.needsRelogin = false
           target.lastError = null
           target.refreshFailedAt = undefined
@@ -652,7 +760,7 @@ export class Pool {
         this.#log(`[pool] 已续期账号 ${account.id}（${account.nickname}）`)
         return refreshed
       } catch (error) {
-        const kind = error instanceof UpstreamError ? error.kind : 'server'
+        const kind = error instanceof UpstreamError ? error.kind : (error?.kind ?? 'server')
         if (kind === 'relogin') {
           await this.#markRelogin(account.id, error.message)
         } else {
@@ -999,12 +1107,23 @@ export class Pool {
     return state.accounts.find(candidate => candidate.id === entry.id) ?? entry
   }
 
-  /** 按上游身份找已有账号（去重用）。 */
+  /**
+   * 按上游身份找已有账号（去重用）。
+   *
+   * 身份键带渠道前缀（`buddy|uid:…` / `codearts|uid:…`）：不同渠道的 id 空间无关，
+   * 不带前缀会让两个渠道的同名 user_id 互相顶掉。老测试与老调用方用的无前缀
+   * `uid:…` 仍然匹配——那时只有 Buddy 一家。
+   */
   async findByIdentity(identity) {
     if (typeof identity !== 'string' || identity === '') return null
     const state = await this.#store.read()
     return (
-      state.accounts.find(account => identifyAccount(account.credential) === identity) ?? null
+      state.accounts.find(account => {
+        const key = identityFor(account.credential, account.provider)
+        if (key === identity) return true
+        const sep = key.indexOf('|')
+        return sep > 0 && key.slice(sep + 1) === identity
+      }) ?? null
     )
   }
 
@@ -1014,7 +1133,7 @@ export class Pool {
       const target = pool.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return undefined
       target.credential = structuredClone(credential)
-      target.expiresAt = expiresAtMs(credential)
+      target.expiresAt = expiresAtFor({ provider: target.provider, credential })
       target.needsRelogin = false
       target.reloginUntil = undefined
       target.authFailures = 0
@@ -1068,9 +1187,10 @@ export class Pool {
     const due = state.accounts
       .filter(account => account.enabled !== false)
       .filter(account => !this.#inReloginCooldown(account, now))
-      .filter(account => isRefreshable(account.credential))
-      .map(account => ({ account, expiresAt: expiresAtMs(account.credential) }))
-      .filter(entry => entry.expiresAt !== undefined && entry.expiresAt - now < REFRESH_WINDOW_MS)
+      .filter(account => refreshableFor(account))
+      .map(account => ({ account, expiresAt: expiresAtFor(account) }))
+      .filter(entry => entry.expiresAt !== undefined
+        && entry.expiresAt - now < (renewalWindowOf(entry.account) ?? REFRESH_WINDOW_MS))
       .sort((a, b) => a.expiresAt - b.expiresAt)
     return due.length > 0 ? due[0].account : null
   }
@@ -1104,6 +1224,7 @@ export class Pool {
       target.needsRelogin = false
       target.lastError = null
       target.refreshFailedAt = undefined
+      target.expiresAt = expiresAtFor({ provider: target.provider, credential })
       if (typeof credential?.nickname === 'string' && credential.nickname !== '') {
         target.nickname = credential.nickname
       }
@@ -1138,7 +1259,7 @@ export class Pool {
     const state = await this.#store.read()
     const account = state.accounts.find(entry => entry.id === accountId)
     if (account === undefined) return null
-    if (!isRefreshable(account.credential)) return null
+    if (!refreshableFor(account)) return null
 
     // 清掉冷却标记，绕开 #ensureFresh 的冷却分支。
     if (account.refreshFailedAt !== undefined) {
@@ -1153,14 +1274,13 @@ export class Pool {
       ...account,
       refreshFailedAt: undefined,
       // 把过期时间推到「已过期」，强制走续期分支（而不是「还很久才过期」的短路）。
-      credential: { ...account.credential, expires_at: 0 },
+      credential: forceExpiredCredential(account),
     })
 
     // #ensureFresh 在续期失败但旧 token 尚未真过期时会**返回旧凭据**。对自动
     // 路径这是合理的，对手动续期则是谎报成功——必须区分出来。
     if (refreshed === null) return null
-    const tokenChanged = refreshed.access_token !== account.credential.access_token
-    return tokenChanged ? refreshed : null
+    return credentialReplaced(account, refreshed) ? refreshed : null
   }
 
   /** 健康摘要，给 /health 与需要观察的人看。 */
@@ -1173,11 +1293,11 @@ export class Pool {
       enabled: accounts.filter(account => account.enabled !== false).length,
       needsRelogin: accounts.filter(account => account.needsRelogin === true).length,
       expiringSoon: accounts.filter(account => {
-        const expiresAt = expiresAtMs(account.credential)
+        const expiresAt = expiresAtFor(account)
         return expiresAt !== undefined && expiresAt > now && expiresAt - now < 24 * 3600 * 1000
       }).length,
       expired: accounts.filter(account => {
-        const expiresAt = expiresAtMs(account.credential)
+        const expiresAt = expiresAtFor(account)
         return expiresAt !== undefined && expiresAt <= now
       }).length,
     }

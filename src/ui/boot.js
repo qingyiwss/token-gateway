@@ -23,6 +23,12 @@ $('btnStartLogin').onclick = beginLogin
 $('btnCancelLogin').onclick = () => {
   stopPolling()
   $('loginQr').innerHTML = ''
+  // 粘贴式登录（CodeArts）：取消要清掉会话状态与输入框，否则下一次登录会提交到旧会话。
+  state.pasteSession = null
+  const pasteInput = $('loginPasteInput')
+  if (pasteInput !== null) pasteInput.value = ''
+  const pasteBox = $('loginPasteBox')
+  if (pasteBox !== null) pasteBox.hidden = true
   paintLoginStage('idle')
 }
 $('btnLoginAgain').onclick = () => {
