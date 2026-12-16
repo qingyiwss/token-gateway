@@ -1,4 +1,12 @@
 // ── 用量 ────────────────────────────────────────────────
+/** 渠道 id → 展示名；渠道列表还没到或未知 id 时退回 id 本身。 */
+function channelName(id) {
+  const pid = String(id || 'buddy')
+  return (state.channels || []).find(c => c.id === pid)?.displayName
+    ?? (state.providers || []).find(p => p.id === pid)?.displayName
+    ?? pid
+}
+
 function usageRangeMs() {
   const days = Number($('usageRange').value)
   if (days === 0) return {}
@@ -37,11 +45,14 @@ function renderUsage(data) {
     return
   }
   const max = Math.max(...groups.map(g => g.requests), 1)
+  const groupBy = $('usageGroup').value
   const rows = groups.map(g => {
     const failRate = g.requests > 0 ? ((g.failed / g.requests) * 100) : 0
     const barWidth = Math.round((g.requests / max) * 100)
+    // 按渠道分组时把 provider id 换成人能看懂的渠道名
+    const label = groupBy === 'provider' ? channelName(g.key) : (g.key || '(空)')
     return `<tr>
-      <td class="mono">${escapeHtml(g.key || '(空)')}</td>
+      <td class="mono">${escapeHtml(label)}</td>
       <td>${g.requests}</td>
       <td>${g.ok}</td>
       <td>${g.failed > 0 ? `<span class="tag bad">${g.failed} (${failRate.toFixed(0)}%)</span>` : '0'}</td>
@@ -63,6 +74,8 @@ function renderRecent(rows) {
     <td class="muted mono" style="font-size:11.5px">${new Date(r.ts).toLocaleString('zh-CN')}</td>
     <td>${escapeHtml(r.tenantId)}</td>
     <td class="muted">${escapeHtml(r.client)}</td>
+    <td><span class="tag" style="font-size:10.5px">${escapeHtml(channelName(r.provider))}</span></td>
+    <td class="muted">${escapeHtml(r.account)}</td>
     <td class="mono">${escapeHtml(r.model)}</td>
     <td>${r.ok ? '<span class="tag ok">OK</span>' : `<span class="tag bad">${escapeHtml(r.errorKind || r.status)}</span>`}</td>
     <td class="muted">${r.ms}ms</td>
@@ -70,6 +83,6 @@ function renderRecent(rows) {
     <td class="muted">${Number(r.credit).toFixed(2)}</td>
   </tr>`).join('')
   $('usageRecent').innerHTML = `<table>
-    <tr><th>时间</th><th>租户</th><th>调用方</th><th>模型</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
+    <tr><th>时间</th><th>租户</th><th>调用方</th><th>渠道</th><th>账号</th><th>模型</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
     ${html}</table>`
 }

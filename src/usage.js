@@ -431,6 +431,7 @@ const GROUP_COLUMNS = {
   day: "date(ts/1000, 'unixepoch', '+8 hours')",
   model: 'model',
   tenant: 'tenant_id',
+  provider: 'provider',
   account: 'account',
   client: 'client',
 }
