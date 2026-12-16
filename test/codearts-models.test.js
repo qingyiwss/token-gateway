@@ -7,6 +7,7 @@ import {
   resolveModel,
   isExcludedEntry,
   canonicalName,
+  fetchModels,
 } from '../src/providers/codearts/models.js'
 
 // 2026-11 实测形态：顶层 builtinModels
@@ -104,4 +105,16 @@ test('resolveModel：id / name / upstreamKey 任一命中，canonical 归一', (
   assert.equal(resolveModel(models, 'nope'), null)
   assert.equal(resolveModel(models, ''), null)
   assert.equal(canonicalName(' A   B '), 'a b')
+})
+
+test('fetchModels：签名头带小写 agent-type 参与签名（缺此头上游 400 TM.00001001）', async () => {
+  let captured = null
+  const fetchImpl = async (url, init) => {
+    captured = { url, headers: init.headers }
+    return new Response(JSON.stringify({ builtinModels: [{ id: 'glm-5.3' }] }), { status: 200 })
+  }
+  const out = await fetchModels({ ak: 'AK_X', sk: 'SK_X' }, 'acct-1', { fetchImpl })
+  assert.equal(out.length, 1)
+  assert.equal(captured.headers['agent-type'], 'PromptCenter')
+  assert.match(captured.headers.authorization, /SignedHeaders=agent-type;content-type;host;x-sdk-date/)
 })

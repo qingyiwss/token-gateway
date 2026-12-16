@@ -143,6 +143,9 @@ export async function fetchModels(credential, fingerprint, { fetchImpl, timeoutM
     method: 'GET',
     url,
     body: '',
+    // 出处：.tmp/ref/twa_src-tauri_src_tasks_codearts_catalog.rs:310-312。
+    // 缺此头上游返回 400 TM.00001001「请求头Agent-Type为空」；须小写参与签名。
+    extraHeaders: { 'agent-type': 'PromptCenter' },
   })
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
