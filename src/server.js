@@ -142,13 +142,13 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       ...(model.supportsReasoning === true
         ? {
             reasoning: {
-              efforts: REASONING_EFFORTS.map(id => ({
+              efforts: (Array.isArray(model.efforts) && model.efforts.length > 0 ? model.efforts : REASONING_EFFORTS).map(id => ({
                 id,
                 name: id.charAt(0).toUpperCase() + id.slice(1),
                 canonical: id,
               })),
               default: 'high',
-              openai_efforts: [...REASONING_EFFORTS],
+              openai_efforts: [...(Array.isArray(model.efforts) && model.efforts.length > 0 ? model.efforts : REASONING_EFFORTS)],
             },
           }
         : {}),

@@ -6,6 +6,7 @@
 
 import { signRequest } from './sign.js'
 import { clientHeaders } from './fingerprint.js'
+import { reasoningLevelsOf } from './reasoning.js'
 
 export const SNAP_HOST = 'snap-access.cn-north-4.myhuaweicloud.com'
 export const MODEL_BUILTIN_PATH = '/v1/model/builtin'
@@ -93,8 +94,13 @@ export function normalizeEntry(v) {
   }
 
   let efforts = Array.isArray(v.efforts) ? v.efforts.filter(x => typeof x === 'string' && x) : []
-  if (efforts.length === 0 && (v.supportsReasoning === true || v.supports_reasoning === true)) {
-    efforts = ['low', 'medium', 'high']
+  if (efforts.length === 0) {
+    const measured = reasoningLevelsOf(upstreamKey)
+    const byId = measured.length > 0 ? measured : reasoningLevelsOf(id)
+    if (byId.length > 0) efforts = [...byId]
+    else if (v.supportsReasoning === true || v.supports_reasoning === true) {
+      efforts = ['low', 'medium', 'high']
+    }
   }
   if (efforts.length > 0) {
     entry.efforts = efforts

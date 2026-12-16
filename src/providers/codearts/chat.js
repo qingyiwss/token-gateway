@@ -10,6 +10,7 @@ import { signRequest } from './sign.js'
 import { clientHeaders } from './fingerprint.js'
 import { accountIdFor } from './identity.js'
 import { UpstreamError } from '../../upstream.js'
+import { NO_THINKING, reasoningLevelsOf } from './reasoning.js'
 
 export const SNAP_HOST = 'snap-access.cn-north-4.myhuaweicloud.com'
 export const CHAT_PATH = '/api/v2/chat/completions'
@@ -137,11 +138,17 @@ function thinkingEnabled(body) {
 }
 
 /**
- * 构造发给上游的请求体（白名单 11 键，缺 user_prompt 时 10 键）。
+ * 构造发给上游的请求体（白名单 11 键，缺 user_prompt 时 10 键；另按需带
+ * reasoning_effort / thinking）。
  *
  * 顶层键集严格对齐 IDE 抓包：enable_thinking, max_tokens, messages, model,
  * stream, stream_options, temperature, tool_choice, tool_stream, tools,
  * user_prompt。调用方的未知字段（api_key、metadata、prompt_cache_key…）全部丢弃。
+ *
+ * 推理档位（出处：.tmp/ref/flashzzw-index.mjs 的 prepareChatBody）：
+ * - 该模型实测接受的档位原样转发为 reasoning_effort；不接受的档位丢弃，免得上游 400。
+ * - none/off/disabled 不发 reasoning_effort（单独发上游仍会思考），改发
+ *   thinking: { type: "disabled" }。
  */
 export function buildChatBody(body) {
   const raw = body !== null && typeof body === 'object' ? body : {}
@@ -154,7 +161,16 @@ export function buildChatBody(body) {
   out.temperature = Number.isFinite(Number(raw.temperature)) ? Number(raw.temperature) : 0
   const maxTokens = Number(raw.max_tokens)
   out.max_tokens = Number.isFinite(maxTokens) && maxTokens > 0 ? Math.min(Math.floor(maxTokens), MAX_MAX_TOKENS) : DEFAULT_MAX_TOKENS
-  out.enable_thinking = thinkingEnabled(raw)
+  const spoken = typeof raw.reasoning_effort === 'string' ? raw.reasoning_effort.trim().toLowerCase() : ''
+  const levels = reasoningLevelsOf(raw.model)
+  const noThinking = spoken !== '' && NO_THINKING.has(spoken)
+  let reasoningEffort = ''
+  if (spoken !== '' && !noThinking && (levels.length === 0 || levels.includes(spoken))) {
+    reasoningEffort = spoken
+  }
+  out.enable_thinking = noThinking ? false : thinkingEnabled(raw)
+  if (reasoningEffort !== '') out.reasoning_effort = reasoningEffort
+  if (noThinking) out.thinking = { type: 'disabled' }
 
   if (Array.isArray(raw.tools) && raw.tools.length > 0) {
     out.tools = raw.tools

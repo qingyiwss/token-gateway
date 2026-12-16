@@ -41,7 +41,22 @@ test('解析：真实上游形态 builtinModels + 关键字段', () => {
   assert.equal(m.supportsImage, true)
   assert.equal(m.supportsImages, true)
   assert.equal(m.supportsReasoning, true)
-  assert.deepEqual(m.efforts, ['low', 'medium', 'high'])
+  // 内置实测表优先于对 supportsReasoning 的默认三档：glm-5.3 接受 none..max 六档
+  assert.deepEqual(m.efforts, ['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+})
+
+test('推理档位：未在实测表里的模型仍按 supportsReasoning 给三档，未知模型不给', () => {
+  const known = normalizeEntry({ id: 'glm-5.3-flash', supportsReasoning: true })
+  assert.deepEqual(known.efforts, ['none', 'low', 'high', 'max'])
+  const kimi = normalizeEntry({ id: 'Kimi-K3', supportsReasoning: true })
+  assert.deepEqual(kimi.efforts, ['low', 'medium', 'high', 'xhigh', 'max'], 'kimi 没有 none 档')
+  const unknown = normalizeEntry({ id: 'openpangu-2.1-pro', supportsReasoning: true })
+  assert.deepEqual(unknown.efforts, ['low', 'medium', 'high'])
+  const silent = normalizeEntry({ id: 'openpangu-2.1-pro' })
+  assert.equal(silent.supportsReasoning, undefined)
+  // 上游显式给了 efforts 就用上游的，不被实测表覆盖
+  const explicit = normalizeEntry({ id: 'glm-5.3', efforts: ['low'] })
+  assert.deepEqual(explicit.efforts, ['low'])
 })
 
 test('倍率 0（免费模型）保留，不被当成缺失', () => {

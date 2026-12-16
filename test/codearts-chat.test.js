@@ -94,6 +94,30 @@ test('出站请求体：thinking / reasoning_effort 映射 enable_thinking', () 
   assert.equal(buildChatBody({ model: 'm', messages: [], thinking: { type: 'disabled' } }).enable_thinking, false)
 })
 
+test('出站请求体：实测表内档位原样转发 reasoning_effort，表外档位丢弃', () => {
+  const high = buildChatBody({ model: 'glm-5.3', messages: [], reasoning_effort: 'xhigh' })
+  assert.equal(high.reasoning_effort, 'xhigh')
+  assert.equal(high.enable_thinking, true)
+  assert.equal('thinking' in high, false)
+
+  const bad = buildChatBody({ model: 'glm-5.3-flash', messages: [], reasoning_effort: 'medium' })
+  assert.equal('reasoning_effort' in bad, false, 'glm-5.3-flash 不接受 medium，丢弃而不是让上游 400')
+  assert.equal(bad.enable_thinking, true)
+
+  const kimiNone = buildChatBody({ model: 'kimi-k3', messages: [], reasoning_effort: 'none' })
+  assert.equal(kimiNone.thinking.type, 'disabled')
+  assert.equal(kimiNone.enable_thinking, false)
+})
+
+test('出站请求体：none/off/disabled 不发 reasoning_effort，改发 thinking disabled', () => {
+  for (const level of ['none', 'off', 'disabled', ' NONE ']) {
+    const body = buildChatBody({ model: 'glm-5.3', messages: [], reasoning_effort: level })
+    assert.equal('reasoning_effort' in body, false, `${level} 不应作为档位发出`)
+    assert.deepEqual(body.thinking, { type: 'disabled' })
+    assert.equal(body.enable_thinking, false)
+  }
+})
+
 test('出站请求体：剔除调用方塞进来的未知字段（密钥/注入字段不往上游带）', () => {
   const body = buildChatBody({
     model: 'm',
