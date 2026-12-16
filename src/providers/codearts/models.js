@@ -52,34 +52,54 @@ export function normalizeEntry(v) {
   const maxTokens = pickNum(v, ['max_tokens', 'maxTokens'])
 
   // 倍率：credit[0].ratio_display（"0.7x"）优先，其次 rate，其次 credit[0].ratio
-  let rate = 0
+  let rate
   const creditFirst = Array.isArray(v.credit) ? v.credit[0] : null
   const display = creditFirst && typeof creditFirst.ratio_display === 'string'
     ? Number.parseFloat(creditFirst.ratio_display.replace(/x$/i, ''))
     : NaN
-  if (Number.isFinite(display) && display > 0) rate = display
+  const numOf = x => (x === null || x === undefined || x === '' || typeof x === 'boolean' ? NaN : Number(x))
+  if (Number.isFinite(display) && display >= 0) rate = display
   else {
-    const flat = Number(v.rate)
-    if (Number.isFinite(flat) && flat > 0) rate = flat
+    const flat = numOf(v.rate)
+    if (Number.isFinite(flat) && flat >= 0) rate = flat
     else if (creditFirst) {
-      const r = Number(creditFirst.ratio)
-      if (Number.isFinite(r) && r > 0) rate = r
+      const r = numOf(creditFirst.ratio)
+      if (Number.isFinite(r) && r >= 0) rate = r
     }
   }
 
   const entry = { id, name, upstreamKey }
-  if (contextLength > 0) entry.contextLength = contextLength
-  if (maxTokens > 0) entry.maxTokens = maxTokens
-  if (rate > 0) entry.rate = rate
+  // 对外契约与 buddy/raccoon 对齐：管理页与 /v1/models 读的是
+  // contextWindow / maxOutputTokens / creditsRate / supportsReasoning。
+  if (contextLength > 0) {
+    entry.contextLength = contextLength
+    entry.contextWindow = contextLength
+  }
+  if (maxTokens > 0) {
+    entry.maxTokens = maxTokens
+    entry.maxOutputTokens = maxTokens
+  }
+  if (rate !== undefined) {
+    entry.rate = rate
+    entry.creditsRate = `x${rate}`
+    entry.effectiveCreditsRate = `x${rate}`
+    entry.free = rate === 0
+  }
 
   const supportsImages = v.supports_images ?? v.supportsImages
-  if (typeof supportsImages === 'boolean') entry.supportsImage = supportsImages
+  if (typeof supportsImages === 'boolean') {
+    entry.supportsImage = supportsImages
+    entry.supportsImages = supportsImages
+  }
 
   let efforts = Array.isArray(v.efforts) ? v.efforts.filter(x => typeof x === 'string' && x) : []
   if (efforts.length === 0 && (v.supportsReasoning === true || v.supports_reasoning === true)) {
     efforts = ['low', 'medium', 'high']
   }
-  if (efforts.length > 0) entry.efforts = efforts
+  if (efforts.length > 0) {
+    entry.efforts = efforts
+    entry.supportsReasoning = true
+  }
 
   return entry
 }
