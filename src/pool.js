@@ -752,6 +752,11 @@ export class Pool {
           if (target === undefined) return state
           target.credential = refreshed
           target.expiresAt = expiresAtFor({ provider: account.provider, credential: refreshed })
+          // 续期时渠道可能刚拿到手机号展示名（CodeArts），同步到账号昵称。
+          // 只在凭据自己带 user_phone 时同步，避免覆盖用户手改的昵称。
+          if (typeof refreshed?.user_phone === 'string' && refreshed.user_phone !== '') {
+            target.nickname = refreshed.user_phone
+          }
           target.needsRelogin = false
           target.lastError = null
           target.refreshFailedAt = undefined

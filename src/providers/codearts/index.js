@@ -50,6 +50,7 @@ import {
 import { fetchCredit } from './credit.js'
 import { fetchModels as fetchCodeartsModels } from './models.js'
 import { runCheckin } from './checkin.js'
+import { fetchAccountPhone } from './phone.js'
 
 export const CODEARTS_PROVIDER_ID = 'codearts'
 export const CODEARTS_DISPLAY_NAME = 'CodeArts（华为云码道）'
@@ -179,10 +180,15 @@ export async function codeartsProviderFetchBalance(credential) {
   }
 }
 
-/** 用户信息：上游没有用户信息端点，名字从 refresh_token 的 user_profile 解。 */
+/**
+ * 用户信息：展示名手机号优先（IAM 读，已打码）→ 原昵称 → refresh_token 解出的名字。
+ * 手机号是 best-effort：读不到就退回原昵称，不抛。
+ */
 export async function codeartsProviderFetchUserInfo(credential) {
+  const phone = await fetchAccountPhone(credential).catch(() => '')
   return {
-    nickname: displayNameOf(credential),
+    nickname: phone || displayNameOf(credential),
+    phone: phone || (typeof credential?.user_phone === 'string' ? credential.user_phone : ''),
     accountId: accountIdFor(credential),
   }
 }
@@ -258,14 +264,28 @@ export async function codeartsPollLogin(state, pasted) {
   loginSessions.delete(sessionKey)
   // 上层（admin/routes.js）把 pollLogin 的返回值直接当凭据用
   //（toAccountEntry / identityOf / credentials 字段），所以只返回凭据本身。
-  return completeCredential(credential)
+  const completed = completeCredential(credential)
+  const phone = await fetchAccountPhone(completed).catch(() => '')
+  if (phone !== '') {
+    completed.user_phone = phone
+    completed.nickname = phone
+  }
+  return completed
 }
 
 /** 续期。失败抛 UpstreamError；旧凭据仍有效时按协议层规则返回旧凭据（带 stale 标记）。 */
 export async function codeartsRefreshCredential(credential, opts = {}) {
   try {
     const refreshed = await refreshCodeartsCredential(credential, opts)
-    return completeCredential(refreshed)
+    const completed = completeCredential(refreshed)
+    if (typeof completed.user_phone !== 'string' || completed.user_phone === '') {
+      const phone = await fetchAccountPhone(completed).catch(() => '')
+      if (phone !== '') {
+        completed.user_phone = phone
+        completed.nickname = phone
+      }
+    }
+    return completed
   } catch (error) {
     throw toUpstreamError(error)
   }

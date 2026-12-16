@@ -55,9 +55,29 @@ export function accountIdFor(credential) {
  * 取值顺序：`principal_urn` 末段 → `account_name`；
  * root 用户裸取，子用户拼成 `子用户名@账号名`。
  */
-export function nicknameFromRefreshToken(token) {
+/** `user_profile` 可能是对象，也可能是 base64url 的 JSON 字符串。 */
+function profileOfToken(token) {
   const payload = jwtPayload(token)
-  const profile = payload?.user_profile
+  const raw = payload?.user_profile
+  if (raw !== null && typeof raw === 'object') return raw
+  if (typeof raw === 'string' && raw !== '') {
+    try {
+      const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'))
+      if (parsed !== null && typeof parsed === 'object') return parsed
+    } catch {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed !== null && typeof parsed === 'object') return parsed
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
+export function nicknameFromRefreshToken(token) {
+  const profile = profileOfToken(token)
   if (profile === null || typeof profile !== 'object') return ''
   const urn = typeof profile.principal_urn === 'string' ? profile.principal_urn.trim() : ''
   const urnName = urn === '' ? '' : urn.split('/').filter(Boolean).pop() ?? ''
@@ -143,8 +163,10 @@ export function identityKeyOf(credential) {
   return `codearts|uid:${accountIdFor(credential)}`
 }
 
-/** 展示名：昵称 → refresh_token 里解出的名字 → 账号 id。 */
+/** 展示名：手机号优先（打码）→ 昵称 → refresh_token 里解出的名字 → 账号 id。 */
 export function displayNameOf(credential) {
+  const phone = typeof credential?.user_phone === 'string' ? credential.user_phone.trim() : ''
+  if (phone !== '') return phone
   const nickname = typeof credential?.nickname === 'string' ? credential.nickname.trim() : ''
   if (nickname !== '') return nickname
   const fromToken = nicknameFromRefreshToken(credential?.refreshToken)
