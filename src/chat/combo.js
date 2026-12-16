@@ -19,6 +19,7 @@ import { checkModelAllowed } from '../tenant.js'
 import { notifyWebhook } from '../breaker.js'
 import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
+import { withDefaultReasoning } from './reasoning.js'
 import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, unavailable } from './errors.js'
 
@@ -57,7 +58,7 @@ export async function maybePauseChannelForBurst(ctx, channelId, error) {
 
 export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = chatCtx
-  const { pool, comboStore, channelStore, config, log } = ctx
+  const { pool, comboStore, channelStore, config, log, models } = ctx
   const name = comboNameOf(model)
   if (comboStore === null) {
     track({ ok: false, status: 500, errorKind: 'combo_unavailable', model })
@@ -93,6 +94,9 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const attempted = []
   let lastError = null
   let capacityTimedOut = false
+  // 推理档位默认值：成员模型若不接受档位，withDefaultReasoning 会按目录条目的
+  // supportsReasoning === false 跳过注入。目录取不到时退回不跳过（与无档位渠道兼容）。
+  const catalog = await models?.listModels?.().catch(() => []) ?? []
   // 024：最后一次尝试的真实渠道/账号，供失败出口 track 使用（不再默认 buddy / -）。
   let lastProvider = null
   let lastAccount = null
@@ -162,7 +166,12 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         // 结果就是「组合看起来能用，实际永远只走商汤」——而且日志里只有成功
         // 那一条，看不出另一侧全在失败。
         const memberBody = body !== null && typeof body === 'object'
-          ? { ...body, model: step.model }
+          ? withDefaultReasoning(
+            { ...body, model: step.model },
+            catalog.find(entry =>
+              String(entry.id) === String(step.model)
+              && String(entry.provider ?? '') === String(step.provider)),
+          )
           : body
         const response = await provider.chat(picked.credential, memberBody, {
           signal,

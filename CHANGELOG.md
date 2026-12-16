@@ -6,6 +6,10 @@
 - 新增 CodeArts（华为云码道）渠道：对话走 `/api/v2/chat/completions`（SigV4 签名 + 临时安全令牌），登录是「浏览器授权 → 粘贴回调链接」，凭据用 STS `refresh_token` + DPoP 提前 30 分钟静默续期；支持模型清单、积分余额、每日签到（`/v1/ops/*` 三步：列表 → 领取 → 确认）· New CodeArts channel: chat via `/api/v2/chat/completions` (SigV4 signing with a temporary security token), paste-the-callback-link sign-in, silent renewal 30 minutes before expiry using the STS `refresh_token` + DPoP, plus model catalog, credit balance and daily check-in (`/v1/ops/*`: list → claim → confirm)
 - `src/pool.js` 把渠道差异收敛成适配器钩子（`identityOf` / `expiresAtMs` / `needsRefresh` / `renewalWindowMs` / `refreshCredential`），渠道未注册时退回原有 Buddy 规则且不抛 · `src/pool.js` now delegates channel differences to adapter hooks (`identityOf` / `expiresAtMs` / `needsRefresh` / `renewalWindowMs` / `refreshCredential`), falling back to the original Buddy rules (never throwing) when a channel is unregistered
 
+### Changed / 变更
+
+- 推理档位默认值改为中档：调用方未传 `reasoning_effort` / `thinking` / `enable_thinking` / `extra_body.thinking` 时，网关在入口（普通请求与组合成员请求）统一补 `reasoning_effort: "medium"`，各渠道适配器再按自己的协议翻译；显式传档位（含 `none`/`off`）一律以调用方为准，模型目录声明不支持推理的不注入；`/v1/models` 的 `reasoning.default` 由 `high` 改为 `medium` · Default reasoning effort is now medium: when a caller omits `reasoning_effort` / `thinking` / `enable_thinking` / `extra_body.thinking`, the gateway injects `reasoning_effort: "medium"` at the entry point (regular and combo member requests) and each channel adapter translates it; explicit levels (including none/off) are respected, models declared as not supporting reasoning are skipped, and `/v1/models` `reasoning.default` changes from `high` to `medium`
+
 ### Fixed / 修复
 
 - `/admin/api/accounts/import` 引用了未定义的 `providerId`（带 provider 导入必崩），且忽略 `toAccountEntry` 的 `provider` 参数——任何导入的账号都会落到默认渠道 · `/admin/api/accounts/import` referenced an undefined `providerId` (any import carrying a provider crashed) and dropped `toAccountEntry`'s `provider` option, so every imported account landed on the default channel

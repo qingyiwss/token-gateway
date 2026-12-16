@@ -210,7 +210,7 @@ function reasoningBlock(supportsReasoning) {
         name: id.charAt(0).toUpperCase() + id.slice(1),
         canonical: id,
       })),
-      default: 'high',
+      default: 'medium',
       openai_efforts: [...REASONING_EFFORTS],
     },
   }
@@ -220,7 +220,7 @@ test('推理声明：支持时给出完整结构', () => {
   const block = reasoningBlock(true)
   assert.ok(block.reasoning, '必须有 reasoning 字段')
   assert.deepEqual(block.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
-  assert.equal(block.reasoning.default, 'high')
+  assert.equal(block.reasoning.default, 'medium')
   assert.deepEqual(block.reasoning.openai_efforts, ['low', 'medium', 'high'])
   // 每个档位都要有 name 与 canonical，客户端靠它们渲染
   for (const e of block.reasoning.efforts) {

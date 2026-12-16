@@ -10,6 +10,7 @@ import { relay } from './relay.js'
 import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, rateLimited, unavailable } from './errors.js'
 import { handleComboChat, maybePauseChannelForBurst } from './combo.js'
+import { withDefaultReasoning } from './reasoning.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
 // 绝不因为某个模型限流就偷偷换成另一个**。换号是允许的（同一模型、不同账号），
@@ -213,9 +214,13 @@ export async function handleChat(ctx, req, res, body, tenant) {
       continue
     }
     const accountProvider = getProvider(accountProviderId)
+    // 调用方没指定推理档位时默认按中档下发（见 reasoning.js）。
+    const catalogEntry = modelCatalog.find(m =>
+      String(m.id) === String(model) && String(m.provider ?? 'buddy') === accountProviderId)
+    const wireBody = withDefaultReasoning(body, catalogEntry)
 
     try {
-      const response = await accountProvider.chat(picked.credential, body, {
+      const response = await accountProvider.chat(picked.credential, wireBody, {
         signal,
         timeoutMs: settings.upstreamTimeoutMs,
         // 024：会话头改为每请求 / 每尝试独立随机 UUID，不再暴露网关 requestId。

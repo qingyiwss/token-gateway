@@ -147,7 +147,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
                 name: id.charAt(0).toUpperCase() + id.slice(1),
                 canonical: id,
               })),
-              default: 'high',
+              default: 'medium',
               openai_efforts: [...(Array.isArray(model.efforts) && model.efforts.length > 0 ? model.efforts : REASONING_EFFORTS)],
             },
           }

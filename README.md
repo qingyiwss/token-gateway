@@ -84,6 +84,7 @@ const r = await client.chat.completions.create({
 | `GET /v1/models` | 列出可对话模型，含上下文窗口、计费倍率、促销价 |
 | `POST /v1/chat/completions` | 流式 / 非流式 |
 | `reasoning_content` | 思考内容透传，不丢 |
+| 推理档位 | 请求未指定 `reasoning_effort` 时默认按中档 `medium` 下发（显式指定以调用方为准）；`/v1/models` 声明各模型可用档位 |
 | `tool_calls` | 工具调用透传，含增量分片聚合 |
 | 多账号负载均衡 | 见下文 |
 | Web 管理台 | 账号管理、浏览器登录、模型清单、服务开关 |
