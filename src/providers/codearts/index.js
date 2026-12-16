@@ -242,16 +242,20 @@ export function completeCredential(credential) {
  */
 export async function codeartsPollLogin(state, pasted) {
   sweepLoginSessions()
-  const session = loginSessions.get(String(state))
+  const sessionKey = String(state)
+  const session = loginSessions.get(sessionKey)
   if (session === undefined) return null
   if (typeof pasted !== 'string' || pasted.trim() === '') return null
   const parsed = parsePastedCode(pasted)
+  if (parsed.ticketId && session.ticketId && parsed.ticketId !== session.ticketId) {
+    throw new Error('回调校验失败（ticket_id 不匹配），请重新发起登录')
+  }
   const { credential } = await exchangeCode({
     code: parsed.code,
     codeVerifier: session.codeVerifier,
     dpopKey: session.dpopKey,
   })
-  loginSessions.delete(String(state))
+  loginSessions.delete(sessionKey)
   // 上层（admin/routes.js）把 pollLogin 的返回值直接当凭据用
   //（toAccountEntry / identityOf / credentials 字段），所以只返回凭据本身。
   return completeCredential(credential)

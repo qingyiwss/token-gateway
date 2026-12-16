@@ -25,18 +25,22 @@ export const OAUTH_CALLBACK_PORT = 17389
 export const OAUTH_REDIRECT_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/oauth/callback`
 export const URI_SCHEME = 'codearts-agent'
 
-export const DEFAULT_CLIENT_ID = 'snap_ide'
+// 对齐参考实现 build_authorize_url（tasks/codearts_oauth.rs:22-32）：
+// client_id == uri_scheme == "codearts-agent"，插件标识 snap_AIIDE / 5.2.0。
+export const DEFAULT_CLIENT_ID = 'codearts-agent'
+export const LOGIN_PLUGIN_NAME = 'snap_AIIDE'
+export const LOGIN_PLUGIN_VERSION = '5.2.0'
 const PASTED_MAX_LEN = 8192
 
-/** PKCE：S256，verifier 取 32 字节随机数的 base64url（43 字符） */
+/** PKCE：verifier = 64 hex（CSPRNG），challenge = base64url(sha256(verifier))；华为参数名 SHA-256 */
 export function makePkce() {
-  const verifier = crypto.randomBytes(32).toString('base64url')
+  const verifier = crypto.randomBytes(32).toString('hex')
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url')
-  return { verifier, challenge, method: 'S256' }
+  return { verifier, challenge, method: 'SHA-256' }
 }
 
 export function makeTicketId() {
-  return crypto.randomBytes(16).toString('hex')
+  return crypto.randomBytes(32).toString('hex')
 }
 
 /**
@@ -46,16 +50,17 @@ export function makeTicketId() {
 export function buildAuthorizeUrl({ ticketId, codeChallenge, port = OAUTH_CALLBACK_PORT, clientId } = {}) {
   if (!ticketId) throw new Error('buildAuthorizeUrl: 缺少 ticketId')
   if (!codeChallenge) throw new Error('buildAuthorizeUrl: 缺少 codeChallenge')
-  const redirectUri = `http://127.0.0.1:${port}/oauth/callback`
   const params = new URLSearchParams({
     client_id: clientId || process.env.CODEARTS_CLIENT_ID || DEFAULT_CLIENT_ID,
-    response_type: 'code',
-    redirect_uri: redirectUri,
-    scope: 'openid',
-    code_challenge: codeChallenge,
-    code_challenge_method: 'S256',
-    ticket_id: ticketId,
+    theme: '2',
+    locale: 'zh-cn',
     uri_scheme: URI_SCHEME,
+    port: String(port),
+    code_challenge: codeChallenge,
+    code_challenge_method: 'SHA-256',
+    ticket_id: ticketId,
+    'plugin-name': LOGIN_PLUGIN_NAME,
+    'plugin-version': LOGIN_PLUGIN_VERSION,
   })
   return `${PORTAL_AUTHORIZE}?${params.toString()}`
 }
@@ -159,6 +164,23 @@ function decodeLoose(s) {
 /** 从 STS 响应里取凭据（字段名有两套：驼峰与下划线） */
 export function parseStsResponse(body) {
   if (!body || typeof body !== 'object') throw new Error('STS 响应不是对象')
+  // 参考实现 credential_from_token：嵌套 credentials.{access_key_id,secret_access_key,
+  // security_token,expiration} + 顶层 refresh_token。平铺旧形态保留兼容。
+  if (body.credentials && typeof body.credentials === 'object') {
+    const c = body.credentials
+    const ak = c.access_key_id || sourceStr(c, ['access', 'access_key', 'accessKey', 'ak', 'AK'])
+    const sk = c.secret_access_key || sourceStr(c, ['secret', 'secret_key', 'secretKey', 'sk', 'SK'])
+    const securityToken = c.security_token || sourceStr(c, ['securitytoken', 'securityToken', 'token', 'ST'])
+    if (!ak || !sk) throw new Error('STS 响应缺少 AK/SK')
+    const expiresAt = parseExpiration(c.expiration) || parseExpiration(body.expiration)
+    return {
+      ak,
+      sk,
+      securityToken: securityToken || undefined,
+      expiresAt,
+      refreshToken: body.refresh_token || body.refreshToken || undefined,
+    }
+  }
   const pick = (...names) => {
     for (const n of names) {
       const v = body[n]
@@ -170,10 +192,11 @@ export function parseStsResponse(body) {
   const sk = pick('secret', 'secret_key', 'secretKey', 'sk', 'SK')
   const securityToken = pick('securitytoken', 'security_token', 'securityToken', 'token', 'ST')
   if (!ak || !sk) throw new Error('STS 响应缺少 AK/SK')
+  const fromExpiration = parseExpiration(body.expiration)
   const expiresIn = Number(body.expires_in ?? body.expiresIn ?? 0)
-  const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0
+  const expiresAt = fromExpiration || (Number.isFinite(expiresIn) && expiresIn > 0
     ? Math.floor(Date.now() / 1000) + expiresIn
-    : 0
+    : 0)
   return {
     ak,
     sk,
@@ -181,6 +204,26 @@ export function parseStsResponse(body) {
     expiresAt,
     refreshToken: pick('refresh_token', 'refreshToken') || undefined,
   }
+}
+
+function sourceStr(obj, names) {
+  for (const n of names) {
+    const v = obj[n]
+    if (typeof v === 'string' && v) return v
+  }
+  return ''
+}
+
+/** expiration 可能是 RFC3339、秒或毫秒时间戳；统一为 Unix 秒，解析不出返回 0 */
+function parseExpiration(v) {
+  if (v === undefined || v === null || v === '') return 0
+  if (typeof v === 'number' || /^\d+$/.test(String(v))) {
+    const x = Number(v)
+    if (!Number.isFinite(x) || x <= 0) return 0
+    return x > 10_000_000_000 ? Math.floor(x / 1000) : Math.floor(x)
+  }
+  const ms = Date.parse(String(v))
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0
 }
 
 /**

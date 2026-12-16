@@ -258,7 +258,8 @@ if (sub === '/login/poll' && (method === 'GET' || method === 'POST')) {
     log(`[login] 新账号已入库：${nickname}（${accountId}）`)
     json(res, 200, { done: true, account: { id: accountId, nickname } })
   } catch (error) {
-    loginSessions.delete(state)
+    // 绑定在粘贴/换票上的失败（如过期 code、上游 400）保留会话，让用户能重新粘贴；
+    // 只有会话不存在/超时才清（上面的两个分支）。
     json(res, 502, { done: false, error: String(error?.message ?? error) })
   }
   return

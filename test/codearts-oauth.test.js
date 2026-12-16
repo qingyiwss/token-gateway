@@ -12,23 +12,31 @@ import {
   STS_TOKEN_URL,
 } from '../src/providers/codearts/oauth.js'
 
-test('PKCE：verifier 43 字符 base64url，challenge = sha256(verifier) 的 base64url', async () => {
+test('PKCE：verifier 64 hex，challenge = sha256(verifier) 的 base64url，method SHA-256', async () => {
   const { verifier, challenge, method } = makePkce()
-  assert.equal(method, 'S256')
-  assert.match(verifier, /^[A-Za-z0-9\-_]{43}$/)
+  assert.equal(method, 'SHA-256')
+  assert.match(verifier, /^[0-9a-f]{64}$/)
   const { createHash } = await import('node:crypto')
   assert.equal(challenge, createHash('sha256').update(verifier).digest('base64url'))
 })
 
-test('授权 URL：带齐 PKCE / ticket / 回环回调', () => {
+test('授权 URL：镜像官方 IDE 扩展的参数（client_id=codearts-agent / SHA-256 / snap_AIIDE）', () => {
   const url = new URL(buildAuthorizeUrl({ ticketId: 'tk1', codeChallenge: 'ch1' }))
   assert.equal(url.origin + url.pathname, 'https://codearts.huaweicloud.com/portal/authorize')
   assert.equal(url.searchParams.get('code_challenge'), 'ch1')
-  assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
+  assert.equal(url.searchParams.get('code_challenge_method'), 'SHA-256')
   assert.equal(url.searchParams.get('ticket_id'), 'tk1')
   assert.equal(url.searchParams.get('uri_scheme'), 'codearts-agent')
-  assert.equal(url.searchParams.get('redirect_uri'), 'http://127.0.0.1:17389/oauth/callback')
-  assert.equal(url.searchParams.get('response_type'), 'code')
+  assert.equal(url.searchParams.get('client_id'), 'codearts-agent')
+  assert.equal(url.searchParams.get('port'), '17389')
+  assert.equal(url.searchParams.get('plugin-name'), 'snap_AIIDE')
+  assert.equal(url.searchParams.get('plugin-version'), '5.2.0')
+  assert.equal(url.searchParams.get('theme'), '2')
+  assert.equal(url.searchParams.get('locale'), 'zh-cn')
+  // 官方扩展不发 redirect_uri / response_type / scope——多带参数会被授权页忽略或拒
+  assert.equal(url.searchParams.get('redirect_uri'), null)
+  assert.equal(url.searchParams.get('response_type'), null)
+  assert.equal(url.searchParams.get('scope'), null)
 })
 
 test('授权 URL：缺 ticket / challenge 直接报错（不能发一个必然被拒的 URL）', () => {
@@ -87,6 +95,26 @@ test('STS 响应：驼峰与下划线两套字段都能取', () => {
 test('STS 响应：缺 AK/SK 报错', () => {
   assert.throws(() => parseStsResponse({ access: 'AK' }), /缺少 AK\/SK/)
   assert.throws(() => parseStsResponse(null), /不是对象/)
+})
+
+test('STS 响应：参考实现的嵌套 credentials 形态（华为云 STS v1/oauth2/tokens）', () => {
+  const c = parseStsResponse({
+    credentials: {
+      access_key_id: 'AK3',
+      secret_access_key: 'SK3',
+      security_token: 'ST3',
+      expiration: '2030-01-01T00:00:00Z',
+    },
+    refresh_token: 'RT3',
+  })
+  assert.equal(c.ak, 'AK3')
+  assert.equal(c.sk, 'SK3')
+  assert.equal(c.securityToken, 'ST3')
+  assert.equal(c.refreshToken, 'RT3')
+  assert.equal(c.expiresAt, Math.floor(Date.parse('2030-01-01T00:00:00Z') / 1000))
+  // expiration 毫秒时间戳也能解析
+  const d = parseStsResponse({ credentials: { access_key_id: 'a', secret_access_key: 'b', expiration: 947217600000 } })
+  assert.equal(d.expiresAt, 947217600)
 })
 
 test('DPoP proof：三段 base64url，头部声明 ES256 与公钥', () => {
