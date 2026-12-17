@@ -126,7 +126,7 @@ export async function refreshCredential(credential, { fetchImpl, timeoutMs = 150
     const relogin = res.status >= 400 && res.status < 500 && res.status !== 429
     if (relogin) {
       throw new CodeartsReloginError(
-        `续期被拒 HTTP ${res.status}：${body?.error_description || body?.error || ''}`.trim(),
+        `续期被拒 HTTP ${res.status}：${body?.error_description || body?.error_msg || body?.error || body?.error_code || ''}`.trim(),
       )
     }
     if (usableNow(credential)) return { ...credential, stale: true, refreshError: `HTTP ${res.status}` }

@@ -131,6 +131,18 @@ test('续期 4xx：判终态 relogin', async () => {
   )
 })
 
+test('续期 4xx（STS 错误体 error_code/error_msg）：错误信息不能只剩空冒号', async () => {
+  const fetchImpl = async () => new Response(
+    JSON.stringify({ error_code: 'STS5.1806', error_msg: "invalid refresh token: 'the refresh token has been used'" }),
+    { status: 400, headers: { 'content-type': 'application/json' } },
+  )
+  await assert.rejects(
+    () => refreshCredential(credWithVerifier(), { fetchImpl }),
+    error => error instanceof CodeartsReloginError
+      && /续期被拒 HTTP 400：invalid refresh token/.test(error.message),
+  )
+})
+
 test('续期 429 / 5xx 且旧凭据仍有效：返回旧凭据并标记 stale（不能判账号死亡）', async () => {
   for (const status of [429, 503]) {
     const fetchImpl = async () => new Response('busy', { status })
