@@ -753,8 +753,8 @@
                   管理台今日消耗来自上游账单（默认 60 秒缓存；首屏超 4 秒先显示列表并后台补查）。
                 </li>
                 <li>
-                  <b>商汤推理强度。</b>推理档位通过 <code>reasoning_effort</code> 映射为
-                  <code>extra_body.thinking</code> 下发（off/none 关闭，low/medium/high 开启），上游是否稳定生效取决于上游。
+                  <b>商汤推理强度。</b>推理档位通过 <code>reasoning_effort</code> 按模型目录的档位表映射为
+                  <code>raccoon_thinking_level</code>（level_1–level_5，off/none 在模型允许时删除字段），上游是否稳定生效取决于上游。
                 </li>
               </ul>
 

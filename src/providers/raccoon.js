@@ -46,7 +46,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { jwtPayload, maskPhone } from '../shared/identity.js'
 
-export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
+export const RACCOON_API_BASE = 'https://www.xiaohuanxiong.com'
 /**
  * 客户端身份。2026-12-12 按当前官方本地 Agent（Box-Agent）的 OpenAI LLM 链路对齐。
  *
@@ -65,11 +65,15 @@ export const RACCOON_CLIENT = {
   platform: 'desktop-windows-x64',
   version: '1.3.0',
   channel: 'official',
-  osVersion: '10.0.26300',
+  osVersion: '10.0.26100',
   origin: 'raccoon-desktop://shell',
   /** OpenAI Python SDK 默认 UA；官方 Box-Agent 没有再设置中文产品 UA。 */
   userAgent: 'AsyncOpenAI/Python 2.8.0',
 }
+
+/** OpenAI Python SDK 在 Windows 上的运行时版本 / 读超时（与官方客户端头一致）。 */
+export const RACCOON_CPYTHON_VERSION = '3.12.13'
+export const RACCOON_READ_TIMEOUT_S = '1200.0'
 
 /**
  * 解析运行时要发的身份头。
@@ -252,44 +256,49 @@ export class RaccoonError extends Error {
  * 不再混用早期网页/埋点抓包里的 raccoon-work、desktop-windows、
  * local-agent 和中文产品 UA。
  */
-export function authHeaders(credential, { stream = false, llmContext = null } = {}) {
+export function authHeaders(credential, { llmContext = null } = {}) {
   const identity = resolveClientIdentity({ credential })
+  const version = identity.version.startsWith('v') ? identity.version : `v${identity.version}`
   const headers = {
     'Content-Type': 'application/json',
-    Accept: stream ? 'text/event-stream' : 'application/json',
+    Accept: 'application/json',
     Authorization: `Bearer ${credential.access_token}`,
-    // 个人账号仍保留空串；这是上游既有约定，不属于 Box-Agent 身份头。
-    'X-Org-Code': credential.office_identity ?? '',
-    'X-Client-Name': identity.name,
-    'X-Client-Platform': identity.platform,
-    'X-Client-Version': identity.version,
-    'X-Client-OS-Version': identity.osVersion,
-    'X-Client-Channel': identity.channel,
-    // AsyncOpenAI(default_headers) 自动补的标识头；官方 Box-Agent 没有覆盖它。
     'User-Agent': RACCOON_CLIENT.userAgent,
     'X-Stainless-Lang': 'python',
     'X-Stainless-Package-Version': '2.8.0',
     'X-Stainless-OS': 'Windows',
     'X-Stainless-Arch': 'x64',
     'X-Stainless-Runtime': 'CPython',
-    'X-Stainless-Runtime-Version': '3.12.6',
+    'X-Stainless-Runtime-Version': RACCOON_CPYTHON_VERSION,
+    'X-Stainless-Async': 'async:asyncio',
+    'x-stainless-retry-count': '0',
+    'x-stainless-read-timeout': RACCOON_READ_TIMEOUT_S,
+    'X-Client-Name': identity.name,
+    'X-Client-Platform': identity.platform,
+    'X-Client-Version': version,
+    'X-Client-OS-Version': identity.osVersion,
+    'X-Client-Channel': identity.channel,
   }
 
-  // 与 ClientInfo.headers_for_url() 一致：清理后非空才发送。
-  if (identity.deviceId !== undefined) headers['X-Client-Device-ID'] = identity.deviceId
-
-  // Box-Agent 的 SessionBoundLLM 才会带这两种会话头；签到、模型清单和
-  // 余额等普通接口不带。字段清空后就不发，不发送空串。
-  // 024：每请求随机 session、每尝试随机 turn；不再发送 X-RACCOON-Title /
-  // X-RACCOON-Call-Kind（固定 Call-Kind=combo 等特征会被上游识别）。
-  for (const [header, value] of [
-    ['X-RACCOON-Session-ID', llmContext?.sessionId],
-    ['X-RACCOON-Turn-ID', llmContext?.turnId],
-  ]) {
-    if (typeof value === 'string' && value.trim() !== '') headers[header] = value.trim()
+  // 会话头只在有会话时发送（官方 sendOnce 的写法）：会话由账号 + 首条用户消息
+  // 派生，后续轮次复用同一个 session，turn 按用户消息数递增。
+  const session = typeof llmContext?.sessionId === 'string' ? llmContext.sessionId.trim() : ''
+  if (session !== '') {
+    headers['X-RACCOON-Call-Kind'] = 'session_turn'
+    headers['X-RACCOON-Session-ID'] = session
   }
+  const turn = typeof llmContext?.turnId === 'string' ? llmContext.turnId.trim() : ''
+  if (session !== '' && turn !== '') headers['X-RACCOON-Turn-ID'] = turn
 
   return headers
+}
+
+/** 非对话接口（模型目录 / 余额 / 账单 / 用户信息）的最小鉴权头，与官方 apiGetJson 一致。 */
+export function minimalAuthHeaders(credential) {
+  return {
+    Accept: 'application/json',
+    Authorization: `Bearer ${credential.access_token}`,
+  }
 }
 
 /**
@@ -421,22 +430,136 @@ export function queuedDelayMs(parsed) {
 }
 
 /**
- * 019：reasoning_effort → extra_body.thinking 映射（商汤只认 extra_body.thinking 的 on/off）。
- * off/none/disabled → disabled，其余（low/medium/high/minimal/enabled/on）→ enabled。
- * 未提供 reasoning_effort 时原样返回，不下发 thinking；映射后移除顶层 reasoning_effort。
+ * 推理档位：上游不认 OpenAI 的 reasoning_effort，认的是私有字段
+ * `raccoon_thinking_level`（level_1..level_5），每个模型可用的档位由模型目录的
+ * `params.raccoon_thinking` 给出。以下 normalize/levelForEffort/apply 逻辑对齐
+ * 官方客户端（magpie raccoon 插件 0.1.34）的 normalizeRaccoonThinking /
+ * levelForEffort / applyThinkingLevel。
  */
-export function mapRaccoonReasoning(body) {
+const EFFORT_LEVEL = { minimal: 1, low: 2, medium: 3, high: 4, max: 5, xhigh: 5 }
+
+function levelNumber(value) {
+  const m = /^level[_-]?(\d+)$/i.exec(String(value ?? '').trim())
+  return m ? Number(m[1]) : NaN
+}
+
+/** 归一化模型目录里的 params.raccoon_thinking；无有效档位返回 null。 */
+export function normalizeRaccoonThinking(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const levels = (Array.isArray(raw.display_levels) ? raw.display_levels : [])
+    .map((l) => {
+      const value = String(l?.value ?? l?.level ?? '').trim()
+      const label = String(l?.label ?? '').trim()
+      return value ? { value, label } : null
+    })
+    .filter(Boolean)
+  const supported = raw.supported === true
+  const canDisable = raw.can_disable === true
+  const defaultLevel = String(raw.default_level ?? '').trim()
+  if (!supported && !levels.length) return null
+  return { supported, canDisable, defaultLevel, levels }
+}
+
+function levelsOf(thinking) {
+  return [...(thinking?.levels ?? [])].sort(
+    (a, b) => (levelNumber(a.value) || 0) - (levelNumber(b.value) || 0),
+  )
+}
+
+/**
+ * effort 名 → 该模型发布的 level 值；模型没发布档位返回 null。
+ * 缺档时取更高的下一档，没有更高档则取最高档；off/none 仅在 canDisable 时返回 'off'。
+ */
+export function levelForEffort(effort, thinking) {
+  if (!thinking || !levelsOf(thinking).length) return null
+  const name = String(effort ?? '').trim().toLowerCase()
+  if (!name) return null
+  if (name === 'off' || name === 'none' || name === 'disabled') return thinking.canDisable ? 'off' : null
+  const ordered = levelsOf(thinking)
+  const byName = ordered.find(
+    (l) =>
+      l.value.toLowerCase() === name ||
+      (l.label && l.label.toLowerCase() === name) ||
+      levelNumber(l.value) === Number(name),
+  )
+  if (byName) return byName.value
+  const target = EFFORT_LEVEL[name]
+  if (target === undefined) return null
+  const numbers = ordered.map((l) => levelNumber(l.value))
+  if (numbers.every((n) => Number.isFinite(n))) {
+    const above = ordered.find((l) => levelNumber(l.value) >= target)
+    if (above) return above.value
+    return ordered[ordered.length - 1].value
+  }
+  const index = Math.round(((ordered.length - 1) * (target - 1)) / 4)
+  return ordered[index]?.value ?? null
+}
+
+/**
+ * 把请求体里的 reasoning_effort 改写成 raccoon_thinking_level；无论有没有匹配到档位，
+ * 只要模型有档位发布就删掉 reasoning_effort（上游认它作另一个旋钮，见到会少想）。
+ * 模型没有档位信息时原样返回（不改入参）。
+ */
+export function applyRaccoonThinking(body, thinking) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return body
-  const raw = typeof body.reasoning_effort === 'string' ? body.reasoning_effort.trim().toLowerCase() : ''
-  if (raw === '') return body
-  const type = raw === 'off' || raw === 'none' || raw === 'disabled' ? 'disabled' : 'enabled'
+  if (!thinking || !levelsOf(thinking).length) return body
   const next = { ...body }
+  const level = levelForEffort(next.reasoning_effort, thinking)
+  if (level === 'off') {
+    delete next.raccoon_thinking_level
+  } else if (level && next.raccoon_thinking_level !== level) {
+    next.raccoon_thinking_level = level
+  }
   delete next.reasoning_effort
-  const existing = next.extra_body !== null && typeof next.extra_body === 'object' && !Array.isArray(next.extra_body)
-    ? next.extra_body
-    : {}
-  next.extra_body = { ...existing, thinking: { ...(existing.thinking ?? {}), type } }
   return next
+}
+
+/**
+ * 会话头：官方客户端每条对话请求带 X-RACCOON-Session-ID / X-RACCOON-Turn-ID。
+ * 无宿主会话头时，session 由「账号 + 首条用户消息」派生（后续轮次复用同一 session），
+ * turn 为 `<session>-turn-<用户消息数>`。
+ */
+function uuidish(seed) {
+  const b = Buffer.from(crypto.createHash('sha256').update(seed).digest().subarray(0, 16))
+  b[6] = (b[6] & 0x0f) | 0x40
+  b[8] = (b[8] & 0x3f) | 0x80
+  const h = b.toString('hex')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
+function contentText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+}
+
+/** 由账号 + 首条用户消息派生对话的 sessionId / turnId；无用户消息时返回空串。 */
+export function raccoonSessionContext(credential, body) {
+  const account = String(credential?.user_id ?? '').trim()
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const first = contentText(messages.find((m) => m?.role === 'user')?.content).trim()
+  const users = messages.filter((m) => m?.role === 'user').length
+  if (account === '' || first === '' || users === 0) return { sessionId: '', turnId: '' }
+  const sessionId = uuidish(`raccoon-session|${account}\0${first}`)
+  return { sessionId, turnId: `${sessionId}-turn-${users}` }
+}
+
+/** 模型目录里的 thinking 缓存（id → thinking），供对话请求查档位。 */
+const catalogThinking = new Map()
+
+export function setRaccoonCatalogThinking(rows) {
+  catalogThinking.clear()
+  for (const row of rows ?? []) {
+    if (row?.id && row.thinking) catalogThinking.set(String(row.id).toLowerCase(), row.thinking)
+  }
+}
+
+function thinkingForModel(model) {
+  const id = String(model ?? '').trim()
+  if (id === '') return null
+  const bare = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id
+  const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/-p$/, '')
+  return catalogThinking.get(norm(bare)) ?? null
 }
 
 export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODEL_RATE_LIMIT_MS } = {}) {
@@ -528,19 +651,20 @@ export async function raccoonChat(credential, body, { signal, timeoutMs = REQUES
     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs)
 
-  // 官方 Box-Agent 流式请求会带 include_usage，网关此前只强制了 stream:true。
-  const mappedBody = mapRaccoonReasoning(body)
+  // 官方 Box-Agent 流式请求会带 include_usage；推理档位用 raccoon_thinking_level。
+  const mappedBody = applyRaccoonThinking(body, thinkingForModel(body?.model))
   const upstreamBody = {
     ...mappedBody,
     stream: true,
     stream_options: { ...(body?.stream_options ?? {}), include_usage: true },
   }
+  const session = llmContext ?? raccoonSessionContext(credential, body)
 
   let response
   try {
     response = await fetch(`${RACCOON_API_BASE}${LLM_PREFIX}/chat/completions`, {
       method: 'POST',
-      headers: authHeaders(credential, { stream: true, llmContext }),
+      headers: authHeaders(credential, { llmContext: session }),
       body: JSON.stringify(upstreamBody),
       signal: controller,
     })
@@ -639,6 +763,11 @@ function normalizeCatalogRow(row) {
   const params = row?.params ?? {}
   const rawRate = Number(row?.billing_effective_multiplier ?? row?.billing_multiplier)
   const rate = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : undefined
+  // 模型目录的 params.raccoon_thinking 若声明了推理档位，按它判断是否支持推理；
+  // 未声明时保持旧行为（声称支持）。
+  const rawThinking = params.raccoon_thinking
+  const thinking = normalizeRaccoonThinking(rawThinking)
+  const declaresThinking = !!rawThinking && typeof rawThinking === 'object' && !Array.isArray(rawThinking)
 
   return {
     id,
@@ -648,7 +777,8 @@ function normalizeCatalogRow(row) {
     // ⚠️ 不据此声称支持图片：tags 里的 vision 实测两个方向都错过
     supportsImages: undefined,
     supportsToolCall: true,
-    supportsReasoning: true,
+    supportsReasoning: declaresThinking ? thinking?.supported === true : true,
+    ...(thinking ? { thinking } : {}),
     creditsRate: rate === undefined ? undefined : `x${rate}`,
     vendor: 'sensenova',
   }
@@ -659,7 +789,7 @@ export async function raccoonFetchModels(credential) {
   try {
     response = await fetch(`${RACCOON_API_BASE}${LLM_PREFIX}/model_catalog`, {
       method: 'GET',
-      headers: authHeaders(credential),
+      headers: minimalAuthHeaders(credential),
       signal: AbortSignal.timeout(30_000),
     })
   } catch {
@@ -685,6 +815,7 @@ export async function raccoonFetchModels(credential) {
     .filter(row => row !== null)
 
   // 解析后为空视为失败，不能拿空列表冒充目录
+  if (parsed.length > 0) setRaccoonCatalogThinking(parsed)
   return parsed.length > 0 ? parsed : FALLBACK_MODELS.map(fromFallback)
 }
 
@@ -726,7 +857,7 @@ export async function raccoonFetchBalance(credential) {
   try {
     response = await fetch(`${RACCOON_API_BASE}/api/web/points/v1/balance`, {
       method: 'GET',
-      headers: authHeaders(credential),
+      headers: minimalAuthHeaders(credential),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
   } catch {
@@ -847,7 +978,7 @@ export async function raccoonPollLogin(code) {
     refresh_token: String(data.refresh_token ?? data.refreshToken ?? ''),
     expires_at: jwtExpiryMs(accessToken),
     nickname: jwtNickname(accessToken) || String(data.nickname ?? ''),
-    domain: 'xiaohuanxiong.com',
+    domain: 'www.xiaohuanxiong.com',
   }
 
   // ⚠️ JWT 的 payload 只有 sid/sub/jti，**没有**昵称也没有 user_id。
@@ -901,7 +1032,7 @@ export async function raccoonFetchUserInfo(credential) {
   try {
     response = await fetch(`${RACCOON_API_BASE}/api/web/auth/v1/user_info`, {
       method: 'GET',
-      headers: authHeaders(credential),
+      headers: minimalAuthHeaders(credential),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
   } catch {
@@ -935,7 +1066,11 @@ export async function raccoonRefreshCredential(credential) {
   }
   let result
   try {
-    result = await postJson('/api/iam/v1/auth/refresh', { refresh_token: credential.refresh_token }, authHeaders(credential))
+    // 官方 callRefreshApi：POST /api/web/auth/v1/refresh，仅 Accept/Content-Type，无 Authorization。
+    result = await postJson('/api/web/auth/v1/refresh', { refresh_token: credential.refresh_token }, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    })
   } catch (error) {
     throw new RaccoonError(`transport: ${error?.message ?? error}`, { kind: 'transport', retryable: true })
   }
@@ -1009,13 +1144,17 @@ export const raccoonProvider = {
   },
 
   chat: raccoonChat,
-  // 用量记录：商汤只认 extra_body.thinking.type，映射后的 enabled/disabled 记为 on/off。
+  // 用量记录：上游认 raccoon_thinking_level（level_1..level_5）；把 reasoning_effort
+  // 按该模型的档位表折算成真实下发的 level 值，删除字段（off）时记 'off'。
   reasoningOf(body) {
-    const mapped = mapRaccoonReasoning(body)
-    const type = String(mapped?.extra_body?.thinking?.type ?? '').toLowerCase()
-    if (type === 'enabled') return 'on'
-    if (type === 'disabled') return 'off'
-    return null
+    if (body === null || typeof body !== 'object') return null
+    const level = body.raccoon_thinking_level
+    if (typeof level === 'string' && level !== '') return level
+    const thinking = thinkingForModel(body.model)
+    if (!thinking) return null
+    const mapped = levelForEffort(body.reasoning_effort, thinking)
+    if (mapped === null) return null
+    return mapped === 'off' ? 'off' : mapped
   },
   fetchModels: raccoonFetchModels,
   fetchBalance: raccoonFetchBalance,

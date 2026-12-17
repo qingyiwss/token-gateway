@@ -20,7 +20,6 @@ import { notifyWebhook } from '../breaker.js'
 import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
-import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, unavailable } from './errors.js'
 
 /**
@@ -176,11 +175,6 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         const response = await provider.chat(picked.credential, memberBody, {
           signal,
           timeoutMs: settings.upstreamTimeoutMs,
-          // 024：每请求 / 每尝试独立随机 UUID；不再发送 Call-Kind=combo（上游可识别）。
-          llmContext: {
-            sessionId: randomUUID(),
-            turnId: randomUUID(),
-          },
         })
         const outcome = await relay(response, res, wantsStream, step.model, {
           startedAt,

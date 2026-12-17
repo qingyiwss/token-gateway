@@ -26,7 +26,7 @@
  */
 
 /** 商汤的积分页面。网页版登录后能直接看到余额与领取入口。 */
-const RACCOON_POINTS_PAGE = 'https://xiaohuanxiong.com/work/home'
+const RACCOON_POINTS_PAGE = 'https://www.xiaohuanxiong.com/work/home'
 
 /**
  * 打开商汤积分页，并提供一个「确认已领取」的动作。

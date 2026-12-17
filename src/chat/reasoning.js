@@ -6,7 +6,7 @@
  * 三个渠道各自的适配器再把这个字段翻译成上游认的形态：
  * - buddy：原样透传 reasoning_effort
  * - codearts：实测表内转发 reasoning_effort，表外丢弃（只开思考）
- * - raccoon：映射为 extra_body.thinking.type = 'enabled'
+ * - raccoon：按模型目录的档位表映射为 raccoon_thinking_level（并删掉 reasoning_effort）
  *
  * 调用方显式指定了档位（含 none/off/disabled 关闭思考）时一律以调用方为准。
  * 模型目录明确标了不支持推理（supportsReasoning === false）时不注入，
@@ -39,7 +39,7 @@ export function withDefaultReasoning(body, entry) {
 /**
  * 「真实发往上游的思考强度」——记进用量表的那一维，不是调用方原始输入。
  *
- * 渠道有自带的 `reasoningOf(body)` 时以渠道为准（raccoon 映射成 on/off，
+ * 渠道有自带的 `reasoningOf(body)` 时以渠道为准（raccoon 记实际下发的 level 值，
  * codearts 按实测档位表决定是否转发）；没有的渠道（buddy 原样透传）直接看
  * reasoning_effort，否则看 thinking / enable_thinking 的开关态。
  */

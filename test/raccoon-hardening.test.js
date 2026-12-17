@@ -3,7 +3,7 @@
  * R1 全受限/熔断出口（429 + reason + reset_at + track 真实 provider）
  * R2 模型目录按渠道保留（byProvider）
  * R3 每账号节流（最小间隔/小时上限/恢复降速期，0 关闭）
- * R4 会话头：每请求随机 sessionId、每尝试随机 turnId，无 Call-Kind / Title
+ * R4 会话头：X-RACCOON-Call-Kind=session_turn + Session/Turn-ID（由 raccoonChat 派生），无 Title
  * R5 配置默认值
  */
 
@@ -326,30 +326,27 @@ test('024 R1：combo 全部渠道不可用 → 429 unavailable 且 track 记真�
   } finally { await ctx.close() }
 })
 
-test('024 R4：authHeaders 发 X-RACCOON-Session-ID / Turn-ID，不发 Title / Call-Kind', () => {
+test('P0：authHeaders 发 X-RACCOON-Call-Kind=session_turn 与 Session/Turn-ID，不发 Title', () => {
   const headers = authHeadersForTest({ access_token: 'tok', office_identity: '' }, {
-    stream: true,
-    llmContext: { sessionId: 's1', turnId: 't1', title: 'x', callKind: 'combo' },
+    llmContext: { sessionId: 's1', turnId: 't1', title: 'x' },
   })
   assert.equal(headers['X-RACCOON-Session-ID'], 's1')
   assert.equal(headers['X-RACCOON-Turn-ID'], 't1')
   assert.equal(headers['X-RACCOON-Title'], undefined)
-  assert.equal(headers['X-RACCOON-Call-Kind'], undefined)
+  assert.equal(headers['X-RACCOON-Call-Kind'], 'session_turn')
+  // 无 session 时不发会话头（也不发 Call-Kind）
+  const bare = authHeadersForTest({ access_token: 'tok', office_identity: '' })
+  assert.equal(bare['X-RACCOON-Call-Kind'], undefined)
+  assert.equal(bare['X-RACCOON-Session-ID'], undefined)
 })
 
-test('024 R4：直连每请求/每尝试 sessionId 与 turnId 均为独立 UUID，不再是网关 requestId', async () => {
+test('P0：网关不再向渠道传每请求随机 UUID 的 llmContext（会话头由 raccoonChat 从账号+首条用户消息派生）', async () => {
   const ctx = await setup({ accounts: 2, providerChat: async (cred, body) => sseResponse(body.model, 'ok') })
   try {
     const res = await postChat(ctx.base, ctx.key, { model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] })
     assert.equal(res.status, 200)
-    const requestId = res.headers.get('x-request-id')
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
     assert.ok(ctx.calls.length >= 1)
-    assert.match(ctx.calls[0].opts.llmContext.sessionId, uuid)
-    assert.match(ctx.calls[0].opts.llmContext.turnId, uuid)
-    assert.notEqual(ctx.calls[0].opts.llmContext.sessionId, requestId)
-    assert.equal(ctx.calls[0].opts.llmContext.callKind, undefined)
-    assert.equal(ctx.calls[0].opts.llmContext.title, undefined)
+    assert.equal(ctx.calls[0].opts.llmContext, undefined)
   } finally { await ctx.close() }
 })
 

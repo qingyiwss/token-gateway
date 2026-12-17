@@ -105,7 +105,7 @@ async function setup({ accounts = 2, providerChat, combos = null } = {}) {
   return { base, store, pool, channelStore, usageDb, key, settings, calls, close, entries }
 }
 
-test('015 直连：200109 只冷却当前账号并换号成功，llmContext 为随机 UUID，渠道不熔断', async () => {
+test('015 直连：200109 只冷却当前账号并换号成功，不传随机 llmContext，渠道不熔断', async () => {
   const ctx = await setup({ accounts: 2, providerChat: async (credential, body, opts, n) => {
     if (n === 1) throw restrictedError(200109)
     return sseResponse(body.model, 'ok')
@@ -119,21 +119,11 @@ test('015 直连：200109 只冷却当前账号并换号成功，llmContext 为�
     assert.equal(response.status, 200)
     const body = await response.json()
     assert.equal(body.choices[0].message.content, 'ok')
-    const requestId = response.headers.get('x-request-id')
-    assert.match(requestId, /^req-/)
-
     assert.equal(ctx.calls.length, 2, '失败的号换另一个号重试')
-    // 024：会话/轮次头改为独立随机 UUID，不再等于网关 requestId，也不再发 callKind/title。
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    // P0：网关不再传每请求随机 UUID；会话头由 raccoonChat 从账号 + 首条用户消息派生。
     for (const call of ctx.calls) {
-      assert.match(call.opts.llmContext.sessionId, uuid)
-      assert.match(call.opts.llmContext.turnId, uuid)
-      assert.notEqual(call.opts.llmContext.sessionId, requestId)
-      assert.equal(call.opts.llmContext.callKind, undefined)
-      assert.equal(call.opts.llmContext.title, undefined)
+      assert.equal(call.opts.llmContext, undefined)
     }
-    assert.notEqual(ctx.calls[0].opts.llmContext.sessionId, ctx.calls[1].opts.llmContext.sessionId)
-    assert.notEqual(ctx.calls[0].opts.llmContext.turnId, ctx.calls[1].opts.llmContext.turnId)
     assert.notEqual(ctx.calls[0].credential.access_token, ctx.calls[1].credential.access_token)
 
     const failed = ctx.entries.find(e => e.credential.access_token === ctx.calls[0].credential.access_token)
@@ -196,7 +186,7 @@ test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小�
   }
 })
 
-test('015 combo：受限错误同样只冷却账号并换号重试，llmContext 为随机 UUID', async () => {
+test('015 combo：受限错误同样只冷却账号并换号重试，不传随机 llmContext', async () => {
   const ctx = await setup({
     accounts: 2,
     combos: [{
@@ -217,14 +207,9 @@ test('015 combo：受限错误同样只冷却账号并换号重试，llmContext 
     assert.equal(response.status, 200)
     const body = await response.json()
     assert.equal(body.choices[0].message.content, 'combo-ok')
-    const requestId = response.headers.get('x-request-id')
     assert.equal(ctx.calls.length, 2)
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
     for (const call of ctx.calls) {
-      assert.match(call.opts.llmContext.sessionId, uuid)
-      assert.match(call.opts.llmContext.turnId, uuid)
-      assert.notEqual(call.opts.llmContext.sessionId, requestId)
-      assert.equal(call.opts.llmContext.callKind, undefined)
+      assert.equal(call.opts.llmContext, undefined)
     }
     const channels = await ctx.channelStore.list()
     assert.equal(channels.length, 0, '未全池受限，不暂停渠道')
@@ -237,4 +222,3 @@ test('015 breaker：200108/200109 是账号级受限码，不直接触发渠道�
   assert.equal(ACCOUNT_RESTRICTED_CODES.has(200108), true)
   assert.equal(ACCOUNT_RESTRICTED_CODES.has(200109), true)
 })
-

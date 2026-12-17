@@ -7,7 +7,6 @@ import { classifyHighRisk, notifyWebhook } from '../breaker.js'
 import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
 import { abortSignalOf, json, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
-import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, rateLimited, unavailable } from './errors.js'
 import { handleComboChat, maybePauseChannelForBurst } from './combo.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
@@ -224,11 +223,6 @@ export async function handleChat(ctx, req, res, body, tenant) {
       const response = await accountProvider.chat(picked.credential, wireBody, {
         signal,
         timeoutMs: settings.upstreamTimeoutMs,
-        // 024：会话头改为每请求 / 每尝试独立随机 UUID，不再暴露网关 requestId。
-        llmContext: {
-          sessionId: randomUUID(),
-          turnId: randomUUID(),
-        },
       })
       // ⚠️ 先把响应交给下游，成功再记成功。
       // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成

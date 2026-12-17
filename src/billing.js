@@ -49,12 +49,11 @@ export function createBillingContext() {
   async function fetchBillSpend(account, day, now) {
     const credential = account.credential
     const provider = getProvider('raccoon')
+    // 官方 apiGetJson 查账单只发 Accept + Authorization。
     const headers = {
-      ...provider.headerBuilder(credential),
-      Authorization: `Bearer ${credential.access_token}`,
       Accept: 'application/json',
+      Authorization: `Bearer ${credential.access_token}`,
     }
-    if (credential.user_id) headers['X-User-Id'] = credential.user_id
     try {
       const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
         headers,

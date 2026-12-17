@@ -16,7 +16,7 @@
 import { checkinHeaders, num, str } from './buddy.js'
 
 /** 商汤 API 基址（与 providers/raccoon.js 的 RACCOON_API_BASE 一致，避免反向依赖）。 */
-const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
+const RACCOON_API_BASE = 'https://www.xiaohuanxiong.com'
 
 /** 商汤的领取接口 */
 const RACCOON_PREPARE = '/api/web/points/v2/daily-claim/prepare'
@@ -85,12 +85,15 @@ export function todayGrantOf(items, now = new Date()) {
   }
 }
 
-/** GET 一个商汤接口，返回 { status, body, text }。不抛。 */
+/** GET 一个商汤接口（仅 Accept/Authorization，与官方 apiGetJson 一致），返回 { status, body, text }。不抛。 */
 async function raccoonGet(path, credential, timeoutMs = 25_000) {
   try {
     const response = await fetch(`${RACCOON_API_BASE}${path}`, {
       method: 'GET',
-      headers: checkinHeaders(credential, { headerBuilder: undefined, apiDomain: 'xiaohuanxiong.com' }),
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${credential.access_token}`,
+      },
       signal: AbortSignal.timeout(timeoutMs),
     })
     const text = await response.text()
