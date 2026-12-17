@@ -19,7 +19,7 @@ import { checkModelAllowed } from '../tenant.js'
 import { notifyWebhook } from '../breaker.js'
 import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
-import { withDefaultReasoning } from './reasoning.js'
+import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, unavailable } from './errors.js'
 
@@ -207,6 +207,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
           quotaPercent: outcome.quotaPercent ?? null,
           quotaResetAt: outcome.quotaResetAt ?? null,
           ttftMs: outcome.ttftMs ?? null,
+          reasoning: effectiveReasoning(provider, memberBody),
         })
         pool.release(picked.account.id)
         return

@@ -35,3 +35,32 @@ export function withDefaultReasoning(body, entry) {
   if (entry !== undefined && entry !== null && entry.supportsReasoning === false) return body
   return { ...body, reasoning_effort: DEFAULT_REASONING_EFFORT }
 }
+
+/**
+ * 「真实发往上游的思考强度」——记进用量表的那一维，不是调用方原始输入。
+ *
+ * 渠道有自带的 `reasoningOf(body)` 时以渠道为准（raccoon 映射成 on/off，
+ * codearts 按实测档位表决定是否转发）；没有的渠道（buddy 原样透传）直接看
+ * reasoning_effort，否则看 thinking / enable_thinking 的开关态。
+ */
+export function effectiveReasoning(provider, wireBody) {
+  if (provider !== null && typeof provider === 'object' && typeof provider.reasoningOf === 'function') {
+    return provider.reasoningOf(wireBody)
+  }
+  if (wireBody === null || typeof wireBody !== 'object') return null
+  if (typeof wireBody.reasoning_effort === 'string' && wireBody.reasoning_effort.trim() !== '') {
+    return wireBody.reasoning_effort.trim().toLowerCase()
+  }
+  const offWords = ['off', 'none', 'disabled']
+  if (typeof wireBody.enable_thinking === 'boolean') return wireBody.enable_thinking ? 'on' : 'off'
+  const thinking = wireBody.thinking
+  if (typeof thinking === 'string' && thinking.trim() !== '') {
+    return offWords.includes(thinking.trim().toLowerCase()) ? 'off' : thinking.trim().toLowerCase()
+  }
+  if (thinking !== null && typeof thinking === 'object') {
+    const type = String(thinking.type ?? '').trim().toLowerCase()
+    if (type !== '') return offWords.includes(type) ? 'off' : type
+    if (typeof thinking.enabled === 'boolean') return thinking.enabled ? 'on' : 'off'
+  }
+  return null
+}

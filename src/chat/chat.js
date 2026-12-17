@@ -10,7 +10,7 @@ import { relay } from './relay.js'
 import { randomUUID } from 'node:crypto'
 import { capacityLimited, queuedExhausted as queuedExhaustedResponse, rateLimited, unavailable } from './errors.js'
 import { handleComboChat, maybePauseChannelForBurst } from './combo.js'
-import { withDefaultReasoning } from './reasoning.js'
+import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
 // 绝不因为某个模型限流就偷偷换成另一个**。换号是允许的（同一模型、不同账号），
@@ -57,6 +57,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
         quotaPercent: fields.quotaPercent ?? null,
         quotaResetAt: fields.quotaResetAt ?? null,
         ttftMs: fields.ttftMs ?? null,
+        reasoning: fields.reasoning ?? null,
       })
       maybePrune(usageDb, DEFAULT_MAX_ROWS)
     } catch (error) {
@@ -258,6 +259,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
         quotaPercent: outcome.quotaPercent ?? null,
         quotaResetAt: outcome.quotaResetAt ?? null,
         ttftMs: outcome.ttftMs ?? null,
+        reasoning: effectiveReasoning(accountProvider, wireBody),
       })
       return
     } catch (error) {

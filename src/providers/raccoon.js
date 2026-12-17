@@ -1009,6 +1009,14 @@ export const raccoonProvider = {
   },
 
   chat: raccoonChat,
+  // 用量记录：商汤只认 extra_body.thinking.type，映射后的 enabled/disabled 记为 on/off。
+  reasoningOf(body) {
+    const mapped = mapRaccoonReasoning(body)
+    const type = String(mapped?.extra_body?.thinking?.type ?? '').toLowerCase()
+    if (type === 'enabled') return 'on'
+    if (type === 'disabled') return 'off'
+    return null
+  },
   fetchModels: raccoonFetchModels,
   fetchBalance: raccoonFetchBalance,
   fetchUserInfo: raccoonFetchUserInfo,

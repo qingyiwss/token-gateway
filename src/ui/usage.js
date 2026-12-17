@@ -77,12 +77,13 @@ function renderRecent(rows) {
     <td><span class="tag" style="font-size:10.5px">${escapeHtml(channelName(r.provider))}</span></td>
     <td class="muted">${escapeHtml(r.account)}</td>
     <td class="mono">${escapeHtml(r.model)}</td>
+    <td class="muted">${escapeHtml(r.reasoning ?? '—')}</td>
     <td>${r.ok ? '<span class="tag ok">OK</span>' : `<span class="tag bad">${escapeHtml(r.errorKind || r.status)}</span>`}</td>
     <td class="muted">${r.ms}ms</td>
     <td class="muted">${r.promptTokens}+${r.completionTokens}</td>
     <td class="muted">${Number(r.credit).toFixed(2)}</td>
   </tr>`).join('')
   $('usageRecent').innerHTML = `<table>
-    <tr><th>时间</th><th>租户</th><th>调用方</th><th>渠道</th><th>账号</th><th>模型</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
+    <tr><th>时间</th><th>租户</th><th>调用方</th><th>渠道</th><th>账号</th><th>模型</th><th>思考强度</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
     ${html}</table>`
 }

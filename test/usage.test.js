@@ -348,7 +348,7 @@ test('迁移：v1 老库升级后回填 tokens，且留备份', async () => {
   raw.close()
 
   const db = openUsageDb(file)
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4', 'v1 应一路升到最新版')
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5', 'v1 应一路升到最新版')
   assert.ok(fs.existsSync(`${file}.bak-v1`), '升级前应留备份')
   // 10 条 × (1000+500) = 15000
   assert.equal(getTenantSpend(db, 'old').todayTokens, 15000, '必须回填历史 tokens')
@@ -359,7 +359,7 @@ test('迁移幂等：对已是最新版的库再开一次不出错', () => {
   const { db, file } = freshDb()
   closeUsageDb(db)
   const again = openUsageDb(file)
-  assert.equal(again.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4')
+  assert.equal(again.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
   closeUsageDb(again)
 })
 
@@ -451,7 +451,7 @@ test('迁移到 v3：usage 加 provider 与 quota 三列', () => {
   for (const col of ['provider', 'quota_model', 'quota_percent', 'quota_reset_at']) {
     assert.ok(cols.includes(col), `usage 应有 ${col} 列`)
   }
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4')
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
   closeUsageDb(db)
 })
 

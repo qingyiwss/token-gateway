@@ -930,14 +930,14 @@ if (sub === '/usage/export' && method === 'GET') {
     if (page === MAX_PAGES - 1) truncated = true
   }
 
-  const header = 'ts,rid,tenant,client,provider,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind'
+  const header = 'ts,rid,tenant,client,provider,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind,reasoning'
   const csv = [header]
   for (const row of rows) {
     csv.push([
       new Date(row.ts).toISOString(), row.rid, row.tenantId, row.client, row.provider, row.model, row.account,
       row.stream ? 1 : 0, row.ok ? 1 : 0, row.status, row.ms,
       row.promptTokens, row.completionTokens, row.cacheHitTokens, row.credit,
-      row.errorKind ?? '',
+      row.errorKind ?? '', row.reasoning ?? '',
     ].map(value => {
       const text = String(value)
       return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text

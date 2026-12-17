@@ -343,6 +343,14 @@ export const codeartsProvider = {
   needsRefresh: codeartsNeedsRefresh,
   UpstreamError: CodeartsError,
   buildChatBody,
+  // 用量记录：真实上传的思考强度（有 reasoning_effort 记档位，关闭记 off，否则不开思考记 null）。
+  reasoningOf(body) {
+    const out = buildChatBody(body)
+    if (typeof out.reasoning_effort === 'string' && out.reasoning_effort !== '') return out.reasoning_effort
+    if (out.thinking?.type === 'disabled' || out.enable_thinking === false) return 'off'
+    if (out.enable_thinking === true) return 'on'
+    return null
+  },
   completeCredential,
 }
 

@@ -160,6 +160,11 @@ export function openUsageDb(file) {
     migrateToV4(db)
   }
 
+  // v5：记录真实发往上游的思考强度（reasoning）。旧数据无法回填，保持 NULL。
+  if (current < 5) {
+    migrateToV5(db)
+  }
+
   return db
 }
 
@@ -217,6 +222,25 @@ function migrateToV4(db) {
   } catch (error) {
     try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
     throw new Error(`用量库升级到 v4 失败（已回滚）：${error?.message ?? error}`)
+  }
+}
+
+/** v4 → v5：加 reasoning，可空，旧记录不回填。 */
+function migrateToV5(db) {
+  const hasColumn = (table, column) => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some(row => String(row.name) === column)
+  }
+  db.exec('BEGIN')
+  try {
+    if (!hasColumn('usage', 'reasoning')) {
+      db.exec('ALTER TABLE usage ADD COLUMN reasoning TEXT')
+    }
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    throw new Error(`用量库升级到 v5 失败（已回滚）：${error?.message ?? error}`)
   }
 }
 
@@ -338,6 +362,7 @@ export function recordUsage(db, row) {
     quotaPercent = null,
     quotaResetAt = null,
     ttftMs = null,
+    reasoning = null,
   } = row
 
   const day = shanghaiDay(new Date(ts))
@@ -347,8 +372,8 @@ export function recordUsage(db, row) {
       INSERT INTO usage
         (ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
          prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-         quota_model, quota_percent, quota_reset_at, ttft_ms)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       ts, String(rid), String(tenantId), String(client), String(provider),
       String(model), String(account),
@@ -360,6 +385,7 @@ export function recordUsage(db, row) {
       quotaPercent === null || quotaPercent === undefined ? null : Math.round(Number(quotaPercent)),
       quotaResetAt === null || quotaResetAt === undefined ? null : Number(quotaResetAt),
       ttftMs === null || ttftMs === undefined ? null : Math.max(0, Math.round(Number(ttftMs))),
+      reasoning === null || reasoning === undefined ? null : String(reasoning),
     )
 
     // 计入配额的量。
@@ -567,7 +593,7 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
   const rows = db.prepare(`
     SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
            prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-           quota_model, quota_percent, quota_reset_at, ttft_ms
+           quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning
     FROM usage ${whereSql} ORDER BY id DESC LIMIT ?
   `)
     .all(...params, Math.min(Math.max(Number(limit) || 50, 1), 500))
@@ -594,6 +620,7 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
     quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
     quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
     ttftMs: row.ttft_ms === null || row.ttft_ms === undefined ? null : Number(row.ttft_ms),
+    reasoning: row.reasoning === null || row.reasoning === undefined ? null : String(row.reasoning),
   }))
 }
 
@@ -719,7 +746,7 @@ export function flowEvents(db, { cursor = 0, limit = 50, now = Date.now() } = {}
   const fetched = db.prepare(`
     SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
            prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-           quota_model, quota_percent, quota_reset_at
+           quota_model, quota_percent, quota_reset_at, reasoning
     FROM usage WHERE id > ? ORDER BY id ASC LIMIT ?
   `).all(fromId, size + 1)
 
@@ -747,6 +774,7 @@ export function flowEvents(db, { cursor = 0, limit = 50, now = Date.now() } = {}
     quotaModel: row.quota_model === null || row.quota_model === undefined ? null : String(row.quota_model),
     quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
     quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
+    reasoning: row.reasoning === null || row.reasoning === undefined ? null : String(row.reasoning),
   }))
 
   return {
