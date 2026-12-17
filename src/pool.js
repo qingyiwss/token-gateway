@@ -127,8 +127,10 @@ export function refreshableFor(account) {
 
 /** 凭据里带着续期材料（refresh_token 或 CodeArts 的 refreshToken）。 */
 function adapterHasRenewableSecret(credential) {
-  const secret = credential?.refresh_token ?? credential?.refreshToken
-  return typeof secret === 'string' && secret !== ''
+  return ['refresh_token', 'refreshToken'].some(key => {
+    const secret = credential?.[key]
+    return typeof secret === 'string' && secret !== ''
+  })
 }
 
 /** 调渠道续期；渠道没提供时退回 upstream.js。 */
@@ -443,7 +445,7 @@ export class Pool {
         expiresAt: expiresAt ?? account.expiresAt ?? null,
         expiresInMs: expiresAt === undefined ? null : expiresAt - now,
         expired: expiresAt !== undefined && expiresAt <= now,
-        refreshable: isRefreshable(account.credential),
+        refreshable: refreshableFor(account),
         needsRelogin: account.needsRelogin === true,
         activeLimits: limits,
         restrictedUntil: Number(account.restrictedUntil ?? 0),

@@ -150,3 +150,17 @@ test('pool：forceRefresh 把有效期推到过去（不是 0），渠道 needsR
     __clearProviders()
   }
 })
+test('pool.list：CodeArts 账号（refreshToken 驼峰字段）必须显示为可续期', async () => {
+  const { store } = await tempStore()
+  __clearProviders()
+  registerProvider({ ...fakeProvider('testlist', { needsRefresh: () => false }) })
+  const entry = toAccountEntry(codeartsLikeCredential({ expiresAt: Math.floor(Date.now() / 1000) + 7200 }), { nickname: '号', provider: 'testlist' })
+  await store.mutate(state => ({ ...state, accounts: [entry] }))
+  const pool = new Pool({ store })
+  try {
+    const listed = (await pool.list()).find(item => item.id === entry.id)
+    assert.equal(listed.refreshable, true)
+  } finally {
+    __clearProviders()
+  }
+})
