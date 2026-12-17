@@ -173,8 +173,11 @@ export function renewalWindowOf(account) {
 /** 强制续期时，把凭据的「有效期」字段推到已过期，两种字段名都要处理。 */
 function forceExpiredCredential(account) {
   const credential = { ...account.credential }
-  if (Object.hasOwn(credential, 'expiresAt')) credential.expiresAt = 0
-  else credential.expires_at = 0
+  // 必须是「一个过去的时间戳」而不是 0：0 在多种渠道里表示「有效期未知」，
+  // needsRefresh 会直接放行，续期钩子变成 no-op。
+  const past = 1
+  if (Object.hasOwn(credential, 'expiresAt')) credential.expiresAt = past
+  else credential.expires_at = past
   return credential
 }
 
@@ -747,6 +750,11 @@ export class Pool {
     const task = (async () => {
       try {
         const refreshed = await callRefresh(account)
+        // 渠道续期在「不在窗口内」时可能原样返回旧凭据（no-op）。不能当成功写盘 + 报「已续期」，
+        // 否则过期 token 永远轮换不掉。按可重试失败处理，交给下面的 catch 分支。
+        if (!credentialReplaced(account, refreshed)) {
+          throw new Error('续期未返回新凭据（渠道判定无需续期或响应无新凭据）')
+        }
         await this.#store.mutate(state => {
           const target = state.accounts.find(entry => entry.id === account.id)
           if (target === undefined) return state

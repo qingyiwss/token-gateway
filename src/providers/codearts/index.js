@@ -234,7 +234,10 @@ export function completeCredential(credential) {
     if (name !== '') out.nickname = name
   }
   const at = credentialExpiresAtMs(out)
-  if (at > 0) out.expires_at = at
+  if (at > 0) {
+    out.expires_at = at
+    if (!(Number(out.expiresAt) > 0)) out.expiresAt = Math.floor(at / 1000)
+  }
   return out
 }
 

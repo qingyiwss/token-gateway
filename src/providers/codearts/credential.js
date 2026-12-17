@@ -29,7 +29,11 @@ function nowSec() {
 /** 剩余有效期（毫秒）；0 表示未知有效期 */
 export function expiresAtMs(credential) {
   const at = Number(credential?.expiresAt)
-  return Number.isFinite(at) && at > 0 ? at * 1000 : 0
+  if (Number.isFinite(at) && at > 0) return at * 1000
+  // 兜底：兼容 buddy 字段名 expires_at（毫秒；>1e12 视为毫秒，否则当秒）
+  const fallback = Number(credential?.expires_at)
+  if (Number.isFinite(fallback) && fallback > 0) return fallback > 1e12 ? fallback : fallback * 1000
+  return 0
 }
 
 /** 快到期（或已过期）且还有 refresh_token —— 需要续期 */
