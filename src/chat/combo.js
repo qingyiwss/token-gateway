@@ -20,7 +20,13 @@ import { notifyWebhook } from '../breaker.js'
 import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
-import { capacityLimited, queuedExhausted as queuedExhaustedResponse, unavailable } from './errors.js'
+import {
+  capacityLimited,
+  errorFieldsOf,
+  queuedExhausted as queuedExhaustedResponse,
+  unavailable,
+  unavailableMessage,
+} from './errors.js'
 
 /**
  * 全渠道账号在 10 分钟内全部进入 restricted 时，自动暂停该渠道 1 小时。
@@ -55,9 +61,68 @@ export async function maybePauseChannelForBurst(ctx, channelId, error) {
   })
 }
 
+/**
+ * 027：raccoon 首个风控受限即暂停整条渠道 `raccoonRestrictedPauseMs`（默认 30 分钟，0 = 关闭），
+ * 并向企业微信推送一条告警。返回暂停截止时刻（毫秒），未暂停时返回 0。
+ * 其它渠道保持 maybePauseChannelForBurst 旧行为，不经过这里。
+ */
+export async function pauseChannelOnRestricted(ctx, channelId, error) {
+  const { pool, channelStore, config, log } = ctx
+  if (channelStore === null) return 0
+  const id = String(channelId)
+  const settings = await config.load().catch(() => ({}))
+  const pauseMs = Number(settings?.raccoonRestrictedPauseMs)
+  if (!Number.isFinite(pauseMs) || pauseMs <= 0) {
+    // 暂停关闭时仍按 R2 推送告警，但本次请求退回按账号 restrictedUntil 报 429。
+    void notifyWebhook(settings.wecomWebhookUrl, {
+      title: `渠道账号风控受限：${id}`,
+      lines: [
+        `**原因**：账号被上游风控受限（本次不换号；渠道自动暂停已关闭）`,
+        `**错误码**：${Number(error?.code ?? 0) || '(无)'}`,
+      ],
+    })
+    return 0
+  }
+  const now = Date.now()
+  let until = now + pauseMs
+  // 已有更长的自动暂停时不缩短；人工永久熔断（until=0）不被自动暂停覆盖。
+  const before = typeof channelStore.read === 'function'
+    ? await channelStore.read().catch(() => null)
+    : null
+  const existing = before?.channels?.[id]
+  if (existing?.disabled === true) {
+    const existingUntil = Number(existing.until ?? 0)
+    if (existingUntil === 0) return 0
+    if (existingUntil > until) until = existingUntil
+  }
+  try {
+    await channelStore.trip(id, {
+      reason: '渠道账号被上游风控受限，首个即自动暂停',
+      errorCode: Number(error?.code ?? 0),
+      sample: String(error?.rawBody ?? error?.message ?? '').slice(0, 500),
+      until,
+    })
+  } catch (tripError) {
+    // 027：写暂停状态失败时不能谎称已暂停——返回 0，让调用方退回按账号 restrictedUntil 报 429。
+    log(`[breaker] 写自动暂停状态失败：${tripError?.message ?? tripError}`)
+    return 0
+  }
+  await pool.refreshTripped().catch(() => null)
+  log(`[breaker] 渠道 ${id} 风控受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN')}`)
+  void notifyWebhook(settings.wecomWebhookUrl, {
+    title: `渠道自动暂停：${id}`,
+    lines: [
+      `**原因**：账号被上游风控受限（首个即暂停，不再换号）`,
+      `**错误码**：${Number(error?.code ?? 0) || '(无)'}`,
+      `**暂停至**：${new Date(until).toLocaleString('zh-CN')}（到期自动恢复）`,
+    ],
+  })
+  return until
+}
+
 export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = chatCtx
-  const { pool, comboStore, channelStore, config, log, models } = ctx
+  const { pool, comboStore, channelStore, config, log, models, store } = ctx
   const name = comboNameOf(model)
   if (comboStore === null) {
     track({ ok: false, status: 500, errorKind: 'combo_unavailable', model })
@@ -99,8 +164,12 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   // 024：最后一次尝试的真实渠道/账号，供失败出口 track 使用（不再默认 buddy / -）。
   let lastProvider = null
   let lastAccount = null
+  // 027：raccoon 首个风控受限——本次请求整个停止，不再尝试后续成员/账号。
+  let restrictedStop = false
+  let restrictedBlockUntil = 0
 
   for (const step of plan) {
+    if (restrictedStop) break
     if (signal?.aborted) break
 
     // 该渠道是否已注册
@@ -197,6 +266,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
           cacheHitTokens: outcome.cacheHitTokens ?? 0,
           credit: outcome.credit ?? 0,
           errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+          errorCode: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+          errorMessage: outcome.ok === true ? null : (outcome.errorMessage ?? null),
           quotaModel: outcome.quotaModel ?? null,
           quotaPercent: outcome.quotaPercent ?? null,
           quotaResetAt: outcome.quotaResetAt ?? null,
@@ -214,10 +285,22 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         // 账号级风控受限：账号冷却而非整渠道永久熔断；只有全渠道账号都在 10 分钟内
         // 陆续受限，才自动暂停该渠道 1 小时（到期自动恢复）。
         if (error?.kind === 'restricted') {
+          const restrictedChannel = String(picked.account.provider ?? 'buddy')
           await pool.reportRestricted(picked.account.id, {
             errorCode: Number(error?.code ?? 200109),
             reason: error?.message ?? '',
           }).catch(() => null)
+          if (restrictedChannel === 'raccoon') {
+            // 027：raccoon 首个受限即停渠道、本次不换号
+            const pausedUntil = await pauseChannelOnRestricted(ctx, restrictedChannel, error).catch(() => 0)
+            const accountState = (await store?.read?.().catch(() => null))?.accounts
+              ?.find(entry => entry.id === picked.account.id)
+            restrictedBlockUntil = pausedUntil > 0
+              ? pausedUntil
+              : Number(accountState?.restrictedUntil ?? Date.now())
+            restrictedStop = true
+            break
+          }
           await maybePauseChannelForBurst(ctx, step.provider, error).catch(() => null)
         }
 
@@ -254,17 +337,58 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     }
 
     if (comboQueuedExhausted) {
-      track({ ok: false, status: 429, errorKind: 'queued', model, provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+      track({
+        ok: false,
+        status: 429,
+        errorKind: 'queued',
+        model,
+        provider: lastProvider ?? undefined,
+        account: lastAccount ?? undefined,
+        ...errorFieldsOf(lastError),
+      })
       queuedExhaustedResponse(res, name, lastError)
       return
     }
 
+    if (restrictedStop) break
     if (signal?.aborted) break
   }
 
   if (capacityTimedOut) {
-    track({ ok: false, status: 429, errorKind: 'rate_limited', model, provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      model,
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: 'queue_timeout',
+      errorMessage: '组合内账号全部在并发上限上，排队等待超时',
+    })
     capacityLimited(res, settings, name)
+    return
+  }
+
+  // 027：raccoon 首个受限 → 429 account_restricted（与直连路径一致），reset_at 为暂停截止时刻
+  if (restrictedStop) {
+    const accounts = (await store?.read?.().catch(() => null))?.accounts ?? []
+    const raccoonCount = accounts.filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === 'raccoon').length
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      model,
+      provider: 'raccoon',
+      account: lastAccount ?? undefined,
+      errorCode: 'account_restricted',
+      errorMessage: `raccoon 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
+    })
+    unavailable(res, name, {
+      reason: 'account_restricted',
+      resetAt: restrictedBlockUntil,
+      count: raccoonCount,
+      provider: 'raccoon',
+    })
     return
   }
 
@@ -280,6 +404,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       model,
       provider: summary.provider ?? lastProvider ?? undefined,
       account: lastAccount ?? undefined,
+      errorCode: summary.reason,
+      errorMessage: unavailableMessage(name, summary),
     })
     unavailable(res, name, summary)
     return
@@ -293,6 +419,10 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     model,
     provider: limited !== null ? (lastProvider ?? undefined) : (plan[0]?.provider ?? undefined),
     account: lastAccount ?? undefined,
+    errorCode: limited !== null ? 'rate_limited' : (lastError?.code ?? lastError?.kind ?? null),
+    errorMessage: limited !== null
+      ? `组合 ${name} 全部成员限流`
+      : `组合 ${name} 全部尝试失败：${attempted.join('; ')}`,
   })
   openAiError(
     res,

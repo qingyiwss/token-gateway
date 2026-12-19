@@ -200,6 +200,8 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
         ...captured,
         ttftMs,
         errorKind: ok ? null : (timedOut ? failed.code : 'stream_interrupted'),
+        // 流中断的原因写进用量记录（028 之后），否则只剩一个 error_kind。
+        errorMessage: ok ? null : (failed?.message ?? null),
       }
     }
 
@@ -307,4 +309,3 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
   if (usage !== null) absorbUsage(captured, usage)
   return { ok: true, ...captured, ttftMs }
 }
-

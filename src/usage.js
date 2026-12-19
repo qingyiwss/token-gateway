@@ -165,6 +165,11 @@ export function openUsageDb(file) {
     migrateToV5(db)
   }
 
+  // v6：记录失败请求的上游错误码与错误消息。旧数据无法回填，保持 NULL。
+  if (current < 6) {
+    migrateToV6(db)
+  }
+
   return db
 }
 
@@ -242,6 +247,67 @@ function migrateToV5(db) {
     try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
     throw new Error(`用量库升级到 v5 失败（已回滚）：${error?.message ?? error}`)
   }
+}
+
+/**
+ * v5 → v6：加 error_code / error_message，可空，旧记录不回填。
+ *
+ * 动机（028 之后）：502 只有 `error_kind=upstream_error`，无法回答「上游到底回了什么」。
+ * 加这两列前，每次查失败都要靠日志文本反推，而日志里那条路径是空的。
+ */
+function migrateToV6(db) {
+  const hasColumn = (table, column) => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some(row => String(row.name) === column)
+  }
+  db.exec('BEGIN')
+  try {
+    if (!hasColumn('usage', 'error_code')) {
+      db.exec('ALTER TABLE usage ADD COLUMN error_code TEXT')
+    }
+    if (!hasColumn('usage', 'error_message')) {
+      db.exec('ALTER TABLE usage ADD COLUMN error_message TEXT')
+    }
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    throw new Error(`用量库升级到 v6 失败（已回滚）：${error?.message ?? error}`)
+  }
+}
+
+/** 错误消息入库前的最长字符数。够定位即可，完整 body 不入库。 */
+export const ERROR_MESSAGE_LIMIT = 300
+
+/**
+ * 失败消息入库前的清洗。
+ *
+ * 三件事，缺一不可：
+ * - 压成单行：上游回显的 body 带换行，日志与 CSV 会被撑坏
+ * - 打码：错误消息里可能回显手机号或 access_token 片段，库与日志都不该留原件
+ * - 截断：只需要够定位，完整 body 没有价值且会撑大每一行
+ */
+export function sanitizeErrorMessage(value, limit = ERROR_MESSAGE_LIMIT) {
+  if (value === null || value === undefined) return null
+  const text = String(value)
+    .replace(/\s+/g, ' ')
+    .trim()
+    // 手机号（未打码形态）→ 与展示层同一套打码口径
+    .replace(/\b1[3-9]\d{9}\b/g, phone => `${phone.slice(0, 3)}****${phone.slice(-4)}`)
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{8,}/gi, 'Bearer ***')
+    // JWT（头部固定以 eyJ 开头）与任意 32 字符以上的 base64url 串
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, '***')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '***')
+  if (text === '') return null
+  return text.length > limit ? `${text.slice(0, limit)}…` : text
+}
+
+/** 错误码入库前的清洗：只留短标识，不接受空白与超长串。 */
+export function sanitizeErrorCode(value) {
+  if (value === null || value === undefined) return null
+  const text = String(value).replace(/\s+/g, '').trim()
+  if (text === '') return null
+  return text.length > 64 ? text.slice(0, 64) : text
 }
 
 /**
@@ -363,6 +429,9 @@ export function recordUsage(db, row) {
     quotaResetAt = null,
     ttftMs = null,
     reasoning = null,
+    // 失败请求的上游错误码与消息（成功时都为 null）。
+    errorCode = null,
+    errorMessage = null,
   } = row
 
   const day = shanghaiDay(new Date(ts))
@@ -372,8 +441,9 @@ export function recordUsage(db, row) {
       INSERT INTO usage
         (ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
          prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-         quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning,
+         error_code, error_message)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       ts, String(rid), String(tenantId), String(client), String(provider),
       String(model), String(account),
@@ -386,6 +456,8 @@ export function recordUsage(db, row) {
       quotaResetAt === null || quotaResetAt === undefined ? null : Number(quotaResetAt),
       ttftMs === null || ttftMs === undefined ? null : Math.max(0, Math.round(Number(ttftMs))),
       reasoning === null || reasoning === undefined ? null : String(reasoning),
+      sanitizeErrorCode(errorCode),
+      sanitizeErrorMessage(errorMessage),
     )
 
     // 计入配额的量。
@@ -593,7 +665,8 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
   const rows = db.prepare(`
     SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
            prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-           quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning
+           quota_model, quota_percent, quota_reset_at, ttft_ms, reasoning,
+           error_code, error_message
     FROM usage ${whereSql} ORDER BY id DESC LIMIT ?
   `)
     .all(...params, Math.min(Math.max(Number(limit) || 50, 1), 500))
@@ -621,6 +694,8 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
     quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
     ttftMs: row.ttft_ms === null || row.ttft_ms === undefined ? null : Number(row.ttft_ms),
     reasoning: row.reasoning === null || row.reasoning === undefined ? null : String(row.reasoning),
+    errorCode: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+    errorMessage: row.error_message === null || row.error_message === undefined ? null : String(row.error_message),
   }))
 }
 
@@ -746,7 +821,7 @@ export function flowEvents(db, { cursor = 0, limit = 50, now = Date.now() } = {}
   const fetched = db.prepare(`
     SELECT id, ts, rid, tenant_id, client, provider, model, account, stream, ok, status, ms,
            prompt_tokens, completion_tokens, cache_hit_tokens, credit, error_kind,
-           quota_model, quota_percent, quota_reset_at, reasoning
+           quota_model, quota_percent, quota_reset_at, reasoning, error_code, error_message
     FROM usage WHERE id > ? ORDER BY id ASC LIMIT ?
   `).all(fromId, size + 1)
 
@@ -775,6 +850,8 @@ export function flowEvents(db, { cursor = 0, limit = 50, now = Date.now() } = {}
     quotaPercent: row.quota_percent === null || row.quota_percent === undefined ? null : Number(row.quota_percent),
     quotaResetAt: row.quota_reset_at === null || row.quota_reset_at === undefined ? null : Number(row.quota_reset_at),
     reasoning: row.reasoning === null || row.reasoning === undefined ? null : String(row.reasoning),
+    errorCode: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
+    errorMessage: row.error_message === null || row.error_message === undefined ? null : String(row.error_message),
   }))
 
   return {

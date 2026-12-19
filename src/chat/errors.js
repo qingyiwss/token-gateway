@@ -3,6 +3,22 @@ import { corsHeaders, json } from '../shared/http.js'
 /** 019：排队耗尽时 429 Retry-After 的缺省秒数（上游未给 retry-after 时用）。 */
 export const QUEUE_DEFAULT_RETRY_AFTER_MS = 1_000
 
+/**
+ * 把一次失败摊平成 usage 的 error_code / error_message 两列。
+ *
+ * `code` 优先于 `status`：上游业务码（如 200109 / 10605）比 HTTP 状态更能说明
+ * 问题，而 status 在网关侧错误里往往是凭空定的。两者都没有时留空，不编造。
+ * 清洗（打码 / 截断）在 usage 层做，这里只负责取值。
+ */
+export function errorFieldsOf(error) {
+  if (error === null || error === undefined) return { errorCode: null, errorMessage: null }
+  const code = error.code ?? error.status ?? null
+  return {
+    errorCode: code === null || code === undefined ? null : String(code),
+    errorMessage: error.message === null || error.message === undefined ? null : String(error.message),
+  }
+}
+
 /** 018：所有可用账号都在并发上限上，等待槽位超时。429 + Retry-After，不返回 no_account。 */
 export function capacityLimited(res, settings, model) {
   const queueMs = Number(settings?.raccoonQueueTimeoutMs)
@@ -26,14 +42,40 @@ export function capacityLimited(res, settings, model) {
   res.end(JSON.stringify(payload))
 }
 
-/** 统一 429 响应：一定带 reset_at，让调用方能决定何时重试。 */
-export function rateLimited(res, model, summary) {
+/** 429「全部限流」的人话说明。响应体与 usage 的 error_message 共用同一份文本。 */
+export function rateLimitedMessage(model, summary) {
   const resetAt = summary?.resetAt ?? null
   const count = summary?.count ?? 0
-  const message = resetAt === null
+  return resetAt === null
     ? `模型 ${model} 当前没有可用账号（均在限流或冷却中），请稍后重试`
     : `模型 ${model} 的 ${count} 个启用账号均在限流中，` +
       `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
+}
+
+/** 429「账号均不可用」的人话说明（024）。响应体与 usage 的 error_message 共用。 */
+export function unavailableMessage(model, summary) {
+  const resetAt = summary?.resetAt ?? null
+  const reason = summary?.reason ?? 'no_account'
+  const reasonText = {
+    channel_tripped: '渠道已熔断',
+    account_restricted: '账号被上游风控受限',
+    rate_limited: '账号均在限流中',
+    throttled: '账号均处于节流冷却',
+    relogin_cooldown: '账号需重新登录',
+    no_account: '没有可用账号',
+  }[reason] ?? '暂无可用账号'
+  const scopeText = summary?.provider ? `渠道 ${summary.provider} 的 ` : ''
+  const countText = Number(summary?.count) > 0 ? `${summary.count} 个账号` : ''
+  const whenText = resetAt === null
+    ? '恢复时间未知，请稍后重试或到管理台检查'
+    : `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
+  return `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}，${whenText}`
+}
+
+/** 统一 429 响应：一定带 reset_at，让调用方能决定何时重试。 */
+export function rateLimited(res, model, summary) {
+  const resetAt = summary?.resetAt ?? null
+  const message = rateLimitedMessage(model, summary)
   json(res, 429, {
     error: {
       message,
@@ -53,20 +95,7 @@ export function unavailable(res, model, summary) {
   const reason = summary?.reason ?? 'no_account'
   const resetMs = resetAt === null ? null : Math.max(1, resetAt - Date.now())
   const retryAfterSec = resetMs === null ? null : Math.max(1, Math.ceil(resetMs / 1000))
-  const reasonText = {
-    channel_tripped: '渠道已熔断',
-    account_restricted: '账号被上游风控受限',
-    rate_limited: '账号均在限流中',
-    throttled: '账号均处于节流冷却',
-    relogin_cooldown: '账号需重新登录',
-    no_account: '没有可用账号',
-  }[reason] ?? '暂无可用账号'
-  const scopeText = summary?.provider ? `渠道 ${summary.provider} 的 ` : ''
-  const countText = Number(summary?.count) > 0 ? `${summary.count} 个账号` : ''
-  const whenText = resetAt === null
-    ? '恢复时间未知，请稍后重试或到管理台检查'
-    : `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
-  const message = `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}，${whenText}`
+  const message = unavailableMessage(model, summary)
   if (res.headersSent) { res.end(); return }
   const headers = {
     'content-type': 'application/json; charset=utf-8',

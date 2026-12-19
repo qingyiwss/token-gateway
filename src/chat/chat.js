@@ -7,8 +7,16 @@ import { classifyHighRisk, notifyWebhook } from '../breaker.js'
 import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
 import { abortSignalOf, json, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
-import { capacityLimited, queuedExhausted as queuedExhaustedResponse, rateLimited, unavailable } from './errors.js'
-import { handleComboChat, maybePauseChannelForBurst } from './combo.js'
+import {
+  capacityLimited,
+  errorFieldsOf,
+  queuedExhausted as queuedExhaustedResponse,
+  rateLimited,
+  rateLimitedMessage,
+  unavailable,
+  unavailableMessage,
+} from './errors.js'
+import { handleComboChat, maybePauseChannelForBurst, pauseChannelOnRestricted } from './combo.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
@@ -57,6 +65,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
         quotaResetAt: fields.quotaResetAt ?? null,
         ttftMs: fields.ttftMs ?? null,
         reasoning: fields.reasoning ?? null,
+        errorCode: fields.errorCode ?? null,
+        errorMessage: fields.errorMessage ?? null,
       })
       maybePrune(usageDb, DEFAULT_MAX_ROWS)
     } catch (error) {
@@ -171,6 +181,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
   )]
 
   let capacityTimedOut = false
+  // 027：raccoon 首个风控受限后，本次请求不再换号重试，记录暂停截止时刻供 429 出口使用。
+  let restrictedBlockUntil = 0
   // 019：排队（10605/isQueued）等待重试：最多 3 次，不占 maxRetries，总等待受 raccoonQueueTimeoutMs 限制。
   const queueTimeoutMs = Number(settings.raccoonQueueTimeoutMs) > 0 ? Number(settings.raccoonQueueTimeoutMs) : 30_000
   let queuedRetries = 0
@@ -249,6 +261,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
         cacheHitTokens: outcome.cacheHitTokens ?? 0,
         credit: outcome.credit ?? 0,
         errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+        errorCode: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
+        errorMessage: outcome.ok === true ? null : (outcome.errorMessage ?? null),
         quotaModel: outcome.quotaModel ?? null,
         quotaPercent: outcome.quotaPercent ?? null,
         quotaResetAt: outcome.quotaResetAt ?? null,
@@ -264,14 +278,25 @@ export async function handleChat(ctx, req, res, body, tenant) {
       // 有些错误不是「这个号不行」，而是「这个渠道的协议特征被识破了」。
       // 这时候换号继续试只会让更多号被封（实测商汤 200109 就是这样）。
       // 所以先看是不是渠道级问题：是的话整条渠道停下来，等人处理。
-      // raccoon 的 200108/200109 等风控：账号级 restricted 冷却，换号重试；
-      // 不再把整个渠道永久熔断（旧行为会让其他正常账号一起下线）。
+      // raccoon 的 200108/200109 等风控：027 起首个受限即止损——账号记 restricted 冷却，
+      // 暂停整条 raccoon 渠道 30 分钟，本次请求不再换号；其它渠道仍冷却该账号并换号重试。
       if (error?.kind === 'restricted') {
         const channelId = String(picked.account.provider ?? 'buddy')
         await pool.reportRestricted(picked.account.id, {
           errorCode: Number(error?.code ?? 200109),
           reason: error?.message ?? '',
         }).catch(() => null)
+        if (channelId === 'raccoon') {
+          // 027：raccoon 首个 200109/200108 立即止损——暂停整条渠道、本次不换号。
+          const pausedUntil = await pauseChannelOnRestricted(ctx, channelId, error).catch(() => 0)
+          const accountState = (await store.read().catch(() => null))?.accounts
+            ?.find(entry => entry.id === picked.account.id)
+          restrictedBlockUntil = pausedUntil > 0
+            ? pausedUntil
+            : Number(accountState?.restrictedUntil ?? Date.now())
+          log(`[chat] 账号 ${picked.account.nickname} 风控受限，${channelId} 暂停至 ${new Date(restrictedBlockUntil).toLocaleString('zh-CN')}，本次不换号`)
+          break
+        }
         await maybePauseChannelForBurst(ctx, channelId, error).catch(() => null)
         log(`[chat] 账号 ${picked.account.nickname} 风控受限，账号级冷却后换号重试`)
         continue
@@ -309,6 +334,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
           account: picked.account.nickname,
           provider: channelId,
           errorKind: 'channel_tripped',
+          ...errorFieldsOf(error),
         })
         openAiError(res, 502, 'channel_tripped',
           `渠道 ${channelId} 触发高危错误已停止使用：${risk.reason.slice(0, 200)}`)
@@ -333,7 +359,17 @@ export async function handleChat(ctx, req, res, body, tenant) {
       }
 
       // 不能只认一种。统一看 retryable 这个契约字段。
-      if (error?.retryable !== true) break
+      if (error?.retryable !== true) {
+        // 这一行是「502 查不出原因」的根因：以前不可重试的错误直接 break，
+        // 上游的 kind/code/status/message 既没进日志也没进库。
+        log(
+          `[chat] 上游不可重试错误，停止换号：kind=${error?.kind ?? 'unknown'} ` +
+          `code=${error?.code ?? '-'} status=${error?.status ?? '-'} ` +
+          `account=${picked.account.nickname} model=${model} ` +
+          `${String(error?.message ?? '').slice(0, 200)}`,
+        )
+        break
+      }
       if (error.kind === 'rate_limited') {
         let resetAtMs = error.resetAtMs
         if (error?.modelRateLimited === true) {
@@ -357,13 +393,49 @@ export async function handleChat(ctx, req, res, body, tenant) {
   }
 
   if (capacityTimedOut) {
-    track({ ok: false, status: 429, errorKind: 'rate_limited', provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: 'queue_timeout',
+      errorMessage: `排队 ${queueTimeoutMs}ms 未取到空闲账号（全部账号在并发上限上）`,
+    })
     capacityLimited(res, settings, model)
     return
   }
 
+  if (restrictedBlockUntil > 0) {
+    const state = await store.read().catch(() => null)
+    const raccoonCount = (state?.accounts ?? []).filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === 'raccoon').length
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: 'raccoon',
+      account: lastAccount ?? undefined,
+      errorCode: 'account_restricted',
+      errorMessage: `raccoon 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
+    })
+    unavailable(res, model, {
+      reason: 'account_restricted',
+      resetAt: restrictedBlockUntil,
+      count: raccoonCount,
+      provider: 'raccoon',
+    })
+    return
+  }
+
   if (queuedExhausted) {
-    track({ ok: false, status: 429, errorKind: 'queued', provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'queued',
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      ...errorFieldsOf(lastError),
+    })
     queuedExhaustedResponse(res, model, lastError)
     return
   }
@@ -371,7 +443,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
   // 走到这里说明一个成功的都没有。优先给「全限流」这个最有解释力的答案。
   const limited = await pool.allLimitedFor(model)
   if (limited !== null && limited.empty) {
-    track({ ok: false, status: 503, errorKind: 'no_account' })
+    track({ ok: false, status: 503, errorKind: 'no_account', errorCode: 'no_account' })
     openAiError(res, 503, 'no_account', '没有任何启用中的账号，请到管理台添加或启用账号')
     return
   }
@@ -379,11 +451,27 @@ export async function handleChat(ctx, req, res, body, tenant) {
     // 024：区分熔断 / 风控受限 / 模型限流 / 节流 / 重新登录冷却，给 429 + reason + reset_at。
     const summary = await pool.unavailableSummary(model, channelsForModel).catch(() => null)
     if (summary !== null && summary.reason !== 'no_account') {
-      track({ ok: false, status: 429, errorKind: 'rate_limited', provider: summary.provider ?? lastProvider ?? undefined, account: lastAccount ?? undefined })
+      track({
+        ok: false,
+        status: 429,
+        errorKind: 'rate_limited',
+        provider: summary.provider ?? lastProvider ?? undefined,
+        account: lastAccount ?? undefined,
+        errorCode: summary.reason,
+        errorMessage: unavailableMessage(model, summary),
+      })
       unavailable(res, model, summary)
       return
     }
-    track({ ok: false, status: 429, errorKind: 'rate_limited', provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: 'rate_limited',
+      errorMessage: rateLimitedMessage(model, limited),
+    })
     rateLimited(res, model, limited)
     return
   }
@@ -397,21 +485,44 @@ export async function handleChat(ctx, req, res, body, tenant) {
     const summary = await pool.unavailableSummary(model, channelsForModel).catch(() => null)
     if (summary !== null) {
       // 包括该模型所属渠道当前没有启用账号（no_account）：429 + reason，而不是 502。
-      track({ ok: false, status: 429, errorKind: 'rate_limited', provider: summary.provider ?? undefined, account: lastAccount ?? undefined })
+      track({
+        ok: false,
+        status: 429,
+        errorKind: 'rate_limited',
+        provider: summary.provider ?? undefined,
+        account: lastAccount ?? undefined,
+        errorCode: summary.reason,
+        errorMessage: unavailableMessage(model, summary),
+      })
       unavailable(res, model, summary)
       return
     }
   }
 
   if (lastError instanceof UpstreamError && lastError.kind === 'rate_limited') {
-    track({ ok: false, status: 429, errorKind: 'rate_limited', provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: lastError.code ?? 'rate_limited',
+      errorMessage: lastError.message ?? null,
+    })
     rateLimited(res, model, await pool.limitedSummary(model))
     return
   }
 
   const status = lastError instanceof UpstreamError && lastError.status === 429 ? 429 : 502
   const errorKind = lastError?.kind === 'template_blocked' ? 'template_blocked' : 'upstream_error'
-  track({ ok: false, status, errorKind, provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+  track({
+    ok: false,
+    status,
+    errorKind,
+    provider: lastProvider ?? undefined,
+    account: lastAccount ?? undefined,
+    ...errorFieldsOf(lastError),
+  })
   openAiError(
     res,
     status,

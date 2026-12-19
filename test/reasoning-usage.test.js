@@ -159,7 +159,7 @@ test('reasoning 列：v5 迁移加列、默认 NULL、导出 CSV 含 reasoning �
   const db = openUsageDb(file)
   const cols = db.prepare('PRAGMA table_info(usage)').all().map(r => r.name)
   assert.ok(cols.includes('reasoning'))
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '6')
   recordUsage(db, { rid: 'r1', tenantId: 't', model: 'm', account: 'a', ok: true, status: 200, ms: 1 })
   recordUsage(db, { rid: 'r2', tenantId: 't', model: 'm', account: 'a', ok: true, status: 200, ms: 1, reasoning: 'xhigh' })
   const rows = listRecent(db, { limit: 5 })
