@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-19
+
 ### Added / 新增
 
 - 失败请求可观测性：usage 库升级到 schema v6，新增 `error_code` / `error_message` 两列（可空，旧数据不回填）；502 与网关侧 429 出口把上游业务码（如 `200109`、`6004`）与错误消息写进这条记录，流中断与熔断出口同样落库；消息入库前压成单行、把手机号与 `Bearer`/JWT/长 base64url 串打码、截断 300 字符；`src/chat/chat.js` 在「不可重试错误直接 break」处补了一行包含 kind/code/status/message 的日志——此前这类失败在日志与用量里都是空的 · Failed-request observability: usage schema v6 adds `error_code` / `error_message` (nullable, not backfilled); the 502 and gateway-side 429 exits now store the upstream business code (e.g. `200109`, `6004`) and message, as do stream-interruption and channel-trip exits; before storage the message is flattened to one line, with phone numbers and `Bearer`/JWT/long base64url strings masked and truncated to 300 chars; `src/chat/chat.js` now logs kind/code/status/message at the point where a non-retryable error breaks the retry loop — previously such failures left both the log and the usage row empty
