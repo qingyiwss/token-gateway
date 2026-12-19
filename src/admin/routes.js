@@ -665,9 +665,15 @@ if (sub === '/channels' && method === 'GET') {
   const tripped = channelStore === null ? [] : await channelStore.list()
   const state = await store.read()
   const accountCount = new Map()
+  const shiftHolders = new Map()
   for (const account of state.accounts) {
     const id = String(account.provider ?? 'buddy')
     accountCount.set(id, (accountCount.get(id) ?? 0) + 1)
+  }
+  // 027：raccoon 时段独占轮值的只读观测（不含凭据）
+  if (pool !== null && typeof pool.shiftHolder === 'function') {
+    const holder = await pool.shiftHolder('raccoon').catch(() => null)
+    if (holder !== null) shiftHolders.set('raccoon', holder)
   }
   json(res, 200, {
     channels: listProviders().map(provider => {
@@ -684,6 +690,7 @@ if (sub === '/channels' && method === 'GET') {
         occurrences: hit?.occurrences ?? 0,
         until: Number(hit?.until ?? 0) || null,
         autoPaused: Number(hit?.until ?? 0) > 0,
+        shift: shiftHolders.get(provider.id) ?? null,
       }
     }),
   })

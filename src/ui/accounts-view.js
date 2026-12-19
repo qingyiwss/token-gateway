@@ -141,11 +141,14 @@ function renderAccounts() {
       ?? (state.providers || []).find(p => p.id === channelId)?.displayName
       ?? channelId
     const tripped = meta?.disabled === true
+    const shift = meta?.shift ?? null
+    const shiftHolder = shift === null ? null : list.find(account => account.id === shift.holderId)
 
     const head = `<div class="channel-head">
       <b>${escapeHtml(displayName)}</b>
       <span class="tag">${list.length} 个账号</span>
       ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
+      ${shiftHolder ? `<span class="tag ok">值班：${escapeHtml(shiftHolder.nickname)}${shift.until ? ` · 至 ${escapeHtml(new Date(shift.until).toLocaleString('zh-CN', { hour12: false }))}` : ''}</span>` : ''}
       <span class="spacer"></span>
       ${tripped
         ? `<button data-clear-channel="${escapeHtml(channelId)}">解除熔断</button>`
@@ -196,6 +199,9 @@ function accountRow(account) {
     const why = account.restrictedReason ? ` title="${escapeHtml(String(account.restrictedReason).slice(0, 200))}"` : ''
     tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
   }
+
+  if (account.shift === 'holder') tags.push('<span class="tag ok">值班中</span>')
+  else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
 
   const limits = (account.activeLimits || [])
     .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)

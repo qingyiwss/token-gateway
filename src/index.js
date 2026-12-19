@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 import { Config } from './config.js'
 import { Store } from './store.js'
+import { ShiftStore } from './shift.js'
 import { Pool } from './pool.js'
 import { createServer } from './server.js'
 import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
@@ -100,7 +101,9 @@ async function main() {
   const store = new Store(path.join(dataDir, 'accounts.json'))
   // 渠道熔断状态。与账号池同目录。必须在 pool 之前建好——pool 构造时要拿到它。
   const channelStore = new ChannelStore(dataDir)
-  const pool = new Pool({ store, channelStore, log, config })
+  // 027：raccoon 时段独占轮值状态（重启不丢）。
+  const shiftStore = new ShiftStore(dataDir)
+  const pool = new Pool({ store, channelStore, log, config, shiftStore })
 
   // 注册渠道适配器。顺序无关，按 id 查找。
   //

@@ -15,13 +15,23 @@ const FILE_MODE = 0o600
 export class Config {
   #file
   #data = null
+  #mtimeMs = 0
 
   constructor(file) {
     this.#file = file
   }
 
   async load() {
-    if (this.#data !== null) return this.#data
+    // 027：配置文件被外部修改（mtime 变化）时重新读取，让配置项热更新生效。
+    if (this.#data !== null) {
+      try {
+        const stat = await fs.stat(this.#file)
+        if (stat.mtimeMs === this.#mtimeMs) return this.#data
+      } catch {
+        return this.#data
+      }
+      this.#data = null
+    }
     let stored = null
     try {
       stored = JSON.parse(await fs.readFile(this.#file, 'utf8'))
@@ -55,9 +65,14 @@ export class Config {
       raccoonBillsBudgetMs: numberOr(env.CBG_RACCOON_BILLS_BUDGET_MS, stored?.raccoonBillsBudgetMs, 4_000),
       // 024：商汤每账号节流（毫秒/次数/毫秒，0 = 关闭）。最小间隔带 0–25% 抖动；
       // 每小时上限按滑动 60 分钟窗口计（内存，重启清零）；风控恢复后进入降速期。
-      raccoonMinIntervalMs: numberOr(env.CBG_RACCOON_MIN_INTERVAL_MS, stored?.raccoonMinIntervalMs, 10_000),
-      raccoonHourlyLimit: numberOr(env.CBG_RACCOON_HOURLY_LIMIT, stored?.raccoonHourlyLimit, 40),
+      // 028：独占轮值（027）下小时上限 40 会把值班号卡在 40 次就交班（等于 20–40 分钟换号），
+      // 默认关闭；最小间隔对齐参考项目（5115 fork 800ms+0–400ms）取 1000ms。
+      raccoonMinIntervalMs: numberOr(env.CBG_RACCOON_MIN_INTERVAL_MS, stored?.raccoonMinIntervalMs, 1_000),
+      raccoonHourlyLimit: numberOr(env.CBG_RACCOON_HOURLY_LIMIT, stored?.raccoonHourlyLimit, 0),
       raccoonRampUpMs: numberOr(env.CBG_RACCOON_RAMP_UP_MS, stored?.raccoonRampUpMs, 30 * 60 * 1000),
+      // 027：商汤时段独占轮值（毫秒，0 = 关闭，回到按请求轮换）与首个受限即暂停渠道的时长（毫秒，0 = 关闭）。
+      raccoonShiftMs: numberOr(env.CBG_RACCOON_SHIFT_MS, stored?.raccoonShiftMs, 12 * 3600 * 1000),
+      raccoonRestrictedPauseMs: numberOr(env.CBG_RACCOON_RESTRICTED_PAUSE_MS, stored?.raccoonRestrictedPauseMs, 30 * 60 * 1000),
     }
 
     let dirty = stored === null
@@ -74,6 +89,7 @@ export class Config {
       await this.#persist(data)
     }
     this.#data = data
+    try { this.#mtimeMs = (await fs.stat(this.#file)).mtimeMs } catch { this.#mtimeMs = 0 }
     return data
   }
 
@@ -83,6 +99,7 @@ export class Config {
     await fs.writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: FILE_MODE })
     await fs.rename(temporary, this.#file)
     await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    try { this.#mtimeMs = (await fs.stat(this.#file)).mtimeMs } catch { this.#mtimeMs = 0 }
   }
 
   /** 管理台改完配置后热更新（只需要保留 key 之类的小项）。 */

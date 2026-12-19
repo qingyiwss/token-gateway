@@ -52,9 +52,13 @@ const DEFAULT_RACCOON_MAX_CONCURRENCY = 2
 const DEFAULT_RACCOON_QUEUE_TIMEOUT_MS = 30_000
 
 /** 024：每账号节流默认值（仅 raccoon）。最小间隔、每小时上限、风控恢复后的降速期；0 = 关闭。 */
-const DEFAULT_RACCOON_MIN_INTERVAL_MS = 10_000
-const DEFAULT_RACCOON_HOURLY_LIMIT = 40
+// 028：独占轮值下小时上限会把值班号卡在 40 次就交班，默认关闭（0）；最小间隔对齐参考项目取 1000ms。
+const DEFAULT_RACCOON_MIN_INTERVAL_MS = 1_000
+const DEFAULT_RACCOON_HOURLY_LIMIT = 0
 const DEFAULT_RACCOON_RAMP_UP_MS = 30 * 60 * 1000
+/** 027：时段独占轮值默认值（12 小时换班）与受限恢复错峰上限（30 分钟）。 */
+const DEFAULT_RACCOON_SHIFT_MS = 12 * 3600 * 1000
+const DEFAULT_RACCOON_RESTRICTED_OFFSET_MS = 30 * 60 * 1000
 /** 每小时上限的滑动窗口长度。 */
 const HOURLY_WINDOW_MS = 60 * 60 * 1000
 
@@ -224,15 +228,22 @@ export class Pool {
   #recentPicks = new Map()
   #rampUntil = new Map()
 
-  constructor({ store, channelStore = null, log = () => {}, config = null }) {
+  constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null }) {
     this.#store = store
     this.#channelStore = channelStore
     this.#log = log
     this.#config = config
+    this.#shiftStore = shiftStore
   }
 
   /** 渠道熔断状态。为 null 时不做熔断过滤（测试/降级场景）。 */
   #channelStore = null
+
+  /** 027：轮值状态存储；为 null 时只用内存（重启不保留）。 */
+  #shiftStore = null
+
+  /** 027：轮值内存副本（无 shiftStore 时的兜底）。 */
+  #shiftMem = new Map()
 
   /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
   #balances = new Map()
@@ -430,7 +441,16 @@ export class Pool {
   async list() {
     const state = await this.#store.read()
     const now = Date.now()
+    const settings = await this.#raccoonSettings()
+    const shiftEnabled = this.#shiftActive(settings)
+    let raccoonHolder = null
+    if (shiftEnabled) {
+      await this.#ensureShiftLoaded('raccoon')
+      // 与 pick 同一套判定：到期/不可用即视为交班给下一个可用账号（只读，不写盘）。
+      raccoonHolder = this.#effectiveShift(state.accounts, now, settings, null)?.holderId ?? null
+    }
     return state.accounts.map(account => {
+      const isRaccoon = String(account.provider ?? 'buddy') === 'raccoon'
       const expiresAt = expiresAtFor(account)
       const limits = Object.entries(account.limits ?? {})
         .filter(([, resetAt]) => Number(resetAt) > now)
@@ -455,6 +475,10 @@ export class Pool {
         restrictedReason: account.restrictedReason ?? null,
         authFailures: Number(account.authFailures ?? 0),
         lastError: account.lastError ?? null,
+        // 027：只读轮值状态（不含凭据）：值班中 / 排队 / 关闭
+        shift: isRaccoon && shiftEnabled
+          ? (raccoonHolder === account.id ? 'holder' : 'waiting')
+          : 'off',
       }
     })
   }
@@ -480,10 +504,121 @@ export class Pool {
       minIntervalMs: nonNegative(Number(loaded?.raccoonMinIntervalMs), DEFAULT_RACCOON_MIN_INTERVAL_MS),
       hourlyLimit: nonNegative(Number(loaded?.raccoonHourlyLimit), DEFAULT_RACCOON_HOURLY_LIMIT),
       rampUpMs: nonNegative(Number(loaded?.raccoonRampUpMs), DEFAULT_RACCOON_RAMP_UP_MS),
+      shiftMs: nonNegative(Number(loaded?.raccoonShiftMs), DEFAULT_RACCOON_SHIFT_MS),
+      // 只有配置里显式给出轮值项才启用 027 的轮值与恢复错峰；
+      // 未提供配置字段的嵌入式/测试池保持旧行为（按请求轮换、无偏移）。
+      shiftConfigured: loaded?.raccoonShiftMs !== undefined,
       // 只有配置里显式给出节流项（生产 config.js 会补默认值）才启用节流；
       // 未提供配置字段的嵌入式/测试池不节流，避免影响既有行为。
       configured: loaded?.raccoonMinIntervalMs !== undefined || loaded?.raccoonHourlyLimit !== undefined,
     }
+  }
+
+  /** 027：仅按每小时上限判断账号是否耗尽（最小间隔节流不属于「不可用」，不触发换号）。 */
+  #hourlyExhausted(accountId, now, settings) {
+    const { hourlyLimit } = settings
+    if (!this.#throttleActive(settings) || !(hourlyLimit > 0)) return false
+    const ramping = (this.#rampUntil.get(accountId) ?? 0) > now
+    const limit = ramping ? Math.max(1, Math.floor(hourlyLimit / 2)) : hourlyLimit
+    const recent = (this.#recentPicks.get(accountId) ?? []).filter(ts => ts > now - HOURLY_WINDOW_MS)
+    return recent.length >= limit
+  }
+
+  /** 027：读取某渠道轮值状态（先载入磁盘，再读内存副本）。 */
+  async #ensureShiftLoaded(providerId) {
+    if (this.#shiftMem.has(providerId)) return
+    let entry = null
+    if (this.#shiftStore !== null) {
+      try { entry = await this.#shiftStore.readProvider(providerId) } catch { entry = null }
+    }
+    if (!this.#shiftMem.has(providerId)) this.#shiftMem.set(providerId, entry)
+  }
+
+  /** 027：写轮值状态（内存立即生效，磁盘异步落盘；并发写由 ShiftStore 串行化）。 */
+  #writeShift(providerId, entry) {
+    this.#shiftMem.set(providerId, entry)
+    if (this.#shiftStore !== null) {
+      this.#shiftStore.write(providerId, entry).catch(error => {
+        this.#log(`[pool] 写轮值状态失败：${error?.message ?? error}`)
+      })
+    }
+  }
+
+  /**
+   * 027：解析 raccoon 值班账号（同步，必须在不变量要求的 await 之前完成）。
+   * - 当前值班账号仍可用且未到期 → 继续值班
+   * - 到期或不可用（受限/停用/需重登/小时上限）→ 交班给下一个可用账号，排除刚交班者
+   */
+  #shiftActive(settings) {
+    return settings.shiftConfigured === true && settings.shiftMs > 0
+  }
+
+  /** 027：账号当前是否可担任值班（停用 / 需重登 / 受限 / 达小时上限 / 对目标模型限流 均视为不可用）。 */
+  #shiftAccountUsable(account, now, settings, model) {
+    if (account.enabled === false) return false
+    if (this.#inReloginCooldown(account, now)) return false
+    if (Number(account.restrictedUntil ?? 0) > now) return false
+    if (this.#hourlyExhausted(account.id, now, settings)) return false
+    const resetAt = account.limits?.[model]
+    if (resetAt !== undefined && Number(resetAt) > now) return false
+    return true
+  }
+
+  /** 027：选出值班账号（只读，不写盘）：未到期且可用则续任，否则交班给下一个可用账号。 */
+  #nextShiftHolder(providerId, usable, now) {
+    const entry = this.#shiftMem.get(providerId) ?? null
+    const isUsable = id => usable.some(account => account.id === id)
+    if (entry !== null && entry.holderId && entry.until > now && isUsable(entry.holderId)) {
+      return { holderId: entry.holderId, changed: false, previous: entry.lastHolderId ?? null }
+    }
+    const previous = entry?.holderId ?? entry?.lastHolderId ?? null
+    const ordered = [...usable].sort((a, b) => {
+      const tierA = this.#cachedBalanceTier(a.id)
+      const tierB = this.#cachedBalanceTier(b.id)
+      if (tierA !== tierB) return tierA - tierB
+      return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
+    })
+    const next = ordered.find(account => account.id !== previous) ?? ordered[0]
+    return { holderId: next.id, changed: true, previous }
+  }
+
+  /** 027：同一套值班判定（pick / list / shiftHolder / unavailableSummary 共用；只读，不写盘）。
+   *  model 传入时把「对目标模型限流」也算不可用；只读视图传 null（不按模型筛）。 */
+  #effectiveShift(accounts, now, settings, model) {
+    const entry = this.#shiftMem.get('raccoon') ?? null
+    const usable = accounts.filter(account =>
+      String(account.provider ?? 'buddy') === 'raccoon'
+      && this.#shiftAccountUsable(account, now, settings, model))
+    if (usable.length === 0) return null
+    const { holderId, changed, previous } = this.#nextShiftHolder('raccoon', usable, now)
+    if (!changed) return { holderId, since: entry.since, until: entry.until, changed: false, previous }
+    return { holderId, since: now, until: now + settings.shiftMs, changed: true, previous }
+  }
+
+  #resolveShift(providerId, accounts, now, settings, model) {
+    const shift = this.#effectiveShift(accounts, now, settings, model)
+    if (shift === null) return null
+    if (shift.changed) {
+      this.#writeShift(providerId, {
+        holderId: shift.holderId,
+        since: shift.since,
+        until: shift.until,
+        lastHolderId: shift.previous,
+      })
+    }
+    return shift.holderId
+  }
+
+  /** 027：管理台只读查询当前值班账号（统一入口，渠道与账号列表共用）。 */
+  async shiftHolder(providerId, now = Date.now()) {
+    const settings = await this.#raccoonSettings()
+    if (!this.#shiftActive(settings)) return null
+    const id = String(providerId)
+    await this.#ensureShiftLoaded(id)
+    const state = await this.#store.read()
+    const shift = this.#effectiveShift(state.accounts, now, settings, null)
+    if (shift === null) return null
+    return { provider: id, holderId: shift.holderId, since: shift.since, until: shift.until }
   }
 
   /** 024：账号固定的抖动比例（0–25%），按账号 id 确定性派生，避免每次选号抖动不同。 */
@@ -492,6 +627,14 @@ export class Pool {
     let hash = 0
     for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0
     return ((hash % 1000) / 1000) * 0.25
+  }
+
+  /** 027：受限恢复错峰偏移（0–30 分钟），按账号 id 确定性派生，同账号可复现。 */
+  #restrictedOffset(accountId) {
+    const text = String(accountId)
+    let hash = 0
+    for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0
+    return hash % DEFAULT_RACCOON_RESTRICTED_OFFSET_MS
   }
 
   /**
@@ -546,6 +689,9 @@ export class Pool {
     // 就把真实对话请求挡在 10s 最小间隔之外。
     const internal = opts?.internal === true
     const throttling = await this.#raccoonSettings()
+    const shiftActive = !internal && providerFilter !== null && String(providerFilter) === 'raccoon'
+      && this.#shiftActive(throttling)
+    if (shiftActive) await this.#ensureShiftLoaded('raccoon')
     const limit = throttling.maxConcurrency > 0 ? throttling.maxConcurrency : Infinity
     const queueTimeoutMs = Number.isFinite(Number(opts?.queueTimeoutMs))
       ? Math.max(0, Number(opts.queueTimeoutMs))
@@ -561,7 +707,6 @@ export class Pool {
       const base = state.accounts.filter(account => {
         if (account.enabled === false) return false
         if (this.#inReloginCooldown(account, now)) return false
-        if (exclude.has(account.id)) return false
         // combo 要求「必须来自某个渠道」时按 provider 过滤
         if (providerFilter !== null && String(account.provider ?? 'buddy') !== providerFilter) return false
         // 被熔断的渠道整体不参与选号
@@ -574,7 +719,13 @@ export class Pool {
       // 账号级风控受限 + raccoon 并发上限 + 半开单探测（018）
       const candidates = []
       const busy = []
+      // 027：raccoon 时段独占轮值——只让值班账号参选；到期或不可用时在这里同步交班。
+      // ⚠️ exclude 是「本次请求已试过的账号」，不代表值班账号不可用：解析交班时不带 exclude，
+      // 否则一次临时重试就会把值班账号踢掉。
+      const holderId = shiftActive ? this.#resolveShift('raccoon', base, now, throttling, model) : null
       for (const account of base) {
+        if (exclude.has(account.id)) continue
+        if (shiftActive && account.id !== holderId) continue
         const restrictedCount = Number(account.restrictedCount ?? 0)
         const restrictedUntil = Number(account.restrictedUntil ?? 0)
         // 账号级风控受限期间不参选（到期自动恢复）
@@ -872,9 +1023,31 @@ export class Pool {
       ? enabled.filter(account => channels.includes(String(account.provider ?? 'buddy')))
       : enabled
     if (scope.length === 0) return { reason: 'no_account', resetAt: null, count: 0, provider: null }
+    // 027：raccoon 时段独占轮值开启时，只有值班账号（或其应交接到的下一个可用账号）
+    // 代表整个渠道的可用性；其它排队账号不能算「可用」，否则节流中的值班账号会被误报为 502。
+    let effective = scope
+    const shiftEnabled = this.#shiftActive(settings)
+    if (shiftEnabled) {
+      const raccoonScope = scope.filter(account => String(account.provider ?? 'buddy') === 'raccoon')
+      if (raccoonScope.length > 0) {
+        await this.#ensureShiftLoaded('raccoon')
+        const others = scope.filter(account => String(account.provider ?? 'buddy') !== 'raccoon')
+        const shift = this.#effectiveShift(raccoonScope, now, settings, model)
+        if (shift === null) {
+          effective = others
+        } else {
+          const holder = raccoonScope.find(account => account.id === shift.holderId) ?? raccoonScope[0]
+          effective = [...others, holder]
+        }
+        if (effective.length === 0) {
+          // 全部 raccoon 账号都不可用：走下面的原因归并，范围用原 scope 以给出准确 resetAt。
+          effective = scope
+        }
+      }
+    }
     const resets = []
     let allUnavailable = true
-    for (const account of scope) {
+    for (const account of effective) {
       const provider = String(account.provider ?? 'buddy')
       const tripped = this.#trippedEntry(provider, now)
       if (tripped !== null) { if (tripped.until > 0) resets.push(tripped.until); continue }
@@ -896,13 +1069,13 @@ export class Pool {
     }
     if (!allUnavailable) return null
     // 原因优先级：渠道熔断 > 风控受限 > 模型限流 > 节流 > 重新登录冷却
-    const trippedProvider = [...new Set(scope.map(a => String(a.provider ?? 'buddy')))]
+    const trippedProvider = [...new Set(effective.map(a => String(a.provider ?? 'buddy')))]
       .find(id => this.#trippedEntry(id, now) !== null)
-    const restrictedAccount = scope.find(a => Number(a.restrictedUntil ?? 0) > now)
-    const limitedAccount = scope.find(a => Number(a.limits?.[model] ?? 0) > now)
-    const throttledAccount = scope.find(a => String(a.provider ?? 'buddy') === 'raccoon'
+    const restrictedAccount = effective.find(a => Number(a.restrictedUntil ?? 0) > now)
+    const limitedAccount = effective.find(a => Number(a.limits?.[model] ?? 0) > now)
+    const throttledAccount = effective.find(a => String(a.provider ?? 'buddy') === 'raccoon'
       && this.#throttledAt(a.id, now, settings) !== null)
-    const reloginAccount = scope.find(a => this.#inReloginCooldown(a, now) || a.needsRelogin === true)
+    const reloginAccount = effective.find(a => this.#inReloginCooldown(a, now) || a.needsRelogin === true)
     let reason = 'relogin_cooldown'
     let provider = String(reloginAccount?.provider ?? '') || null
     if (throttledAccount !== undefined) { reason = 'throttled'; provider = String(throttledAccount.provider ?? 'raccoon') }
@@ -1034,10 +1207,18 @@ export class Pool {
   async reportRestricted(accountId, { errorCode = 200109, reason = '', now = Date.now() } = {}) {
     const code = Number(errorCode) === 200108 ? 200108 : 200109
     const baseMs = RESTRICTED_BASE_MS[code]
+    const settings = await this.#raccoonSettings()
+    // 027：raccoon 账号的恢复时间加确定性错峰偏移（0–30 分钟），避免同秒解禁同时半开探测。
+    // 仅当配置显式启用轮值时生效；未提供该配置的旧测试保持精确时长断言。
+    let offsetMs = 0
     let result = null
     await this.#store.mutate(state => {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
+      const isRaccoon = String(target.provider ?? 'buddy') === 'raccoon'
+      // 错峰属于 R3，独立于轮值开关（raccoonShiftMs=0 也生效）；未提供配置字段的旧池不加偏移。
+      const applyOffset = isRaccoon && settings.shiftConfigured === true
+      offsetMs = applyOffset ? this.#restrictedOffset(accountId) : 0
       const currentUntil = Number(target.restrictedUntil ?? 0)
       target.restrictedErrorCode = code
       target.restrictedReason = String(reason ?? '')
@@ -1049,7 +1230,7 @@ export class Pool {
       const multiplier = 2 ** (count - 1)
       const duration = Math.min(baseMs * multiplier, RESTRICTED_MAX_MS)
       target.restrictedCount = count
-      target.restrictedUntil = now + duration
+      target.restrictedUntil = now + duration + offsetMs
       target.restrictedAt = now
       result = { restrictedUntil: target.restrictedUntil, restrictedCount: count }
       return state

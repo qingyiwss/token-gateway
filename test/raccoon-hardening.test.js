@@ -150,7 +150,7 @@ test('024 R1：全部账号风控受限 → 429 reason=account_restricted，rese
     const firstAfter = listRecent(ctx.usageDb, { limit: 2 })[0]
     assert.equal(firstAfter.status, 429)
     assert.equal(firstAfter.provider, 'raccoon')
-    assert.equal(firstAfter.account, '号1')
+    assert.equal(firstAfter.account, '号0', '027 R2：首个受限即停，不换号')
     const resetMs = Date.parse(body.error.reset_at)
     assert.ok(resetMs > before, 'reset_at 在未来')
   } finally { await ctx.close() }
@@ -352,13 +352,13 @@ test('P0：网关不再向渠道传每请求随机 UUID 的 llmContext（会话�
 
 // ── R5：配置默认值 ─────────────────────────────────────────────
 
-test('024 R5：config 默认 raccoonMinIntervalMs=10000 / raccoonHourlyLimit=40 / raccoonRampUpMs=1800000，0 可关闭', async () => {
+test('024 R5 / 028：config 默认 raccoonMinIntervalMs=1000 / raccoonHourlyLimit=0（关闭）/ raccoonRampUpMs=1800000，0 可关闭', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-024c-'))
   try {
     const cfg = new Config(path.join(dir, 'config.json'))
     const s = await cfg.load()
-    assert.equal(s.raccoonMinIntervalMs, 10_000)
-    assert.equal(s.raccoonHourlyLimit, 40)
+    assert.equal(s.raccoonMinIntervalMs, 1_000)
+    assert.equal(s.raccoonHourlyLimit, 0)
     assert.equal(s.raccoonRampUpMs, 1_800_000)
     await cfg.patch({ raccoonMinIntervalMs: 0, raccoonHourlyLimit: 0, raccoonRampUpMs: 0 })
     const off = await new Config(path.join(dir, 'config.json')).load()

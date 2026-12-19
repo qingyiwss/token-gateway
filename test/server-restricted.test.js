@@ -57,7 +57,7 @@ function fakeProvider(id, handler) {
   }
 }
 
-async function setup({ accounts = 2, providerChat, combos = null } = {}) {
+async function setup({ accounts = 2, providerChat, combos = null, extraSettings = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-restricted-'))
   const store = new Store(path.join(dir, 'accounts.json'))
   const entries = []
@@ -70,17 +70,19 @@ async function setup({ accounts = 2, providerChat, combos = null } = {}) {
   }
   await store.mutate(state => ({ ...state, accounts: entries }))
   const channelStore = new ChannelStore(dir)
-  const pool = new Pool({ store, channelStore })
+  const settings = {
+    port: 0, host: '127.0.0.1', adminKey: 'test-admin-key',
+    modelsTtlMs: 300000, upstreamTimeoutMs: 5000, maxRetries: 2, wecomWebhookUrl: '',
+    raccoonShiftMs: 12 * 3600_000, raccoonRestrictedPauseMs: 30 * 60_000,
+    ...extraSettings,
+  }
+  const config = { load: async () => settings }
+  const pool = new Pool({ store, channelStore, config })
   await pool.refreshTripped()
   const usageDb = openUsageDb(path.join(dir, 'usage.db'))
   const { key } = createTenant(usageDb, { id: 't015', name: 't015' })
   const comboFile = path.join(dir, 'combos.json')
   if (combos !== null) fs.writeFileSync(comboFile, JSON.stringify({ combos, version: 1 }))
-  const settings = {
-    port: 0, host: '127.0.0.1', adminKey: 'test-admin-key',
-    modelsTtlMs: 300000, upstreamTimeoutMs: 5000, maxRetries: 2, wecomWebhookUrl: '',
-  }
-  const config = { load: async () => settings }
   const calls = []
   __clearProviders()
   registerProvider(fakeProvider('raccoon', async (credential, body, opts) => {
@@ -105,48 +107,80 @@ async function setup({ accounts = 2, providerChat, combos = null } = {}) {
   return { base, store, pool, channelStore, usageDb, key, settings, calls, close, entries }
 }
 
-test('015 直连：200109 只冷却当前账号并换号成功，不传随机 llmContext，渠道不熔断', async () => {
+test('027 R2 直连：首个 200109 即暂停 raccoon 渠道 30 分钟，本次不换号，返回 429 + reset_at', async () => {
   const ctx = await setup({ accounts: 2, providerChat: async (credential, body, opts, n) => {
     if (n === 1) throw restrictedError(200109)
     return sseResponse(body.model, 'ok')
   } })
+  try {
+    const before = Date.now()
+    const response = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(response.status, 429)
+    const body = await response.json()
+    assert.equal(body.error.code, 'rate_limited')
+    assert.equal(body.error.reason, 'account_restricted')
+    assert.ok(body.error.reset_at, '429 带 reset_at')
+    assert.equal(ctx.calls.length, 1, '首个受限即停，本次请求不换号')
+    const failed = ctx.entries.find(e => e.credential.access_token === ctx.calls[0].credential.access_token)
+    const state = await ctx.store.read()
+    const failedAccount = state.accounts.find(a => a.id === failed.id)
+    const now = Date.now()
+    assert.ok(failedAccount.restrictedUntil > now + 2.9 * 3600_000, '200109 基础冷却 3 小时')
+    // 027 R3：另加 0–30 分钟确定性错峰偏移（同账号可复现）
+    assert.ok(failedAccount.restrictedUntil <= now + 3.5 * 3600_000 + 1000, '含错峰不超过 3.5 小时')
+    assert.equal(failedAccount.restrictedErrorCode, 200109)
+    assert.equal(failedAccount.restrictedCount, 1)
+    const otherAccount = state.accounts.find(a => a.id !== failed.id)
+    assert.equal(otherAccount.restrictedUntil, 0, '另一个账号未被尝试、不受影响')
+
+    const channels = await ctx.channelStore.list()
+    assert.equal(channels.length, 1, '首个受限即暂停整条 raccoon 渠道')
+    const hit = channels.find(c => c.id === 'raccoon')
+    assert.equal(hit.disabled, true)
+    assert.ok(hit.until > before + 29 * 60_000, '暂停约 30 分钟')
+    assert.ok(hit.until < before + 31 * 60_000)
+    assert.equal(hit.errorCode, 200109)
+
+    // 暂停期间不再打上游
+    const second = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(second.status, 429)
+    assert.equal((await second.json()).error.reason, 'channel_tripped')
+    assert.equal(ctx.calls.length, 1, '暂停期间不换号、不打上游')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('027 R2 直连：raccoonRestrictedPauseMs=0 可关闭自动暂停，仍不换号并返回 429', async () => {
+  const ctx = await setup({ accounts: 2, extraSettings: { raccoonRestrictedPauseMs: 0 }, providerChat: async () => { throw restrictedError(200109) } })
   try {
     const response = await fetch(`${ctx.base}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'sn-test', messages: [{ role: 'user', content: 'hi' }] }),
     })
-    assert.equal(response.status, 200)
+    assert.equal(response.status, 429)
     const body = await response.json()
-    assert.equal(body.choices[0].message.content, 'ok')
-    assert.equal(ctx.calls.length, 2, '失败的号换另一个号重试')
-    // P0：网关不再传每请求随机 UUID；会话头由 raccoonChat 从账号 + 首条用户消息派生。
-    for (const call of ctx.calls) {
-      assert.equal(call.opts.llmContext, undefined)
-    }
-    assert.notEqual(ctx.calls[0].credential.access_token, ctx.calls[1].credential.access_token)
-
-    const failed = ctx.entries.find(e => e.credential.access_token === ctx.calls[0].credential.access_token)
-    const succeeded = ctx.entries.find(e => e.credential.access_token === ctx.calls[1].credential.access_token)
-    const state = await ctx.store.read()
-    const failedAccount = state.accounts.find(a => a.id === failed.id)
-    const succeededAccount = state.accounts.find(a => a.id === succeeded.id)
-    const now = Date.now()
-    assert.ok(failedAccount.restrictedUntil > now + 2.9 * 3600_000, '200109 基础冷却 3 小时')
-    assert.ok(failedAccount.restrictedUntil < now + 3.1 * 3600_000)
-    assert.equal(failedAccount.restrictedErrorCode, 200109)
-    assert.equal(failedAccount.restrictedCount, 1)
-    assert.equal(succeededAccount.restrictedUntil, 0, '成功账号不受影响')
-    assert.equal(succeededAccount.restrictedCount, 0)
-
+    assert.equal(body.error.reason, 'account_restricted')
+    assert.equal(ctx.calls.length, 1, '不换号')
     const channels = await ctx.channelStore.list()
-    assert.equal(channels.length, 0, '只有单个账号受限，不熔断/不暂停渠道')
+    assert.equal(channels.length, 0, '关闭暂停时不写渠道暂停')
+    const state = await ctx.store.read()
+    assert.ok(state.accounts.some(a => a.restrictedCount === 1), '账号仍进入受限冷却')
   } finally {
     await ctx.close()
   }
 })
 
-test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小时（until 非永久）并返回 429', async () => {
+test('015 直连：全渠道账号都在窗口内受限 → 自动暂停并返回 429', async () => {
   const ctx = await setup({ accounts: 2, providerChat: async () => { throw restrictedError(200109) } })
   try {
     const before = Date.now()
@@ -161,15 +195,13 @@ test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小�
     assert.ok(body.error.reset_at, '429 带 reset_at')
 
     const state = await ctx.store.read()
-    for (const account of state.accounts) {
-      assert.ok(account.restrictedUntil > Date.now(), '两个账号都应进入受限冷却')
-    }
+    assert.equal(state.accounts.filter(a => a.restrictedUntil > Date.now()).length, 1, '027 R2：只触及值班账号，不换号')
     const channelState = await ctx.channelStore.read()
     const hit = channelState.channels['raccoon']
-    assert.ok(hit, '整渠道全部账号受限后应写入自动暂停')
+    assert.ok(hit, '首个受限即写入自动暂停')
     assert.equal(hit.disabled, true)
-    assert.ok(hit.until > before + 3500_000, '暂停约 1 小时')
-    assert.ok(hit.until < before + 3700_000)
+    assert.ok(hit.until > before + 29 * 60_000, '暂停约 30 分钟')
+    assert.ok(hit.until < before + 31 * 60_000)
     assert.equal(hit.errorCode, 200109)
 
     const channelsRes = await fetch(`${ctx.base}/admin/api/channels`, {
@@ -186,7 +218,7 @@ test('015 直连：全渠道账号都在窗口内受限 → 自动暂停 1 小�
   }
 })
 
-test('015 combo：受限错误同样只冷却账号并换号重试，不传随机 llmContext', async () => {
+test('027 R2 combo：首个受限即暂停渠道且本次不换号，返回 429', async () => {
   const ctx = await setup({
     accounts: 2,
     combos: [{
@@ -204,15 +236,11 @@ test('015 combo：受限错误同样只冷却账号并换号重试，不传随�
       headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'combo/c1', messages: [{ role: 'user', content: 'hi' }] }),
     })
-    assert.equal(response.status, 200)
-    const body = await response.json()
-    assert.equal(body.choices[0].message.content, 'combo-ok')
-    assert.equal(ctx.calls.length, 2)
-    for (const call of ctx.calls) {
-      assert.equal(call.opts.llmContext, undefined)
-    }
+    assert.equal(response.status, 429)
+    assert.equal(ctx.calls.length, 1, 'combo 路径也不换号')
     const channels = await ctx.channelStore.list()
-    assert.equal(channels.length, 0, '未全池受限，不暂停渠道')
+    assert.equal(channels.length, 1, '首个受限即暂停渠道')
+    assert.equal(channels[0].id, 'raccoon')
   } finally {
     await ctx.close()
   }
@@ -221,4 +249,33 @@ test('015 combo：受限错误同样只冷却账号并换号重试，不传随�
 test('015 breaker：200108/200109 是账号级受限码，不直接触发渠道永久熔断', () => {
   assert.equal(ACCOUNT_RESTRICTED_CODES.has(200108), true)
   assert.equal(ACCOUNT_RESTRICTED_CODES.has(200109), true)
+})
+
+test('027 R2 combo 多成员：raccoon 首个受限即整个请求停止，不再尝试后续成员', async () => {
+  const ctx = await setup({
+    accounts: 2,
+    extraSettings: { raccoonRestrictedPauseMs: 0 },
+    combos: [{
+      name: 'c2', description: '组合', enabled: true,
+      members: [
+        { provider: 'raccoon', model: 'sn-a', weight: 1, fallbackOnly: false, enabled: true },
+        { provider: 'raccoon', model: 'sn-b', weight: 1, fallbackOnly: false, enabled: true },
+      ],
+    }],
+    providerChat: async (credential, body, opts, n) => {
+      if (n === 1) throw restrictedError(200109)
+      return sseResponse(body.model, 'combo-ok')
+    },
+  })
+  try {
+    const response = await fetch(`${ctx.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'combo/c2', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(response.status, 429)
+    assert.equal(ctx.calls.length, 1, '首个受限后不再尝试任何成员/账号')
+  } finally {
+    await ctx.close()
+  }
 })
