@@ -227,6 +227,16 @@ const QR_POLL_PATH = '/api/iam/v1/auth/mp/qrcode/login'
 /** 二维码里 appname 参数的固定值（实测值，与插件写的不同）。 */
 const QR_APP_NAME = '商汤小浣熊'
 
+/** 登录（无鉴权）请求的客户端 UA：早期实测的桌面客户端抓包值，与 LLM 的 Box-Agent 身份不同。 */
+const LOGIN_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36'
+/**
+ * UA 的线上形态。fetch 的 HTTP 头按规范只能是 ByteString（每字符 0-255），
+ * 真实 UA 含中文「商汤小浣熊」——必须按 UTF-8 编成字节再按 latin1 读回，
+ * 否则 fetch 直接抛 `Cannot convert argument to a ByteString because the
+ * character at index 81 has a value of 21830 which is greater than 255.`
+ */
+const LOGIN_USER_AGENT_WIRE = Buffer.from(LOGIN_USER_AGENT, 'utf8').toString('latin1')
+
 const REQUEST_TIMEOUT_MS = 60_000
 
 /** AES 加密手机号用的密钥。当前流程用不到，为将来短信路径预留。 */
@@ -316,7 +326,7 @@ function anonHeaders() {
     'X-Client-Version': '1.3.0',
     'X-Client-Page': 'local-agent',
     Origin: 'raccoon-desktop://shell',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36',
+    'User-Agent': LOGIN_USER_AGENT_WIRE,
   }
 }
 
