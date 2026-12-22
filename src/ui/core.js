@@ -62,7 +62,7 @@ function paintNavCounts() {
 
 const state = {
   adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [],
-  pollTimer: null, billsTimer: null, serviceEnabled: true, flowWall: null,
+  pollTimer: null, billsTimer: null, billsRetries: 0, serviceEnabled: true, flowWall: null,
   flow: {
     summary: null, groupsByModel: [],
     cursor: 0, latestId: 0, status: 'online', successStreak: 0,
@@ -156,6 +156,8 @@ function refreshAccountsAndModels() {
 /** 显式退出：清除本地凭证并停止所有轮询，避免退出后仍读到受保护数据。 */
 function leave() {
   stopFlowPolling()
+  if (state.billsTimer) { clearTimeout(state.billsTimer); state.billsTimer = null }
+  state.billsRetries = 0
   document.body.classList.remove('view-flow')
   state.adminKey = ''
   localStorage.removeItem('cbg.adminKey')

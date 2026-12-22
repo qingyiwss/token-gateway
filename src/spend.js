@@ -12,6 +12,8 @@ import { billItems } from './claim/raccoon.js'
  */
 export function todaySpendFromBills(body, day, now = Date.now()) {
   const startMs = Date.parse(`${day}T00:00:00+08:00`)
+  // 非法/空的日键不能落进区间判断：NaN 比较恒 false 会把全部历史负分都算成今日消耗。
+  if (!Number.isFinite(startMs)) return 0
   const endMs = startMs + 24 * 3600 * 1000
   let spend = 0
   for (const item of billItems(body)) {

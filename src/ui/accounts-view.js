@@ -16,15 +16,25 @@ async function loadAccounts() {
     throw error
   }
   state.accounts = payload.accounts || []
+  state.shiftReason = payload.shiftReason || null
   renderAccounts()
   renderKpi()
   paintNavCounts()
-  if (payload.billsPending === true) scheduleBillsRecheck()
+  if (payload.billsPending === true) {
+    scheduleBillsRecheck()
+  } else {
+    state.billsRetries = 0
+  }
 }
 
-/** 服务端账单还在查：几秒后重拉一次（同一时刻只排一次）。 */
+/** 账单在后台查完前的重拉上限：超过就不再自动拉，避免上游异常时每 5 秒无限打账单接口。 */
+const BILLS_RECHECK_MAX = 5
+
+/** 服务端账单还在查：几秒后重拉一次（同一时刻只排一次，且有次数上限）。 */
 function scheduleBillsRecheck() {
   if (state.billsTimer) return
+  if ((state.billsRetries || 0) >= BILLS_RECHECK_MAX) return
+  state.billsRetries = (state.billsRetries || 0) + 1
   state.billsTimer = setTimeout(() => {
     state.billsTimer = null
     if (!state.adminKey) return
@@ -52,6 +62,23 @@ function fmtDuration(ms) {
   const mins = Math.floor((abs % 3600000) / 60000)
   const text = days > 0 ? days + '天' + hours + '小时' : hours > 0 ? hours + '小时' + mins + '分' : mins + '分钟'
   return ms < 0 ? '已过期 ' + text : text + '后'
+}
+
+/** 030：把服务端给的交班原因翻成人话——管理台要能回答「为什么换号了」。 */
+const SHIFT_REASON_LABELS = {
+  quota: '额度烧完',
+  rate_limited: '频率限制',
+  restricted: '风控受限',
+  unavailable: '账号不可用',
+  reorder: '重新排序',
+  initial: '首次选定',
+}
+
+function fmtShiftReason(entry) {
+  if (entry === null || typeof entry !== 'object' || !entry.reason) return ''
+  const label = SHIFT_REASON_LABELS[entry.reason] || entry.reason
+  const at = entry.at ? new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false }) : ''
+  return `${label}${at ? ` · ${at}` : ''}`
 }
 
 /** 余额低于这个数时标红——快用完了，该充或该换号。 */
@@ -149,6 +176,7 @@ function renderAccounts() {
       <span class="tag">${list.length} 个账号</span>
       ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
       ${shiftHolder ? `<span class="tag ok">值班：${escapeHtml(shiftHolder.nickname)}${shift.until ? ` · 至 ${escapeHtml(new Date(shift.until).toLocaleString('zh-CN', { hour12: false }))}` : ''}</span>` : ''}
+      ${channelId === 'raccoon' && fmtShiftReason(state.shiftReason) ? `<span class="tag" title="030：额度驱动的交班原因">上次换号：${escapeHtml(fmtShiftReason(state.shiftReason))}</span>` : ''}
       <span class="spacer"></span>
       ${tripped
         ? `<button data-clear-channel="${escapeHtml(channelId)}">解除熔断</button>`
@@ -202,6 +230,13 @@ function accountRow(account) {
 
   if (account.shift === 'holder') tags.push('<span class="tag ok">值班中</span>')
   else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
+
+  // 030：台账摘要——「这批积分什么时候作废」是选号的第一排序键，得让用户看得见。
+  if (account.ledger && account.ledger.nextExpireAt) {
+    const at = new Date(account.ledger.nextExpireAt).toLocaleString('zh-CN', { hour12: false })
+    const detail = `在期 ${account.ledger.expiringPoints ?? 0} 分 / ${account.ledger.lots ?? 0} 个批次`
+    tags.push(`<span class="tag warn" title="${escapeHtml(detail)}">最早 ${escapeHtml(at)} 到期</span>`)
+  }
 
   const limits = (account.activeLimits || [])
     .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)

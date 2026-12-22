@@ -72,7 +72,7 @@ test('027 R1：并发选号全部落到同一值班账号（占位同步，不�
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('027 R1：值班到期后交班给下一个账号（不再由刚到期者值班）', async () => {
+test('027 R1 + 030 R5：值班到期后重评；原值班号仍最优则续任', async () => {
   const dir = makeDir()
   try {
     const { pool, shiftStore, entries } = await makePool(dir, { settings: SHIFT_ON })
@@ -80,7 +80,8 @@ test('027 R1：值班到期后交班给下一个账号（不再由刚到期者�
     await shiftStore.write('raccoon', { holderId: entries[0].id, since: 1, until: Date.now() - 1000, lastHolderId: entries[1].id })
     const picked = await pool.pick('sn-test', new Set(), 'raccoon')
     assert.ok(picked !== null)
-    assert.notEqual(picked.account.id, entries[0].id, '到期后不再由刚到期者值班')
+    // 030：去掉「排除上一任」硬约束。三个号条件相同 → 排序首位仍是 号0，续任。
+    assert.equal(picked.account.id, entries[0].id, '到期后重评，原值班号仍最优则续任')
     pool.release(picked.account.id)
     const holder = await pool.shiftHolder('raccoon')
     assert.equal(holder.holderId, picked.account.id)

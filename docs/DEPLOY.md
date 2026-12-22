@@ -267,14 +267,16 @@ journalctl -u token-gateway -f
 
 ### 备份
 
-只需要两个文件：
+只需要这三个文件：
 
 ```bash
 cp data/accounts.json     ~/cbg-accounts-$(date +%F).json
 cp data/config.json       ~/cbg-config-$(date +%F).json    # 密钥
+cp data/raccoon-ledger.json ~/cbg-ledger-$(date +%F).json  # 商汤批次台账（可丢，下次采集重建）
 ```
 
-`gateway.log` 不必备份。
+`gateway.log` 不必备份；`data/raccoon-ledger-job.json` 只是定时任务的上次/下次时间，丢了会重排一次。
+台账丢了不影响选号正确性，只是排序退化成「按余额分档」。
 
 ---
 

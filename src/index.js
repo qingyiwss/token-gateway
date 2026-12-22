@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url'
 import { Config } from './config.js'
 import { Store } from './store.js'
 import { ShiftStore } from './shift.js'
+import { RaccoonLedgerStore, grantLotsFromBills } from './raccoon-ledger.js'
+import { createBillingContext } from './billing.js'
 import { Pool } from './pool.js'
 import { createServer } from './server.js'
 import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
@@ -103,7 +105,13 @@ async function main() {
   const channelStore = new ChannelStore(dataDir)
   // 027：raccoon 时段独占轮值状态（重启不丢）。
   const shiftStore = new ShiftStore(dataDir)
-  const pool = new Pool({ store, channelStore, log, config, shiftStore })
+  // 030：每日积分批次台账 + 「今日已用」同步读（选号路径不能 await）。
+  const ledger = new RaccoonLedgerStore(dataDir)
+  const billing = createBillingContext()
+  const pool = new Pool({
+    store, channelStore, log, config, shiftStore, ledger,
+    spend: (account, now) => billing.todaySpendOf(account, now),
+  })
 
   // 注册渠道适配器。顺序无关，按 id 查找。
   //
@@ -192,13 +200,82 @@ async function main() {
     },
   })
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, scheduler, log })
+  // 030：每日积分批次台账。与 09:00 签到是两个独立任务（种子文件分开，日志分开看），
+  // 默认北京时间 08:00 采一次：早点跑完，白天的选号就能按「谁先作废」排。
+  const ledgerScheduler = new CheckinScheduler({
+    file: path.join(dataDir, 'raccoon-ledger-job.json'),
+    log,
+    run: async () => {
+      const state = await store.read()
+      const results = []
+      for (const account of state.accounts) {
+        if (account.enabled === false) continue
+        if (String(account.provider ?? 'buddy') !== 'raccoon') continue
+        try {
+          const body = await billing.raccoonBillsBody(account)
+          const outcome = await ledger.record(account.id, grantLotsFromBills(body, Date.now()))
+          results.push({ id: account.id, nickname: account.nickname, provider: 'raccoon', kind: 'ok', ...outcome })
+        } catch (error) {
+          results.push({
+            id: account.id,
+            nickname: account.nickname,
+            provider: 'raccoon',
+            kind: 'failed',
+            message: String(error?.message ?? error).slice(0, 150),
+          })
+        }
+        // 与签到同一条风控纪律：账号之间留间隔。
+        await new Promise(resolve => setTimeout(resolve, 800))
+      }
+      if (results.length > 0) {
+        const added = results.reduce((sum, row) => sum + (Number(row.added) || 0), 0)
+        log(`[ledger] 台账采集完成：${results.length} 个账号，新增 ${added} 个批次`)
+      }
+      return results
+    },
+  })
+  if (settings.raccoonLedgerEnabled !== false) {
+    await ledgerScheduler.configure({
+      enabled: true,
+      hour: Number(settings.raccoonLedgerHour ?? 8),
+      minute: Number(settings.raccoonLedgerMinute ?? 0),
+    })
+  } else {
+    await ledgerScheduler.configure({ enabled: false })
+  }
+
+  /**
+   * 030：错过了今天的 08:00 就补跑一次。
+   *
+   * `CheckinScheduler.start()` 只挂「下一次」定时器，不会回补今天已经过去的那个点；
+   * 网关白天重启（部署、改配置）时当天台账就是空的，排序会退化成按余额。
+   */
+  const catchUpLedger = async () => {
+    if (settings.raccoonLedgerEnabled === false) return
+    const state = await ledgerScheduler.read()
+    if (state.schedule?.enabled !== true) return
+    const now = Date.now()
+    // 北京时间当天 08:00（配置可改）对应的 UTC 毫秒。
+    const day = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10)
+    const hh = String(Number(state.schedule.hour ?? 8)).padStart(2, '0')
+    const mm = String(Number(state.schedule.minute ?? 0)).padStart(2, '0')
+    const instant = Date.parse(`${day}T${hh}:${mm}:00+08:00`)
+    if (!Number.isFinite(instant) || now < instant) return
+    if (Number(state.lastRunAt ?? 0) >= instant) return
+    log('[ledger] 今天这个点还没采过，启动后补跑一次')
+    await ledgerScheduler.runNow('catch-up')
+  }
+
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, scheduler, billing, log })
   primeKeys(settings)
   const address = await listen()
 
   // 启动后立刻预热余额缓存，让首次选号就能用上「优先烧快过期积分」的判据。
   // 失败不影响启动——余额只是辅助判据。
   void scheduler.start().catch(error => log(`[scheduler] 启动失败：${error?.message ?? error}`))
+  void ledgerScheduler.start()
+    .then(catchUpLedger)
+    .catch(error => log(`[ledger] 定时任务启动失败：${error?.message ?? error}`))
   void pool.refreshTripped().catch(error => log(`[breaker] 刷新熔断状态失败：${error?.message ?? error}`))
   void pool.warmBalances().catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
 
@@ -217,6 +294,14 @@ async function main() {
       // 顺带刷新余额缓存（60 秒 TTL，10 分钟一次足够）
       await pool.refreshTripped().catch(() => null)
       await pool.warmBalances().catch(() => null)
+      // 030：商汤今日消耗只能在这里刷新——选号路径只读缓存（每轮 pick 打账单会被风控）。
+      if (Number(settings.raccoonDailyQuota ?? 0) > 0) {
+        const raccoon = (await store.read()).accounts.filter(account =>
+          String(account.provider ?? '') === 'raccoon' && account.enabled !== false)
+        for (const account of raccoon) {
+          await billing.warmTodaySpend(account).catch(() => null)
+        }
+      }
 
       const due = await pool.mostExpiring()
       if (due === null) return

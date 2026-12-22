@@ -60,8 +60,16 @@ export async function accounts(ctx, req, res) {
         activePackageCount: balance.activePackageCount,
         fetchedAt: balance.fetchedAt,
       },
+      // 030：商汤账号附上台账摘要（最近到期 / 在期积分 / 批次数），前端据此解释交班。
+      ledger: account.provider === 'raccoon' ? pool.ledgerSummary(account.id) : null,
     }
   })
-  json(res, 200, { accounts: enriched, today: today.day, billsPending: settled.some(value => value === PENDING) })
+  json(res, 200, {
+    accounts: enriched,
+    today: today.day,
+    billsPending: settled.some(value => value === PENDING),
+    // 030：渠道级「最近一次为什么换号」（quota / restricted / unavailable / expire / initial）。
+    shiftReason: pool.shiftReason('raccoon'),
+  })
   return
 }

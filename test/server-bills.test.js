@@ -24,3 +24,17 @@ test('商汤账单响应没有条目时今日消耗为 0', () => {
   assert.equal(todaySpendFromBills({ code: 0, data: { items: [] } }, '2026-12-11'), 0)
   assert.equal(todaySpendFromBills(null, '2026-12-11'), 0)
 })
+
+test('商汤账单：空日键或非法日键不能把全部历史负分算成今日消耗', () => {
+  const body = {
+    code: 0,
+    data: {
+      items: [
+        { points: -14, created_at: '2026-12-11T13:41:07+08:00', biz_type: 'desktop' },
+        { points: -2, created_at: '2026-12-10T13:41:07+08:00', biz_type: 'desktop' },
+      ],
+    },
+  }
+  assert.equal(todaySpendFromBills(body, ''), 0)
+  assert.equal(todaySpendFromBills(body, 'not-a-day'), 0)
+})

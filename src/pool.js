@@ -48,7 +48,7 @@ const RESTRICTED_MAX_MS = 24 * 3600 * 1000
 const RESTRICTED_BURST_WINDOW_MS = 10 * 60 * 1000
 
 /** raccoon 并发节流默认值（018）：配置缺失时兜底。 */
-const DEFAULT_RACCOON_MAX_CONCURRENCY = 2
+const DEFAULT_RACCOON_MAX_CONCURRENCY = 3
 const DEFAULT_RACCOON_QUEUE_TIMEOUT_MS = 30_000
 
 /** 024：每账号节流默认值（仅 raccoon）。最小间隔、每小时上限、风控恢复后的降速期；0 = 关闭。 */
@@ -59,6 +59,10 @@ const DEFAULT_RACCOON_RAMP_UP_MS = 30 * 60 * 1000
 /** 027：时段独占轮值默认值（12 小时换班）与受限恢复错峰上限（30 分钟）。 */
 const DEFAULT_RACCOON_SHIFT_MS = 12 * 3600 * 1000
 const DEFAULT_RACCOON_RESTRICTED_OFFSET_MS = 30 * 60 * 1000
+/** 030：每号每日积分额度，默认 300 与商汤每日发放量一致（0 = 关闭额度交班）。 */
+const DEFAULT_RACCOON_DAILY_QUOTA = 300
+/** 030：402 上报的有效期——这段时间内的交班原因优先判「额度烧完」，不被缓存里的旧账单覆盖。 */
+const QUOTA_REPORT_MEMORY_MS = 5 * 60 * 1000
 /** 每小时上限的滑动窗口长度。 */
 const HOURLY_WINDOW_MS = 60 * 60 * 1000
 
@@ -228,12 +232,14 @@ export class Pool {
   #recentPicks = new Map()
   #rampUntil = new Map()
 
-  constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null }) {
+  constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null, ledger = null, spend = null }) {
     this.#store = store
     this.#channelStore = channelStore
     this.#log = log
     this.#config = config
     this.#shiftStore = shiftStore
+    this.#ledger = ledger
+    this.#spendOf = spend
   }
 
   /** 渠道熔断状态。为 null 时不做熔断过滤（测试/降级场景）。 */
@@ -244,6 +250,17 @@ export class Pool {
 
   /** 027：轮值内存副本（无 shiftStore 时的兜底）。 */
   #shiftMem = new Map()
+
+  /** 030：每日积分批次台账（同步读；为 null 时排序退回 tier）。 */
+  #ledger = null
+
+  /** 030：同步读「某账号今日已用积分」的注入函数（billing.todaySpendOf）；为 null 时不按额度交班。 */
+  #spendOf = null
+
+  /** 030：最近一次交班原因（给管理台解释「为什么换号」）。 */
+  #shiftReasons = new Map()
+  /** 030：最近一次 402（额度耗尽）上报的账号与时刻——交班原因重算时优先采信它。 */
+  #quotaReported = new Map()
 
   /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
   #balances = new Map()
@@ -505,6 +522,9 @@ export class Pool {
       hourlyLimit: nonNegative(Number(loaded?.raccoonHourlyLimit), DEFAULT_RACCOON_HOURLY_LIMIT),
       rampUpMs: nonNegative(Number(loaded?.raccoonRampUpMs), DEFAULT_RACCOON_RAMP_UP_MS),
       shiftMs: nonNegative(Number(loaded?.raccoonShiftMs), DEFAULT_RACCOON_SHIFT_MS),
+      // 030：每号每日额度（积分），默认 300 与商汤每日发放量一致。
+      // 显式配 0 = 关闭额度交班（只按台账到期排序）。
+      dailyQuota: nonNegative(Number(loaded?.raccoonDailyQuota), DEFAULT_RACCOON_DAILY_QUOTA),
       // 只有配置里显式给出轮值项才启用 027 的轮值与恢复错峰；
       // 未提供配置字段的嵌入式/测试池保持旧行为（按请求轮换、无偏移）。
       shiftConfigured: loaded?.raccoonShiftMs !== undefined,
@@ -564,8 +584,37 @@ export class Pool {
     return true
   }
 
+  /** 030：台账里该账号最近一批的到期时刻（无台账 → null）。 */
+  #ledgerNextExpire(accountId, now) {
+    if (this.#ledger === null) return null
+    try {
+      return this.#ledger.read(accountId, now).nextExpireAt ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** 030：该账号今日已用积分（未知 → null）。选号路径禁止 await，只能读缓存。 */
+  #todaySpend(account, now) {
+    if (this.#spendOf === null) return null
+    try {
+      const value = this.#spendOf(account, now)
+      return Number.isFinite(value) ? value : null
+    } catch {
+      return null
+    }
+  }
+
+  /** 030：今日额度是否烧完。未配置额度、或消耗未知，都不算烧完。 */
+  #quotaExhausted(account, now, settings) {
+    const quota = Number(settings?.dailyQuota ?? 0)
+    if (!(quota > 0)) return false
+    const spend = this.#todaySpend(account, now)
+    return spend !== null && spend >= quota
+  }
+
   /** 027：选出值班账号（只读，不写盘）：未到期且可用则续任，否则交班给下一个可用账号。 */
-  #nextShiftHolder(providerId, usable, now) {
+  #nextShiftHolder(providerId, usable, now, settings) {
     const entry = this.#shiftMem.get(providerId) ?? null
     const isUsable = id => usable.some(account => account.id === id)
     if (entry !== null && entry.holderId && entry.until > now && isUsable(entry.holderId)) {
@@ -573,12 +622,23 @@ export class Pool {
     }
     const previous = entry?.holderId ?? entry?.lastHolderId ?? null
     const ordered = [...usable].sort((a, b) => {
+      // 030：超额账号已在 #effectiveShift 里被滤掉（全超额才有它们在列表里，
+      // 那时两者的键恒等），所以排序只按「谁会先作废」——最近到期的那批优先烧；
+      // 无台账的排在已知之后。
+      const expireA = this.#ledgerNextExpire(a.id, now)
+      const expireB = this.#ledgerNextExpire(b.id, now)
+      if (expireA !== expireB) {
+        if (expireA === null) return 1
+        if (expireB === null) return -1
+        return expireA - expireB
+      }
       const tierA = this.#cachedBalanceTier(a.id)
       const tierB = this.#cachedBalanceTier(b.id)
       if (tierA !== tierB) return tierA - tierB
       return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
     })
-    const next = ordered.find(account => account.id !== previous) ?? ordered[0]
+    // 030：去掉「排除上一任」的硬约束——原值班号若仍是最优（额度没烧完、到期更早）就该续任。
+    const next = ordered[0]
     return { holderId: next.id, changed: true, previous }
   }
 
@@ -586,16 +646,19 @@ export class Pool {
    *  model 传入时把「对目标模型限流」也算不可用；只读视图传 null（不按模型筛）。 */
   #effectiveShift(accounts, now, settings, model) {
     const entry = this.#shiftMem.get('raccoon') ?? null
-    const usable = accounts.filter(account =>
+    const candidates = accounts.filter(account =>
       String(account.provider ?? 'buddy') === 'raccoon'
       && this.#shiftAccountUsable(account, now, settings, model))
-    if (usable.length === 0) return null
-    const { holderId, changed, previous } = this.#nextShiftHolder('raccoon', usable, now)
+    if (candidates.length === 0) return null
+    // 030：额度烧完的账号只是「排在后面」，不是不可用——全烧完时总得有人接活。
+    const withinQuota = candidates.filter(account => !this.#quotaExhausted(account, now, settings))
+    const usable = withinQuota.length > 0 ? withinQuota : candidates
+    const { holderId, changed, previous } = this.#nextShiftHolder('raccoon', usable, now, settings)
     if (!changed) return { holderId, since: entry.since, until: entry.until, changed: false, previous }
     return { holderId, since: now, until: now + settings.shiftMs, changed: true, previous }
   }
 
-  #resolveShift(providerId, accounts, now, settings, model) {
+  #resolveShift(providerId, accounts, now, settings, model, allAccounts = accounts) {
     const shift = this.#effectiveShift(accounts, now, settings, model)
     if (shift === null) return null
     if (shift.changed) {
@@ -605,8 +668,54 @@ export class Pool {
         until: shift.until,
         lastHolderId: shift.previous,
       })
+      // 原值班号续任（12 小时到期后重选，R5 允许续任）不是换号，不该记一条假交班。
+      if (shift.previous !== shift.holderId) {
+        this.#noteShiftChange(providerId, shift, allAccounts, now, settings)
+      }
     }
     return shift.holderId
+  }
+
+  /**
+   * 030：记下这次交班的原因，供管理台解释。
+   * 判定顺序：原值班号额度烧完 → 受限/限流 → 到期 → 其它（排序变化）。
+   */
+  #noteShiftChange(providerId, shift, accounts, now, settings) {
+    const previous = shift.previous === null
+      ? null
+      : accounts.find(account => account.id === shift.previous) ?? null
+    let reason = 'initial'
+    if (previous !== null) {
+      // 402 的上报比账单缓存更权威：TTL 内账单仍显示 299.x，重算会把 quota 改写成 reorder。
+      const quotaAt = this.#quotaReported.get(previous.id) ?? 0
+      if (quotaAt > now - QUOTA_REPORT_MEMORY_MS) reason = 'quota'
+      else if (this.#quotaExhausted(previous, now, settings)) reason = 'quota'
+      else if (Number(previous.restrictedUntil ?? 0) > now) reason = 'restricted'
+      else if (!this.#shiftAccountUsable(previous, now, settings, null)) reason = 'unavailable'
+      else reason = 'reorder'
+    }
+    this.#shiftReasons.set(String(providerId), {
+      reason, at: now, holderId: shift.holderId, previous: shift.previous,
+    })
+  }
+
+  /** 030：最近一次交班原因（只读，供 /accounts）。 */
+  shiftReason(providerId) {
+    return this.#shiftReasons.get(String(providerId)) ?? null
+  }
+
+  /**
+   * 030：账号台账摘要（只读，供 /accounts）。
+   * 台账缺失时返回 null——让前端能区分「没有台账」和「台账里最近到期是 null」。
+   */
+  ledgerSummary(accountId, now = Date.now()) {
+    if (this.#ledger === null) return null
+    try {
+      const { lots, nextExpireAt, expiringPoints } = this.#ledger.read(accountId, now)
+      return { nextExpireAt, expiringPoints, lots: lots.length }
+    } catch {
+      return null
+    }
   }
 
   /** 027：管理台只读查询当前值班账号（统一入口，渠道与账号列表共用）。 */
@@ -722,7 +831,11 @@ export class Pool {
       // 027：raccoon 时段独占轮值——只让值班账号参选；到期或不可用时在这里同步交班。
       // ⚠️ exclude 是「本次请求已试过的账号」，不代表值班账号不可用：解析交班时不带 exclude，
       // 否则一次临时重试就会把值班账号踢掉。
-      const holderId = shiftActive ? this.#resolveShift('raccoon', base, now, throttling, model) : null
+      // 原因判定要看**全部**账号：base 已把「对目标模型限流」的号滤掉，
+      // 只用 base 会找不到刚被 402 的上一任，把额度交班误记成 initial。
+      const holderId = shiftActive
+        ? this.#resolveShift('raccoon', base, now, throttling, model, state.accounts)
+        : null
       for (const account of base) {
         if (exclude.has(account.id)) continue
         if (shiftActive && account.id !== holderId) continue
@@ -1091,12 +1204,18 @@ export class Pool {
     }
   }
 
-  /** 记一次限流：按上游给的精确重置时刻记忆。 */
-  async reportLimited(accountId, model, resetAtMs) {
+  /**
+   * 记一次限流：按上游给的精确重置时刻记忆。
+   * 030 起多收一个 `status`：商汤 402（积分不足）与 429（频率限制）都走这里，
+   * 但只有 402 该在管理台被说成「额度烧完」。
+   */
+  async reportLimited(accountId, model, resetAtMs, status = null) {
     const resetAt = Number.isFinite(resetAtMs) ? resetAtMs : Date.now() + 3600_000
+    let isRaccoon = false
     await this.#store.mutate(state => {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
+      isRaccoon = String(target.provider ?? 'buddy') === 'raccoon'
       if (target.limits === undefined) target.limits = {}
       // 只接受更晚的时刻：真值不该被兜底值覆盖（插件侧同类修复的同一理由）。
       const current = Number(target.limits[model] ?? 0)
@@ -1104,6 +1223,14 @@ export class Pool {
       target.lastError = `模型 ${model} 限流，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
       return state
     })
+    // 030：记下「为什么换号」。402 是额度耗尽，其余 429 只是频率限制——不能混为一谈，
+    // 否则管理台会把「慢点发」误报成「这个号今天的 300 用完了」。
+    if (isRaccoon) {
+      const reason = Number(status) === 402 ? 'quota' : 'rate_limited'
+      this.#shiftReasons.set('raccoon', { reason, at: Date.now(), holderId: null, previous: accountId })
+      // 只有 402 记入「额度上报」，供随后的交班原因重算采信。
+      if (Number(status) === 402) this.#quotaReported.set(accountId, Date.now())
+    }
   }
 
   /**

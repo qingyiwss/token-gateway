@@ -55,7 +55,7 @@ export class Config {
       // 也避免把 webhook key 写进挂载的 config.json。
       wecomWebhookUrl: String(env.CBG_WECOM_WEBHOOK ?? stored?.wecomWebhookUrl ?? ''),
       // raccoon 渠道的并发节流（018）：单账号在途上限、满载排队超时、模型级限流冷却。
-      raccoonMaxConcurrency: numberOr(env.CBG_RACCOON_MAX_CONCURRENCY, stored?.raccoonMaxConcurrency, 2),
+      raccoonMaxConcurrency: numberOr(env.CBG_RACCOON_MAX_CONCURRENCY, stored?.raccoonMaxConcurrency, 3),
       raccoonQueueTimeoutMs: numberOr(env.CBG_RACCOON_QUEUE_TIMEOUT_MS, stored?.raccoonQueueTimeoutMs, 30_000),
       raccoonModelRateLimitMs: numberOr(env.CBG_RACCOON_MODEL_RATE_LIMIT_MS, stored?.raccoonModelRateLimitMs, 25 * 60 * 1000),
       // 019：商汤流式空闲超时（毫秒，0 = 关闭）。首字超时管响应头后第一块，分块超时管相邻两块间隔。
@@ -73,6 +73,14 @@ export class Config {
       // 027：商汤时段独占轮值（毫秒，0 = 关闭，回到按请求轮换）与首个受限即暂停渠道的时长（毫秒，0 = 关闭）。
       raccoonShiftMs: numberOr(env.CBG_RACCOON_SHIFT_MS, stored?.raccoonShiftMs, 12 * 3600 * 1000),
       raccoonRestrictedPauseMs: numberOr(env.CBG_RACCOON_RESTRICTED_PAUSE_MS, stored?.raccoonRestrictedPauseMs, 30 * 60 * 1000),
+      // 030：商汤每日额度（积分，0 = 不按额度交班）与到期台账采集时刻（默认北京时间 08:00）。
+      // 额度是「一个号一天该烧多少」的常量（商汤 300），烧满就把值班交给下一个号，与余额无关。
+      raccoonDailyQuota: numberOr(env.CBG_RACCOON_DAILY_QUOTA, stored?.raccoonDailyQuota, 300),
+      raccoonLedgerEnabled: env.CBG_RACCOON_LEDGER === undefined
+        ? stored?.raccoonLedgerEnabled !== false
+        : env.CBG_RACCOON_LEDGER !== '0' && env.CBG_RACCOON_LEDGER !== 'false',
+      raccoonLedgerHour: numberOr(env.CBG_RACCOON_LEDGER_HOUR, stored?.raccoonLedgerHour, 8),
+      raccoonLedgerMinute: numberOr(env.CBG_RACCOON_LEDGER_MINUTE, stored?.raccoonLedgerMinute, 0),
     }
 
     let dirty = stored === null

@@ -32,7 +32,7 @@ function cred(nickname) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-test('018 config：默认值 2 / 30000 / 1500000，环境变量可覆盖', async () => {
+test('018 config：默认值 3 / 30000 / 1500000，环境变量可覆盖', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cbg-018-cfg-'))
   const saved = { ...process.env }
   try {
@@ -40,15 +40,15 @@ test('018 config：默认值 2 / 30000 / 1500000，环境变量可覆盖', async
     delete process.env.CBG_RACCOON_QUEUE_TIMEOUT_MS
     delete process.env.CBG_RACCOON_MODEL_RATE_LIMIT_MS
     const defaults = await new Config(path.join(dir, 'config.json')).load()
-    assert.equal(defaults.raccoonMaxConcurrency, 2)
+    assert.equal(defaults.raccoonMaxConcurrency, 3)
     assert.equal(defaults.raccoonQueueTimeoutMs, 30000)
     assert.equal(defaults.raccoonModelRateLimitMs, 1_500_000)
 
-    process.env.CBG_RACCOON_MAX_CONCURRENCY = '3'
+    process.env.CBG_RACCOON_MAX_CONCURRENCY = '4'
     process.env.CBG_RACCOON_QUEUE_TIMEOUT_MS = '1234'
     process.env.CBG_RACCOON_MODEL_RATE_LIMIT_MS = '60000'
     const overridden = await new Config(path.join(dir, 'config2.json')).load()
-    assert.equal(overridden.raccoonMaxConcurrency, 3)
+    assert.equal(overridden.raccoonMaxConcurrency, 4)
     assert.equal(overridden.raccoonQueueTimeoutMs, 1234)
     assert.equal(overridden.raccoonModelRateLimitMs, 60000)
   } finally {
@@ -58,7 +58,7 @@ test('018 config：默认值 2 / 30000 / 1500000，环境变量可覆盖', async
   }
 })
 
-test('018 pool：raccoon 单账号并发上限 2，占位在 await 前同步完成，超时返回 null 并标记 capacityTimedOut', async () => {
+test('018 pool：raccoon 单账号并发上限 3，占位在 await 前同步完成，超时返回 null 并标记 capacityTimedOut', async () => {
   const { store, dir } = await tempStore()
   try {
     const a = toAccountEntry(cred('甲'), { nickname: '甲', provider: 'raccoon' })
@@ -67,16 +67,17 @@ test('018 pool：raccoon 单账号并发上限 2，占位在 await 前同步完�
     const pool = new Pool({ store, log: line => logLines.push(String(line)) })
     const p1 = await pool.pick('m', new Set(), 'raccoon')
     const p2 = await pool.pick('m', new Set(), 'raccoon')
-    assert.ok(p1 && p2, '前两个请求应拿到账号')
+    const p3 = await pool.pick('m', new Set(), 'raccoon')
+    assert.ok(p1 && p2 && p3, '前三个请求应拿到账号')
     const opts = { queueTimeoutMs: 30 }
-    const p3 = await pool.pick('m', new Set(), 'raccoon', opts)
-    assert.equal(p3, null, '第三个请求超过并发上限，等待超时返回 null')
+    const p4 = await pool.pick('m', new Set(), 'raccoon', opts)
+    assert.equal(p4, null, '第四个请求超过并发上限，等待超时返回 null')
     assert.equal(opts.capacityTimedOut, true)
     assert.ok(logLines.some(l => l.includes('满载等待')), '应记录进入等待')
     assert.ok(logLines.some(l => l.includes('超时')), '应记录超时')
     pool.release(p1.account.id)
-    const p4 = await pool.pick('m', new Set(), 'raccoon')
-    assert.ok(p4, '释放后应能再选到')
+    const p5 = await pool.pick('m', new Set(), 'raccoon')
+    assert.ok(p5, '释放后应能再选到')
   } finally {
     await fsp.rm(dir, { recursive: true, force: true })
   }

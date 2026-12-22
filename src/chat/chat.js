@@ -376,7 +376,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
           const configured = Number(settings.raccoonModelRateLimitMs)
           if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
         }
-        await pool.reportLimited(picked.account.id, model, resetAtMs)
+        await pool.reportLimited(picked.account.id, model, resetAtMs, error.status ?? null)
         log(`[chat] 账号 ${picked.account.nickname} 对 ${model} 限流，换号重试`)
         continue
       }

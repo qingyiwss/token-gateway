@@ -22,7 +22,7 @@ import { serveAdminPage, serveVendorAsset, serveAdminAsset } from './admin/stati
 /** 推理强度档位：上游接受 reasoning_effort，档位越高思考 token 越多。 */
 const REASONING_EFFORTS = ['low', 'medium', 'high']
 
-export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, billing = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -30,12 +30,14 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
   // 缓存 30 秒，并发请求合并成一次；force=1 绕过缓存。
   const claimStatusCache = { at: 0, value: null, pending: null }
   const models = createModelCatalog({ pool, store, config, comboStore, log, modelsCache })
-  const billing = createBillingContext()
+  // 030：入口会把自己的 billing 注入进来（台账与选号共用同一份缓存），
+  // 测试/嵌入式直接调 createServer 时仍自建一份，行为不变。
+  const billingCtx = billing ?? createBillingContext()
 
   // 各域模块共用的上下文。显式传 ctx 而不是靠闭包捕获，模块才可单独测试。
   const ctx = {
     config, pool, store, usageDb, comboStore, channelStore, scheduler, log,
-    modelsCache, runtime, loginSessions, claimStatusCache, models, billing,
+    modelsCache, runtime, loginSessions, claimStatusCache, models, billing: billingCtx,
   }
 
   const server = http.createServer((req, res) => {

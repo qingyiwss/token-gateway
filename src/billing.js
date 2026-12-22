@@ -9,6 +9,7 @@
  */
 
 import { getProvider } from './providers/registry.js'
+import { beijingDayKey } from './claim/raccoon.js'
 import {
   todaySpendFromBills, settleWithin, RACCOON_BILLS_BUDGET_MS, RACCOON_BILLS_TIMEOUT_MS, PENDING,
 } from './spend.js'
@@ -24,6 +25,27 @@ export function createBillingContext() {
   // 账单消耗只给管理台展示；缓存与在途去重确保一次刷新最多打每个账号一次上游。
   const raccoonSpendCache = new Map()
   const raccoonSpendInflight = new Map()
+
+  /**
+   * 030：拉一次商汤账单原始 body（台账与今日消耗共用同一条取数路径）。
+   * 失败抛错，由调用方决定兜底（消耗当 0，台账当空）。
+   */
+  async function raccoonBillsBody(account) {
+    const provider = getProvider('raccoon')
+    // 官方 apiGetJson 查账单只发 Accept + Authorization。
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${account.credential.access_token}`,
+    }
+    const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
+      headers,
+      signal: AbortSignal.timeout(RACCOON_BILLS_TIMEOUT_MS),
+    })
+    // 非 2xx 必须抛：以前返回 null，调用方会当成「今天 0 消耗 / 0 批次」，
+    // 401 与 500 都被静默记成成功，台账与选号都会因此静默失准。
+    if (!response.ok) throw new Error(`商汤账单 HTTP ${response.status}`)
+    return response.json()
+  }
 
   /**
    * 单个商汤账号的今日账单消耗，带缓存与在途去重；失败不抛，管理台仍能显示本地 usage。
@@ -47,20 +69,9 @@ export function createBillingContext() {
   }
 
   async function fetchBillSpend(account, day, now) {
-    const credential = account.credential
-    const provider = getProvider('raccoon')
-    // 官方 apiGetJson 查账单只发 Accept + Authorization。
-    const headers = {
-      Accept: 'application/json',
-      Authorization: `Bearer ${credential.access_token}`,
-    }
     try {
-      const response = await fetch(`${provider.endpoint}${RACCOON_BILLS_PATH}`, {
-        headers,
-        signal: AbortSignal.timeout(RACCOON_BILLS_TIMEOUT_MS),
-      })
-      const body = response.ok ? await response.json() : null
-      const value = response.ok && body?.code === 0 ? todaySpendFromBills(body, day, now) : 0
+      const body = await raccoonBillsBody(account)
+      const value = body?.code === 0 ? todaySpendFromBills(body, day, now) : 0
       raccoonSpendCache.set(account.id, { at: now, day, value, error: false })
       return value
     } catch {
@@ -69,5 +80,25 @@ export function createBillingContext() {
     }
   }
 
-  return { raccoonTodaySpend }
+  /**
+   * 030：同步读「今日已用积分」——选号路径不能 await（占位必须先于 await）。
+   *
+   * **只读缓存，绝不触发上游请求**：pick 每轮循环都会跑，若在这里 lazily 刷新，
+   * 每个号每分钟打一次账单接口、昼夜不停，正是 AGENTS.md 记录的风控触发模式
+   * （同账号 20 分钟 40 次即 429 200109 封号数小时）。刷新统一走 warmTodaySpend。
+   * 没有当天数据返回 null，调用方视为「不知道」，不按额度交班。
+   */
+  function todaySpendOf(account, now = Date.now()) {
+    const day = beijingDayKey(new Date(now))
+    const cached = raccoonSpendCache.get(account.id)
+    if (cached === undefined || cached.day !== day) return null
+    return cached.value ?? 0
+  }
+
+  /** 030：后台预热今日消耗——唯一允许在非管理台路径触发票据查询的入口。 */
+  function warmTodaySpend(account, now = Date.now()) {
+    return raccoonTodaySpend(account, beijingDayKey(new Date(now)), now, { defer: true }).catch(() => {})
+  }
+
+  return { raccoonTodaySpend, raccoonBillsBody, todaySpendOf, warmTodaySpend }
 }

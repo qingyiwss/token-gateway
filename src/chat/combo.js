@@ -325,7 +325,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             const configured = Number(settings.raccoonModelRateLimitMs)
             if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
           }
-          await pool.reportLimited(picked.account.id, step.model, resetAtMs).catch(() => null)
+          await pool.reportLimited(picked.account.id, step.model, resetAtMs, error.status ?? null).catch(() => null)
           log(`[combo] ${name} 账号 ${picked.account.nickname} 对 ${step.model} 限流，换号重试`)
           continue
         }

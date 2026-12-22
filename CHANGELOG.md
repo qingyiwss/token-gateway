@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Added / 新增
+
+- 商汤每日积分批次台账（030）：新增 `src/raccoon-ledger.js`，独立定时任务每天 08:00（`raccoonLedgerHour` / `raccoonLedgerMinute`）拉上游账单，把 `daily_grant` 批次按 `grantAt` 幂等记入 `data/raccoon-ledger.json`；错过的当天在启动时补跑，过期一天以上的批次裁掉 · Raccoon daily credit-lot ledger (030): new `src/raccoon-ledger.js` runs a separate daily job at 08:00 (`raccoonLedgerHour` / `raccoonLedgerMinute`) that reads the upstream bill and records `daily_grant` lots keyed by `grantAt` (idempotent) into `data/raccoon-ledger.json`; a missed run is caught up at startup, and lots expired for more than a day are pruned
+- 管理台账号列表新增「最早 xx 到期」（title 里是在期积分与批次数）与「上次换号：额度烧完 / 频率限制 / 风控受限 / …」两个只读标记 · The admin accounts view gains a read-only "earliest expiry" tag (points and lot count in its title) and a "last handover: quota / rate limited / restricted / …" tag
+
+### Changed / 变更
+
+- 商汤轮值改为额度驱动（030）：值班排序改为「最早到期优先」（无台账记录的账号排最后，其次按余额分档、最后按 `lastUsedAt`），值班号当日积分达到 `raccoonDailyQuota`（默认 300，0 关闭）才交班；交班时允许原值班号续任；上游 402 与「本地账单超额」同等待遇，普通 429 只记「频率限制」不再被说成额度耗尽 · Raccoon rotation is now quota-driven (030): the shift order is "earliest expiry first" (accounts without ledger records last, then balance tier, then `lastUsedAt`), and the holder hands over once its daily spend reaches `raccoonDailyQuota` (default 300, 0 disables); re-election may keep the same holder; upstream 402 is treated the same as a locally observed overspend, while a plain 429 is recorded as rate limiting rather than quota exhaustion
+- 商汤单账号并发上限默认从 2 提到 3（`src/config.js` / `src/pool.js` 默认值与管理台规则说明同步）；已显式配置 `raccoonMaxConcurrency` 或 `CBG_RACCOON_MAX_CONCURRENCY` 的部署不受影响 · The Raccoon per-account concurrency cap default goes from 2 to 3 (`src/config.js` / `src/pool.js` defaults and the admin routing guide updated together); deployments that explicitly set `raccoonMaxConcurrency` or `CBG_RACCOON_MAX_CONCURRENCY` are unaffected
+
+### Fixed / 修复
+
+- 额度交班与账单缓存日键修复（030 部署后）：`todaySpendOf` / `warmTodaySpend` 把 epoch 毫秒直接传给只接受 `Date` 的 `beijingDayKey`，日键恒为空串，导致缓存永不命中、选号侧永远认为「不知道今日消耗」而交班不生效；改为传 `new Date(now)`。`todaySpendFromBills` 对空/非法日键直接返回 0（此前 `Date.parse` 为 NaN，比较恒 false 会把全部历史负分算成今日消耗）。管理台 `billsPending` 的 5 秒重拉加上限（`BILLS_RECHECK_MAX = 5`），离开账号页时清理定时器并重置计数 · Day-key fix after the 030 deploy: `todaySpendOf` / `warmTodaySpend` passed epoch ms to `beijingDayKey`, which only accepts a `Date`, so the day key was always empty, the cache never hit, and selection never saw today's spend (quota handover did not happen); now they pass `new Date(now)`. `todaySpendFromBills` returns 0 for an empty/invalid day key (previously `Date.parse` yielded NaN and the all-false range checks summed all history). The admin `billsPending` 5s re-poll is capped (`BILLS_RECHECK_MAX = 5`), and the timer/counter are cleared when leaving the accounts view
+
 ## [1.14.0] - 2026-12-19
 
 ### Added / 新增
