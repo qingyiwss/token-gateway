@@ -69,6 +69,11 @@ export async function accounts(ctx, req, res) {
     today: today.day,
     billsPending: settled.some(value => value === PENDING),
     // 030：渠道级「最近一次为什么换号」（quota / restricted / unavailable / expire / initial）。
+    // 031：槽位换号原因按渠道给（管理台按渠道展示「上次重评为什么换了/没换」）。
+    shiftReasons: {
+      buddy: pool.shiftReason('buddy'),
+      raccoon: pool.shiftReason('raccoon'),
+    },
     shiftReason: pool.shiftReason('raccoon'),
   })
   return

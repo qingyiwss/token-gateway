@@ -20,15 +20,22 @@ import { getProvider, hasProvider, listProviders } from '../providers/registry.j
 import { isRefreshable } from '../upstream.js'
 import { notifyWebhook } from '../breaker.js'
 import { claimBuddyCheckin } from '../claim/buddy.js'
-import { prepareRaccoonClaim, claimRaccoonPoints } from '../claim/raccoon.js'
+import { prepareRaccoonClaim, claimRaccoonPoints, fetchRaccoonClaimStatus } from '../claim/raccoon.js'
 import { corsHeaders, json, readJson } from '../shared/http.js'
 import { maskWebhook } from '../shared/webhook.js'
 import { identityOf } from '../shared/identity.js'
 import { accounts } from './accounts.js'
 import { collectClaimStatus } from './claims.js'
+import { applyChannelSettings, readChannelSettings } from '../settings/channel-schema.js'
 
 /** 登录会话多久后过期（毫秒）。上游没给有效期时也用这个值。 */
 export const LOGIN_TTL_MS = 5 * 60 * 1000
+
+// 以下三个管理操作会串行打共享账号（签到 / 全局续期 / 导出），同一时刻只允许
+// 一个在跑：重复点击或并发请求会让同一账号被瞬时连打多次，触发上游风控。
+let claimsRunInFlight = false
+let refreshAllInFlight = false
+let exportInFlight = false
 
 export async function handleAdmin(ctx, req, res, sub, url) {
   const method = req.method ?? 'GET'
@@ -94,6 +101,10 @@ if (sub === '/accounts/import' && method === 'POST') {
 const enableMatch = /^\/accounts\/([^/]+)\/enabled$/.exec(sub)
 if (enableMatch !== null && method === 'POST') {
   const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
   const enabled = body?.enabled === true
   const ok = await pool.setEnabled(enableMatch[1], enabled)
   json(res, ok ? 200 : 404, ok ? { ok: true, enabled } : { error: '账号不存在' })
@@ -268,6 +279,10 @@ if (sub === '/login/poll' && (method === 'GET' || method === 'POST')) {
   // ── 服务开关 ─────────────────────────────────────────────
 if (sub === '/service/enabled' && method === 'POST') {
   const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
   runtime.enabled = body?.enabled === true
   log(`[admin] 服务已${runtime.enabled ? '启用' : '停用'}`)
   json(res, 200, { ok: true, enabled: runtime.enabled })
@@ -337,6 +352,10 @@ if (tenantKeyMatch !== null && method === 'POST') {
 const tenantEnableMatch = /^\/tenants\/([^/]+)\/enabled$/.exec(sub)
 if (tenantEnableMatch !== null && method === 'POST') {
   const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
   try {
     const tenant = setTenantEnabled(usageDb, decodeURIComponent(tenantEnableMatch[1]), body?.enabled === true)
     json(res, 200, { ok: true, tenant })
@@ -446,6 +465,12 @@ if (sub === '/claims/status' && method === 'GET') {
 }
 
 if (sub === '/claims/run' && method === 'POST') {
+  if (claimsRunInFlight) {
+    json(res, 409, { error: '签到正在进行中，请稍后再试' })
+    return
+  }
+  claimsRunInFlight = true
+  try {
   const state = await store.read()
   const results = []
 
@@ -495,6 +520,7 @@ if (sub === '/claims/run' && method === 'POST') {
         provider: providerId,
         kind: 'failed',
         message: String(error?.message ?? error).slice(0, 150),
+        error: String(error?.message ?? error).slice(0, 300),
       })
     }
     // 签到是写操作，账号之间留足够间隔
@@ -506,6 +532,9 @@ if (sub === '/claims/run' && method === 'POST') {
   log(`[claim] 签到完成：${claimed.length}/${results.length} 成功，共 ${totalCredit} credit`)
   json(res, 200, { results, claimedCount: claimed.length, totalCredit })
   return
+  } finally {
+    claimsRunInFlight = false
+  }
 }
 
 const prepareMatch = /^\/claims\/prepare\/([^/]+)$/.exec(sub)
@@ -613,6 +642,44 @@ if (sub === '/settings/notify/test' && method === 'POST') {
   return
 }
 
+  // ── 渠道参数（031：槽位步长与各渠道节流）───────────────
+if (sub === '/settings/channels' && method === 'GET') {
+  json(res, 200, await readChannelSettings(config))
+  return
+}
+
+if (sub === '/settings/channels' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  // 原子性：任何一项校验失败都不落盘，避免「改了一半」的配置。
+  const outcome = await applyChannelSettings(config, body.values ?? body)
+  if (outcome.ok !== true) {
+    json(res, 400, { error: '参数不合法，未保存', errors: outcome.errors })
+    return
+  }
+  log(`[settings] 渠道参数已更新：${Object.keys(body.values ?? body).join(', ')}`)
+  // 台账采集时刻存在调度器自己的文件里（不在 config）：只改 config 的话页面显示已生效、
+  // 运行中的定时器还是旧时刻（评审 #3）。这里立刻重配，失败不影响已保存的配置。
+  const ledgerScheduler = ctx.ledgerScheduler ?? null
+  if (ledgerScheduler !== null) {
+    try {
+      const next = await config.load()
+      await ledgerScheduler.configure({
+        enabled: next.raccoonLedgerEnabled !== false,
+        hour: Number(next.raccoonLedgerHour ?? 8),
+        minute: Number(next.raccoonLedgerMinute ?? 0),
+      })
+    } catch (error) {
+      log(`[settings] 台账定时器重配失败：${error?.message ?? error}`)
+    }
+  }
+  json(res, 200, outcome.snapshot)
+  return
+}
+
   // ── 定时签到任务 ────────────────────────────────────────
 if (sub === '/schedule' && method === 'GET') {
   if (scheduler === null) {
@@ -670,10 +737,12 @@ if (sub === '/channels' && method === 'GET') {
     const id = String(account.provider ?? 'buddy')
     accountCount.set(id, (accountCount.get(id) ?? 0) + 1)
   }
-  // 027：raccoon 时段独占轮值的只读观测（不含凭据）
+  // 031：两渠道的槽位只读观测（不含凭据）
   if (pool !== null && typeof pool.shiftHolder === 'function') {
-    const holder = await pool.shiftHolder('raccoon').catch(() => null)
-    if (holder !== null) shiftHolders.set('raccoon', holder)
+    for (const provider of listProviders()) {
+      const holder = await pool.shiftHolder(provider.id).catch(() => null)
+      if (holder !== null) shiftHolders.set(provider.id, holder)
+    }
   }
   json(res, 200, {
     channels: listProviders().map(provider => {
@@ -728,6 +797,12 @@ if (sub === '/channels/clear-all' && method === 'POST') {
   // 逐个账号续，**串行**且每个之间留间隔：并发续期等于对上游瞬时打一堆
   // token 刷新请求，容易触发风控。
 if (sub === '/accounts/refresh-all' && method === 'POST') {
+  if (refreshAllInFlight) {
+    json(res, 409, { error: '全局续期正在进行中，请稍后再试' })
+    return
+  }
+  refreshAllInFlight = true
+  try {
   const state = await store.read()
   const candidates = state.accounts.filter(a => a.enabled !== false)
   const results = []
@@ -761,9 +836,20 @@ if (sub === '/accounts/refresh-all' && method === 'POST') {
         })
         continue
       }
-      const fresh = await adapter.refreshCredential(account.credential)
-      await pool.updateCredential(account.id, fresh)
-      results.push({ id: account.id, nickname: account.nickname, provider: providerId, ok: true })
+      // 走 pool.forceRefresh：带单飞（同一账号不会并发续期烧掉 refresh_token）与
+      // 冷却/重登判定，和单个手动续期同一路径。
+      const fresh = await pool.forceRefresh(account.id)
+      if (fresh === null) {
+        results.push({
+          id: account.id,
+          nickname: account.nickname,
+          provider: providerId,
+          ok: false,
+          reason: '续期未返回新凭据（可能处于冷却或上游失败）',
+        })
+      } else {
+        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ok: true })
+      }
     } catch (error) {
       results.push({
         id: account.id,
@@ -781,6 +867,9 @@ if (sub === '/accounts/refresh-all' && method === 'POST') {
   log(`[refresh] 全局续期完成：成功 ${okCount}/${results.length}`)
   json(res, 200, { results, okCount, total: results.length })
   return
+  } finally {
+    refreshAllInFlight = false
+  }
 }
 
   // ── 回填昵称 ────────────────────────────────────────────
@@ -915,6 +1004,12 @@ if (comboMatch !== null) {
 }
 
 if (sub === '/usage/export' && method === 'GET') {
+  if (exportInFlight) {
+    json(res, 409, { error: '导出正在进行中，请稍后再试' })
+    return
+  }
+  exportInFlight = true
+  try {
   const filter = {
     tenantId: url.searchParams.get('tenant') ?? undefined,
     model: url.searchParams.get('model') ?? undefined,
@@ -934,7 +1029,11 @@ if (sub === '/usage/export' && method === 'GET') {
     rows.push(...batch)
     if (batch.length < PAGE) break
     cursor = batch[batch.length - 1].id
-    if (page === MAX_PAGES - 1) truncated = true
+    // 只有「还有下一页可读」才算截断；最后一页恰好取满 PAGE 行不是截断。
+    if (page === MAX_PAGES - 1) {
+      const more = listRecent(usageDb, { limit: 1, beforeId: cursor, filter })
+      truncated = more.length > 0
+    }
   }
 
   const header = 'ts,rid,tenant,client,provider,model,account,stream,ok,status,ms,prompt_tokens,completion_tokens,cache_hit_tokens,credit,error_kind,reasoning'
@@ -946,8 +1045,11 @@ if (sub === '/usage/export' && method === 'GET') {
       row.promptTokens, row.completionTokens, row.cacheHitTokens, row.credit,
       row.errorKind ?? '', row.reasoning ?? '',
     ].map(value => {
-      const text = String(value)
-      return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+      // CSV 公式注入防护：= + - @ 开头的单元格在 Excel 里会被当公式执行（如 error_message、
+      // 模型名被上游/账号昵称污染）。前置换单引号只影响展示，不改变数据语义。
+      let text = String(value ?? '')
+      if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+      return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
     }).join(','))
   }
   res.writeHead(200, {
@@ -960,6 +1062,9 @@ if (sub === '/usage/export' && method === 'GET') {
   })
   res.end(`${csv.join('\n')}\n`)
   return
+  } finally {
+    exportInFlight = false
+  }
 }
 
 json(res, 404, { error: `未知管理接口：${method} ${sub}` })

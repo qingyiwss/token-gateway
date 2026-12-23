@@ -127,15 +127,60 @@ test('018 pool：等待期间 abort 信号尽快退出', async () => {
   }
 })
 
-test('018 pool：buddy 渠道不限并发，行为不变', async () => {
+test('031 pool：buddy 并发上限 + 500ms 间隔并存（间隔排队，不把并发压成 1）', async () => {
+  const { store, dir } = await tempStore()
+  try {
+    // 生产形态：buddyMinIntervalMs 恒有值（config.js:82 默认 500ms）。间隔是「每号节奏」，
+    // 必须排队等到能发；过去直接 429，同一账号的 5 并发会被压成 1（评审 #1 的回归锚）。
+    const a = toAccountEntry(cred('甲'), { nickname: '甲' })
+    await store.mutate(state => ({ ...state, accounts: [a] }))
+    const config = {
+      load: async () => ({
+        raccoonMaxConcurrency: 1, raccoonQueueTimeoutMs: 10,
+        buddyMinIntervalMs: 500, buddyQueueTimeoutMs: 3000,
+      }),
+    }
+    const pool = new Pool({ store, config })
+    const picked = await Promise.all(Array.from({ length: 6 }, () => pool.pick('m', new Set(), 'buddy')))
+    assert.equal(picked.filter(Boolean).length, 5, '默认 5 并发，第 6 个排队超时')
+    for (const one of picked.filter(Boolean)) pool.release(one.account.id)
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('031 pool：槽位渠道以外的渠道（codearts）不继承任何节流参数', async () => {
+  const { store, dir } = await tempStore()
+  try {
+    const a = toAccountEntry(cred('甲'), { nickname: '甲', provider: 'codearts' })
+    await store.mutate(state => ({ ...state, accounts: [a] }))
+    // 商汤参数有值也不该影响 codearts（030 对它是无节流、无并发上限）。
+    const config = {
+      load: async () => ({
+        raccoonMaxConcurrency: 1, raccoonMinIntervalMs: 1000, raccoonHourlyLimit: 1,
+        buddyMinIntervalMs: 1000, buddyMaxConcurrency: 1,
+      }),
+    }
+    const pool = new Pool({ store, config })
+    const startedAt = Date.now()
+    const picked = await Promise.all(Array.from({ length: 3 }, () => pool.pick('m', new Set(), 'codearts')))
+    assert.equal(picked.filter(Boolean).length, 3)
+    assert.ok(Date.now() - startedAt < 500, 'codearts 不该被 1000ms 间隔或并发 1 挡住')
+    for (const one of picked) pool.release(one.account.id)
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('031 pool：buddyMaxConcurrency=0 表示不限并发', async () => {
   const { store, dir } = await tempStore()
   try {
     const a = toAccountEntry(cred('甲'), { nickname: '甲' })
     await store.mutate(state => ({ ...state, accounts: [a] }))
-    const config = { load: async () => ({ raccoonMaxConcurrency: 1, raccoonQueueTimeoutMs: 10 }) }
+    const config = { load: async () => ({ buddyMaxConcurrency: 0, raccoonQueueTimeoutMs: 10 }) }
     const pool = new Pool({ store, config })
-    const picked = await Promise.all(Array.from({ length: 6 }, () => pool.pick('m')))
-    assert.equal(picked.filter(Boolean).length, 6, 'buddy 不受 raccoon 并发上限影响')
+    const picked = await Promise.all(Array.from({ length: 6 }, () => pool.pick('m', new Set(), 'buddy')))
+    assert.equal(picked.filter(Boolean).length, 6)
   } finally {
     await fsp.rm(dir, { recursive: true, force: true })
   }

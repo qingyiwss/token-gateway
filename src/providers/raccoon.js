@@ -594,7 +594,7 @@ export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODE
   const quotaLike = code === 402
     || /积分不足|余额不足|insufficient[_\s]*(?:points|balance|credits)/i.test(message)
   if (quotaLike) {
-    return new RaccoonError(message || 'quota exhausted', {
+    const error = new RaccoonError(message || 'quota exhausted', {
       status: status || 402,
       code,
       kind: 'rate_limited',
@@ -602,6 +602,9 @@ export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODE
       resetAtMs: Date.now() + 24 * 3600 * 1000,
       rawBody: raw,
     })
+    // HTTP 状态可能是 400 而业务码是 402；上层据此识别「额度耗尽」而不是普通限流。
+    error.quota = true
+    return error
   }
 
   // 风控受限（200108 / 200109 或固定文案）：账号级临时限制，不是渠道级。

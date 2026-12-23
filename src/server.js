@@ -11,7 +11,7 @@
 import http from 'node:http'
 
 import { keyEquals } from './config.js'
-import { resolveByKey } from './tenant.js'
+import { checkModelAllowed, resolveByKey } from './tenant.js'
 import { createBillingContext } from './billing.js'
 import { bearerOf, corsHeaders, json, openAiError, readJson } from './shared/http.js'
 import { createModelCatalog } from './chat/models.js'
@@ -22,7 +22,7 @@ import { serveAdminPage, serveVendorAsset, serveAdminAsset } from './admin/stati
 /** 推理强度档位：上游接受 reasoning_effort，档位越高思考 token 越多。 */
 const REASONING_EFFORTS = ['low', 'medium', 'high']
 
-export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, billing = null, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, ledgerScheduler = null, billing = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -36,7 +36,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
   // 各域模块共用的上下文。显式传 ctx 而不是靠闭包捕获，模块才可单独测试。
   const ctx = {
-    config, pool, store, usageDb, comboStore, channelStore, scheduler, log,
+    config, pool, store, usageDb, comboStore, channelStore, scheduler, ledgerScheduler, log,
     modelsCache, runtime, loginSessions, claimStatusCache, models, billing: billingCtx,
   }
 
@@ -79,9 +79,11 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       if (tenant === null) return
       const all = await models.listModels()
       // 租户白名单外的不列出来——否则调用方会选一个必然 403 的模型。
+      // 白名单存的是按渠道分组的对象（或旧扁平数组），必须用 checkModelAllowed 判，
+      // 直接 .includes 在对象形态上会 TypeError（500）。combo 模型走自己的 ID。
       const visible = tenant.allowedModels === null
         ? all
-        : all.filter(model => tenant.allowedModels.includes(model.id))
+        : all.filter(model => model.isCombo === true || checkModelAllowed(tenant, model.id))
       json(res, 200, { object: 'list', data: visible.map(publicModel) })
       return
     }

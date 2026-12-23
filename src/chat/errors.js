@@ -59,6 +59,7 @@ export function unavailableMessage(model, summary) {
   const reasonText = {
     channel_tripped: '渠道已熔断',
     account_restricted: '账号被上游风控受限',
+    quota: '账号额度已耗尽',
     rate_limited: '账号均在限流中',
     throttled: '账号均处于节流冷却',
     relogin_cooldown: '账号需重新登录',

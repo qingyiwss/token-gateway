@@ -208,7 +208,11 @@ function startPolling(stateId, ttlMs, providerId, intervalMs) {
   const every = Number(intervalMs) > 0 ? Number(intervalMs) : 2000
   const statusEl = $('loginStatus')
 
+  state.pollInFlight = false
   state.pollTimer = setInterval(async () => {
+    // 上一次轮询还没回来就跳过这一拍：慢网络下请求会越叠越多，
+    // 多次轮询并发返回还可能重复添加账号。
+    if (state.pollInFlight) return
     const left = deadline - Date.now()
     if (left <= 0) {
       stopPolling()
@@ -218,6 +222,7 @@ function startPolling(stateId, ttlMs, providerId, intervalMs) {
       return
     }
     statusEl.textContent = `等待登录… ${Math.ceil(left / 1000)}s`
+    state.pollInFlight = true
     try {
       const result = await api('/login/poll?state=' + encodeURIComponent(stateId))
       if (result.done) {
@@ -234,6 +239,8 @@ function startPolling(stateId, ttlMs, providerId, intervalMs) {
         statusEl.className = 'tag bad'
         paintLoginStage('idle')
       }
+    } finally {
+      state.pollInFlight = false
     }
   }, every)
 }

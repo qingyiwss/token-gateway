@@ -190,6 +190,14 @@ export class UpstreamError extends Error {
  * 限流消息里带「将在 2026-12-08 11:28:59 重置」，但**同时**返回结构化的
  * `resetAt`（unix 秒）。优先用结构化的那个，因为文案解析受时区与格式变动影响。
  */
+/** 031：下一个北京时间 0 点（毫秒）。额度耗尽类错误按结算日恢复。 */
+function nextBeijingMidnight(now = Date.now()) {
+  const offset = 8 * 3600 * 1000
+  const shifted = now + offset
+  const dayStart = Math.floor(shifted / 86_400_000) * 86_400_000
+  return dayStart + 86_400_000 - offset
+}
+
 export function classifyError(status, bodyText, requestModel) {
   let body
   try {
@@ -200,6 +208,28 @@ export function classifyError(status, bodyText, requestModel) {
   const code = Number(body?.code ?? 0)
   const msg = String(body?.msg ?? body?.message ?? bodyText ?? '').slice(0, 400)
 
+  // 031：文案命中只认 4xx——5xx 的「insufficient memory / permission」之类不是额度耗尽，
+  // 误判会让该号被锁到次日 0 点（评审 RISK）。
+  const quotaByText = Number(status) < 500 && /积分不足|额度不足|余额不足|insufficient/i.test(msg)
+  if (status === 402 || quotaByText) {
+    // 031：402 = 账号级额度耗尽（buddy 的积分包烧完）。要换号，且这个号要到次日 0 点
+    // （北京时间）才恢复；这里的 resetAtMs 只是上游/兜底值，Pool.reportLimited 会改用
+    // 渠道结算时刻（#quotaRecoveryAt）覆盖。
+    let resetAtMs = null
+    const raw = Number(body?.resetAt ?? body?.extra?.resetAt ?? 0)
+    if (Number.isFinite(raw) && raw > 0) resetAtMs = raw > 1e12 ? raw : raw * 1000
+    const midnight = nextBeijingMidnight()
+    if (resetAtMs === null || resetAtMs < midnight) resetAtMs = midnight
+    const error = new UpstreamError(msg || 'insufficient credit', {
+      status: 402,
+      code,
+      kind: 'rate_limited',
+      retryable: true,
+      resetAtMs,
+    })
+    error.quota = true
+    return error
+  }
   if (status === 429 || code === 6004) {
     let resetAtMs = null
     const raw = Number(body?.resetAt ?? body?.extra?.resetAt ?? 0)
@@ -234,6 +264,16 @@ export function classifyError(status, bodyText, requestModel) {
       code,
       kind: status === 401 ? 'auth' : 'forbidden',
       retryable: true,
+    })
+  }
+  if (code === 11140 || /request illegal|已被限制使用|被限制使用/i.test(msg)) {
+    // 031：11140 = 账号级风控（不是 token 失效，也不是渠道级熔断）。
+    // 只冷却这个号、本次不换号——换号继续打只会让更多号被标记。
+    return new UpstreamError(msg || 'account restricted', {
+      status,
+      code: code || 11140,
+      kind: 'restricted',
+      retryable: false,
     })
   }
   if (code === 11128) {

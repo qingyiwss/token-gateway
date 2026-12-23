@@ -16,6 +16,7 @@ import { comboNameOf, planComboAttempts } from '../combo.js'
 import { getProvider, hasProvider } from '../providers/registry.js'
 import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
 import { checkModelAllowed } from '../tenant.js'
+import { capabilitiesOf } from '../settings/channel-capabilities.js'
 import { notifyWebhook } from '../breaker.js'
 import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
@@ -164,9 +165,11 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   // 024：最后一次尝试的真实渠道/账号，供失败出口 track 使用（不再默认 buddy / -）。
   let lastProvider = null
   let lastAccount = null
-  // 027：raccoon 首个风控受限——本次请求整个停止，不再尝试后续成员/账号。
+  // 027：首个风控受限——本次请求整个停止，不再尝试后续成员/账号（是否连渠道一起暂停由能力表决定）。
   let restrictedStop = false
   let restrictedBlockUntil = 0
+  /** 触发整渠道暂停的渠道 id，失败出口按它回报（不再写死 raccoon）。 */
+  let pausedChannel = ''
 
   for (const step of plan) {
     if (restrictedStop) break
@@ -188,7 +191,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     // 所以先在本渠道内把号试完：b1 限流时应该试 b2、b3，而不是换渠道。
     const provider = getProvider(step.provider)
     const tried = new Set()
-    const comboQueueTimeoutMs = Number(settings.raccoonQueueTimeoutMs) > 0 ? Number(settings.raccoonQueueTimeoutMs) : 30_000
+    // 031：排队预算按成员渠道取（此前写死读 raccoonQueueTimeoutMs，buddy 成员会用商汤的预算）。
+    const comboQueueTimeoutMs = (await pool.queueTimeoutMsFor?.(step.provider)) || 30_000
     let comboQueuedRetries = 0
     let comboQueuedWaitedMs = 0
     let comboWaitBeforeNext = 0
@@ -254,6 +258,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         })
         await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
 
+        // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
+        pool.noteSpend(picked.account.id, outcome.credit ?? 0)
         log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
         track({
           ok: outcome.ok === true,
@@ -290,8 +296,9 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             errorCode: Number(error?.code ?? 200109),
             reason: error?.message ?? '',
           }).catch(() => null)
-          if (restrictedChannel === 'raccoon') {
-            // 027：raccoon 首个受限即停渠道、本次不换号
+          if (capabilitiesOf(restrictedChannel).channelPauseOnRestricted) {
+            // 027：商汤首个受限即停渠道、本次不换号
+            pausedChannel = restrictedChannel
             const pausedUntil = await pauseChannelOnRestricted(ctx, restrictedChannel, error).catch(() => 0)
             const accountState = (await store?.read?.().catch(() => null))?.accounts
               ?.find(entry => entry.id === picked.account.id)
@@ -301,7 +308,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             restrictedStop = true
             break
           }
-          await maybePauseChannelForBurst(ctx, step.provider, error).catch(() => null)
+          // 031：非商汤渠道（buddy 的 11140）只记账号受限，本次不换号、也不暂停渠道。
+          break
         }
 
         if (error?.kind === 'queued') {
@@ -325,7 +333,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             const configured = Number(settings.raccoonModelRateLimitMs)
             if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
           }
-          await pool.reportLimited(picked.account.id, step.model, resetAtMs, error.status ?? null).catch(() => null)
+          await pool.reportLimited(picked.account.id, step.model, resetAtMs, error.status ?? null, error.quota === true).catch(() => null)
           log(`[combo] ${name} 账号 ${picked.account.nickname} 对 ${step.model} 限流，换号重试`)
           continue
         }
@@ -372,22 +380,23 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   // 027：raccoon 首个受限 → 429 account_restricted（与直连路径一致），reset_at 为暂停截止时刻
   if (restrictedStop) {
     const accounts = (await store?.read?.().catch(() => null))?.accounts ?? []
-    const raccoonCount = accounts.filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === 'raccoon').length
+    const stoppedChannel = pausedChannel || 'raccoon'
+    const stoppedCount = accounts.filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === stoppedChannel).length
     track({
       ok: false,
       status: 429,
       errorKind: 'rate_limited',
       model,
-      provider: 'raccoon',
+      provider: stoppedChannel,
       account: lastAccount ?? undefined,
       errorCode: 'account_restricted',
-      errorMessage: `raccoon 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
+      errorMessage: `${stoppedChannel} 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
     })
     unavailable(res, name, {
       reason: 'account_restricted',
       resetAt: restrictedBlockUntil,
-      count: raccoonCount,
-      provider: 'raccoon',
+      count: stoppedCount,
+      provider: stoppedChannel,
     })
     return
   }

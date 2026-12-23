@@ -1,6 +1,5 @@
 import { recordUsage, maybePrune, DEFAULT_MAX_ROWS } from '../usage.js'
 import { checkModelAllowed, checkQuota } from '../tenant.js'
-import { UpstreamError } from '../upstream.js'
 import { isComboModel } from '../combo.js'
 import { getProvider, hasProvider } from '../providers/registry.js'
 import { classifyHighRisk, notifyWebhook } from '../breaker.js'
@@ -17,6 +16,7 @@ import {
   unavailableMessage,
 } from './errors.js'
 import { handleComboChat, maybePauseChannelForBurst, pauseChannelOnRestricted } from './combo.js'
+import { capabilitiesOf } from '../settings/channel-capabilities.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
@@ -183,8 +183,11 @@ export async function handleChat(ctx, req, res, body, tenant) {
   let capacityTimedOut = false
   // 027：raccoon 首个风控受限后，本次请求不再换号重试，记录暂停截止时刻供 429 出口使用。
   let restrictedBlockUntil = 0
-  // 019：排队（10605/isQueued）等待重试：最多 3 次，不占 maxRetries，总等待受 raccoonQueueTimeoutMs 限制。
-  const queueTimeoutMs = Number(settings.raccoonQueueTimeoutMs) > 0 ? Number(settings.raccoonQueueTimeoutMs) : 30_000
+  /** 触发整渠道暂停的渠道 id（027 的商汤止损；由能力表决定，出口按它回报）。 */
+  let restrictedChannel = ''
+  // 019：排队（10605/isQueued）等待重试：最多 3 次，不占 maxRetries，总等待受该渠道的排队预算限制
+  // （031 起按 picked 账号所属渠道取，buddy 与商汤可以分别配；进排队分支时刷新）。
+  let queueTimeoutMs = 30_000
   let queuedRetries = 0
   let queuedWaitedMs = 0
   let queuedExhausted = false
@@ -250,6 +253,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
       await pool
         .reportSuccess(picked.account.id, model)
         .catch(error => log(`[chat] 记成功失败（不影响本次响应）：${error?.message ?? error}`))
+      // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
+      pool.noteSpend(picked.account.id, outcome.credit ?? 0)
       log(`[chat] model=${model} account=${picked.account.nickname} stream=${wantsStream}`)
       track({
         ok: outcome.ok === true,
@@ -286,8 +291,9 @@ export async function handleChat(ctx, req, res, body, tenant) {
           errorCode: Number(error?.code ?? 200109),
           reason: error?.message ?? '',
         }).catch(() => null)
-        if (channelId === 'raccoon') {
-          // 027：raccoon 首个 200109/200108 立即止损——暂停整条渠道、本次不换号。
+        if (capabilitiesOf(channelId).channelPauseOnRestricted) {
+          // 027：商汤首个 200109/200108 立即止损——暂停整条渠道、本次不换号。
+          restrictedChannel = channelId
           const pausedUntil = await pauseChannelOnRestricted(ctx, channelId, error).catch(() => 0)
           const accountState = (await store.read().catch(() => null))?.accounts
             ?.find(entry => entry.id === picked.account.id)
@@ -297,9 +303,10 @@ export async function handleChat(ctx, req, res, body, tenant) {
           log(`[chat] 账号 ${picked.account.nickname} 风控受限，${channelId} 暂停至 ${new Date(restrictedBlockUntil).toLocaleString('zh-CN')}，本次不换号`)
           break
         }
-        await maybePauseChannelForBurst(ctx, channelId, error).catch(() => null)
-        log(`[chat] 账号 ${picked.account.nickname} 风控受限，账号级冷却后换号重试`)
-        continue
+        // 031：非商汤渠道的账号级风控（buddy 11140）也只冷却这个号、本次不换号——
+        // 换号继续打只会把风控标记扩散到更多号。
+        log(`[chat] 账号 ${picked.account.nickname} 风控受限，账号级冷却，本次不换号`)
+        break
       }
 
       const risk = classifyHighRisk(Number(error?.status ?? 0), String(error?.rawBody ?? error?.message ?? ''))
@@ -343,6 +350,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
 
       // 019：排队不算失败，释放账号等待一会儿再试（不占 maxRetries）。
       if (error?.kind === 'queued') {
+        queueTimeoutMs = (await pool.queueTimeoutMsFor?.(picked.account.provider)) || 30_000
         const waitMs = Math.max(0, Math.min(Number(error.retryAfterMs) || 0, QUEUE_MAX_DELAY_MS))
         if (queuedRetries < 3 && queuedWaitedMs + waitMs <= queueTimeoutMs && signal?.aborted !== true) {
           queuedRetries += 1
@@ -376,7 +384,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
           const configured = Number(settings.raccoonModelRateLimitMs)
           if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
         }
-        await pool.reportLimited(picked.account.id, model, resetAtMs, error.status ?? null)
+        await pool.reportLimited(picked.account.id, model, resetAtMs, error.status ?? null, error.quota === true)
         log(`[chat] 账号 ${picked.account.nickname} 对 ${model} 限流，换号重试`)
         continue
       }
@@ -408,21 +416,22 @@ export async function handleChat(ctx, req, res, body, tenant) {
 
   if (restrictedBlockUntil > 0) {
     const state = await store.read().catch(() => null)
-    const raccoonCount = (state?.accounts ?? []).filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === 'raccoon').length
+    const pausedChannel = restrictedChannel || 'raccoon'
+    const pausedCount = (state?.accounts ?? []).filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === pausedChannel).length
     track({
       ok: false,
       status: 429,
       errorKind: 'rate_limited',
-      provider: 'raccoon',
+      provider: pausedChannel,
       account: lastAccount ?? undefined,
       errorCode: 'account_restricted',
-      errorMessage: `raccoon 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
+      errorMessage: `${pausedChannel} 账号被上游风控受限，渠道暂停至 ${new Date(restrictedBlockUntil).toISOString()}`,
     })
     unavailable(res, model, {
       reason: 'account_restricted',
       resetAt: restrictedBlockUntil,
-      count: raccoonCount,
-      provider: 'raccoon',
+      count: pausedCount,
+      provider: pausedChannel,
     })
     return
   }
@@ -499,7 +508,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
     }
   }
 
-  if (lastError instanceof UpstreamError && lastError.kind === 'rate_limited') {
+  // 各渠道错误类不同（UpstreamError / RaccoonError / CodeartsError），只按契约字段判断。
+  if (lastError?.kind === 'rate_limited') {
     track({
       ok: false,
       status: 429,
@@ -513,7 +523,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
     return
   }
 
-  const status = lastError instanceof UpstreamError && lastError.status === 429 ? 429 : 502
+  const status = lastError?.status === 429 ? 429 : 502
   const errorKind = lastError?.kind === 'template_blocked' ? 'template_blocked' : 'upstream_error'
   track({
     ok: false,

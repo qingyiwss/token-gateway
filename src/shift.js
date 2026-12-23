@@ -1,11 +1,16 @@
 /**
- * 027：raccoon 时段独占轮值状态存储。
+ * 031：渠道「当前槽位」状态存储（028 的 raccoon 独占轮值演化而来）。
  *
- * 同一时刻只有一个「值班」账号承接请求，连续独占 raccoonShiftMs 后才交班。
- * 状态落盘（data/raccoon-shift.json），重启不丢。与 ChannelStore 一样用
- * 临时文件 + rename 原子写；读失败视为空状态，不抛错。
+ * 每个渠道同一时刻只有一个槽位账号承接请求；该号累计消耗满重评步长（或不可用）
+ * 才重新选号。状态落盘（data/raccoon-shift.json 文件名保留，避免线上迁移），
+ * 重启不丢。与 ChannelStore 一样用临时文件 + rename 原子写；读失败视为空状态，不抛错。
  *
- * 结构：{ providers: { [providerId]: { holderId, since, until, lastHolderId } } }
+ * 结构：{ providers: { [providerId]: { holderId, since, spent, spendBase, spendDay, lastHolderId, until } } }
+ * - spent：本步内已消耗积分，重评时归零
+ * - spendBase / spendDay：账单差计数渠道（商汤）的对账基线——spendDay 是 spendBase 当天
+ *   的北京日键，today 超过 spendBase 的部分累加进 spent；必须落盘，否则重启后跨日累计失效
+ * - until：已废弃，恒写 0（旧文件里的值不再参与任何判定）
+ * - lastHolderId：上一次重评前的槽位号，只用于交班归因
  */
 
 import fs from 'node:fs/promises'
@@ -49,7 +54,10 @@ export class ShiftStore {
     return {
       holderId: entry.holderId ?? null,
       since: Number(entry.since ?? 0),
-      until: Number(entry.until ?? 0),
+      spent: Number(entry.spent ?? 0),
+      spendBase: Number(entry.spendBase ?? 0),
+      spendDay: typeof entry.spendDay === 'string' ? entry.spendDay : '',
+      until: 0,
       lastHolderId: entry.lastHolderId ?? null,
     }
   }
@@ -62,7 +70,10 @@ export class ShiftStore {
       draft.providers[id] = {
         holderId: entry?.holderId ?? null,
         since: Number(entry?.since ?? 0),
-        until: Number(entry?.until ?? 0),
+        spent: Number(entry?.spent ?? 0),
+        spendBase: Number(entry?.spendBase ?? 0),
+        spendDay: typeof entry?.spendDay === 'string' ? entry.spendDay : '',
+        until: 0,
         lastHolderId: entry?.lastHolderId ?? null,
       }
       await fs.mkdir(path.dirname(this.#file), { recursive: true })

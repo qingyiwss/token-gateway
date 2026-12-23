@@ -266,7 +266,7 @@ async function main() {
     await ledgerScheduler.runNow('catch-up')
   }
 
-  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, scheduler, billing, log })
+  const { server, primeKeys, listen } = createServer({ config, pool, store, usageDb, comboStore, channelStore, scheduler, ledgerScheduler, billing, log })
   primeKeys(settings)
   const address = await listen()
 
@@ -295,7 +295,7 @@ async function main() {
       await pool.refreshTripped().catch(() => null)
       await pool.warmBalances().catch(() => null)
       // 030：商汤今日消耗只能在这里刷新——选号路径只读缓存（每轮 pick 打账单会被风控）。
-      if (Number(settings.raccoonDailyQuota ?? 0) > 0) {
+      if (Number(settings.raccoonSpendStep ?? 0) > 0) {
         const raccoon = (await store.read()).accounts.filter(account =>
           String(account.provider ?? '') === 'raccoon' && account.enabled !== false)
         for (const account of raccoon) {

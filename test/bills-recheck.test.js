@@ -15,7 +15,9 @@ function loadView(payloads) {
   let apiCalls = 0
   const sandbox = {
     state: { adminKey: 'k', accounts: [], providers: [], channels: [] },
-    $: () => ({ innerHTML: '', textContent: '' }),
+    $: () => ({ innerHTML: '', textContent: '', hidden: false }),
+    // 031：loadAccounts 末尾会按渠道同步签到按钮，需要查询 DOM
+    document: { querySelectorAll: () => [] },
     escapeHtml: value => String(value ?? ''),
     renderAccounts: () => {},
     renderKpi: () => {},

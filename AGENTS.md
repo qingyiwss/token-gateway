@@ -101,8 +101,10 @@
 - 全部测试离线，不碰网络。真实账号只用于**人工**验证，不写进测试。
 - `npm test`（node:test）、`node scripts/ui-lint.mjs src/ui.html`、
   `bash scripts/check-redaction.sh` 三道门禁必须全过。
-- UI 改动**必须用真实浏览器点一遍**（playwright）。语法检查与 DOM 存在性检查
-  抓不到「元素在但 JS 崩了」——这种 bug 已经漏过一次。
+- UI 改动**必须用真实浏览器点一遍**：`node scripts/ui-smoke.mjs`（或 `npm run ui:smoke`）。
+  它会用 node:http 打桩接口、启动本机 Chrome 走一遍所有视图与关键元素，
+  找不到浏览器时打印「跳过」并退出 0（CI 里可设 `CBG_CHROME` 指定路径）。
+  语法检查与 DOM 存在性检查抓不到「元素在但 JS 崩了」——这种 bug 已经漏过一次。
 
 ## 相关文档
 

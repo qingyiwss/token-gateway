@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id)
 // ── 视图切换 ────────────────────────────────────────────
 // 用 hash 记录当前视图，刷新后停在原处。
-const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access']
+const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access', 'settings', 'notify']
 
 // 各视图切入时的后台刷新（不 await、不阻塞切换动画）。
 const VIEW_REFRESH = {
@@ -11,6 +11,8 @@ const VIEW_REFRESH = {
   combos: () => void loadCombos(),
   usage: () => void loadUsage(),
   access: () => void loadChannels(),
+  settings: () => void loadChannelSettings(),
+  notify: () => void loadNotifySettings(),
 }
 
 function showView(name, { focus = false } = {}) {
@@ -91,7 +93,12 @@ async function api(path, options = {}) {
   const text = await response.text()
   let payload = null
   try { payload = text ? JSON.parse(text) : null } catch { payload = { error: text } }
-  if (!response.ok) throw new Error(payload?.error ?? payload?.message ?? ('HTTP ' + response.status))
+  if (!response.ok) {
+    const error = new Error(payload?.error ?? payload?.message ?? ('HTTP ' + response.status))
+    // 031：参数校验失败会带 errors[]，逐条显示比「保存失败」有用得多
+    if (Array.isArray(payload?.errors)) error.details = payload.errors
+    throw error
+  }
   return payload
 }
 

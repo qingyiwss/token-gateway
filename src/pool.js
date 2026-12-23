@@ -13,6 +13,8 @@
 
 import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError, fetchCreditBalance } from './upstream.js'
 import { getProvider, hasProvider } from './providers/registry.js'
+import { beijingDayKey } from './claim/raccoon.js'
+import { capabilitiesOf, slotChannelIds } from './settings/channel-capabilities.js'
 
 /** token 剩余不足这么多就先续期，避免在请求中途过期。 */
 const REFRESH_AHEAD_MS = 10 * 60 * 1000
@@ -47,22 +49,27 @@ const RESTRICTED_MAX_MS = 24 * 3600 * 1000
 /** 全渠道账号在此时长内陆续受限，视为整体风控，需要自动暂停渠道。 */
 const RESTRICTED_BURST_WINDOW_MS = 10 * 60 * 1000
 
-/** raccoon 并发节流默认值（018）：配置缺失时兜底。 */
+/** 渠道并发节流默认值（018/031）：配置缺失时兜底。 */
 const DEFAULT_RACCOON_MAX_CONCURRENCY = 3
-const DEFAULT_RACCOON_QUEUE_TIMEOUT_MS = 30_000
+const DEFAULT_BUDDY_MAX_CONCURRENCY = 5
+const DEFAULT_QUEUE_TIMEOUT_MS = 30_000
 
-/** 024：每账号节流默认值（仅 raccoon）。最小间隔、每小时上限、风控恢复后的降速期；0 = 关闭。 */
-// 028：独占轮值下小时上限会把值班号卡在 40 次就交班，默认关闭（0）；最小间隔对齐参考项目取 1000ms。
+/** 024/031：每账号节流默认值。最小间隔、每小时上限、风控恢复后的降速期；0 = 关闭。 */
+// 028：小时上限会把槽位号卡住，默认关闭（0）；最小间隔对齐参考项目取 1000ms。
 const DEFAULT_RACCOON_MIN_INTERVAL_MS = 1_000
-const DEFAULT_RACCOON_HOURLY_LIMIT = 0
-const DEFAULT_RACCOON_RAMP_UP_MS = 30 * 60 * 1000
-/** 027：时段独占轮值默认值（12 小时换班）与受限恢复错峰上限（30 分钟）。 */
-const DEFAULT_RACCOON_SHIFT_MS = 12 * 3600 * 1000
+const DEFAULT_BUDDY_MIN_INTERVAL_MS = 500
+const DEFAULT_HOURLY_LIMIT = 0
+const DEFAULT_RAMP_UP_MS = 30 * 60 * 1000
+/** 027：受限恢复错峰上限（30 分钟）。 */
 const DEFAULT_RACCOON_RESTRICTED_OFFSET_MS = 30 * 60 * 1000
-/** 030：每号每日积分额度，默认 300 与商汤每日发放量一致（0 = 关闭额度交班）。 */
-const DEFAULT_RACCOON_DAILY_QUOTA = 300
-/** 030：402 上报的有效期——这段时间内的交班原因优先判「额度烧完」，不被缓存里的旧账单覆盖。 */
-const QUOTA_REPORT_MEMORY_MS = 5 * 60 * 1000
+/** 031：风控受限冷却。buddy 用配置（默认 2h）；商汤按错误码（200109=3h / 200108=12h）。 */
+const DEFAULT_RACCOON_RESTRICTED_PAUSE_MS = 30 * 60 * 1000
+const DEFAULT_BUDDY_RESTRICTED_PAUSE_MS = 2 * 3600 * 1000
+/** 031：重评步长（积分）——槽位号累计消耗满这个数就重新选号。不是每日额度，不跨日归零。 */
+const DEFAULT_RACCOON_SPEND_STEP = 300
+const DEFAULT_BUDDY_SPEND_STEP = 100
+/** 031：spent 落盘节流窗口（重启最多丢这么久）。 */
+const SLOT_FLUSH_MS = 5 * 1000
 /** 每小时上限的滑动窗口长度。 */
 const HOURLY_WINDOW_MS = 60 * 60 * 1000
 
@@ -98,6 +105,32 @@ const BALANCE_ERROR_TTL_MS = 5 * 1000
 function providerOf(account) {
   const id = String(account?.provider ?? 'buddy')
   return hasProvider(id) ? getProvider(id) : null
+}
+
+/**
+ * 031：余额包到期时刻（毫秒）。
+ * 上游字段可能是毫秒数、秒数或 ISO 字符串；认不出返回 null（调用方按「未知」排后）。
+ */
+function expireAtOf(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e12 ? value : value * 1000
+  }
+  if (typeof value === 'string' && value !== '') {
+    const at = Date.parse(value)
+    return Number.isFinite(at) ? at : null
+  }
+  return null
+}
+
+/** 031：按渠道分组（保持入参顺序）。 */
+function groupByProvider(accounts) {
+  const groups = new Map()
+  for (const account of accounts) {
+    const id = String(account.provider ?? 'buddy')
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(account)
+  }
+  return groups
 }
 
 /** 渠道身份键；不认识的渠道按 Buddy 规则（跑在本地判断里，不能抛）。 */
@@ -232,7 +265,7 @@ export class Pool {
   #recentPicks = new Map()
   #rampUntil = new Map()
 
-  constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null, ledger = null, spend = null }) {
+  constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null, ledger = null, spend = null, balanceOf = null }) {
     this.#store = store
     this.#channelStore = channelStore
     this.#log = log
@@ -240,7 +273,11 @@ export class Pool {
     this.#shiftStore = shiftStore
     this.#ledger = ledger
     this.#spendOf = spend
+    this.#balanceLookup = balanceOf
   }
+
+  /** 031：余额查询的注入点（测试离线验到期排序用）；为 null 时走真实上游。 */
+  #balanceLookup = null
 
   /** 渠道熔断状态。为 null 时不做熔断过滤（测试/降级场景）。 */
   #channelStore = null
@@ -257,10 +294,11 @@ export class Pool {
   /** 030：同步读「某账号今日已用积分」的注入函数（billing.todaySpendOf）；为 null 时不按额度交班。 */
   #spendOf = null
 
-  /** 030：最近一次交班原因（给管理台解释「为什么换号」）。 */
+  /** 031：最近一次换号原因（给管理台解释「为什么换号」）。 */
   #shiftReasons = new Map()
-  /** 030：最近一次 402（额度耗尽）上报的账号与时刻——交班原因重算时优先采信它。 */
-  #quotaReported = new Map()
+  /** 031：spent 的落盘节流时刻与待落盘定时器（按渠道）。 */
+  #slotFlushAt = new Map()
+  #slotTimers = new Map()
 
   /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
   #balances = new Map()
@@ -281,6 +319,11 @@ export class Pool {
 
     let value = null
     try {
+      if (this.#balanceLookup !== null) {
+        value = await this.#balanceLookup(account)
+        this.#balances.set(account.id, { at: now, value })
+        return value
+      }
       // 按账号归属的渠道查余额。未注册的渠道（降级插件后残留的账号）直接当查询失败，
       // 不让它阻断选号。
       const providerId = String(account.provider ?? 'buddy')
@@ -458,16 +501,24 @@ export class Pool {
   async list() {
     const state = await this.#store.read()
     const now = Date.now()
-    const settings = await this.#raccoonSettings()
-    const shiftEnabled = this.#shiftActive(settings)
-    let raccoonHolder = null
-    if (shiftEnabled) {
-      await this.#ensureShiftLoaded('raccoon')
-      // 与 pick 同一套判定：到期/不可用即视为交班给下一个可用账号（只读，不写盘）。
-      raccoonHolder = this.#effectiveShift(state.accounts, now, settings, null)?.holderId ?? null
+    const providers = [...new Set(state.accounts.map(account => String(account.provider ?? 'buddy')))]
+    const slots = new Map()
+    for (const providerId of providers) {
+      const settings = await this.#channelSettings(providerId)
+      if (!this.#slotActive(settings)) { slots.set(providerId, null); continue }
+      await this.#ensureSlotLoaded(providerId)
+      const entry = this.#slotOf(providerId)
+      const holder = entry?.holderId ? state.accounts.find(account => account.id === entry.holderId) ?? null : null
+      slots.set(providerId, {
+        holderId: entry?.holderId ?? null,
+        since: Number(entry?.since ?? 0),
+        spent: holder === null ? Number(entry?.spent ?? 0) : this.#slotSpent(settings, entry, holder, now),
+        step: settings.spendStep,
+      })
     }
     return state.accounts.map(account => {
-      const isRaccoon = String(account.provider ?? 'buddy') === 'raccoon'
+      const provider = String(account.provider ?? 'buddy')
+      const slot = slots.get(provider) ?? null
       const expiresAt = expiresAtFor(account)
       const limits = Object.entries(account.limits ?? {})
         .filter(([, resetAt]) => Number(resetAt) > now)
@@ -492,10 +543,13 @@ export class Pool {
         restrictedReason: account.restrictedReason ?? null,
         authFailures: Number(account.authFailures ?? 0),
         lastError: account.lastError ?? null,
-        // 027：只读轮值状态（不含凭据）：值班中 / 排队 / 关闭
-        shift: isRaccoon && shiftEnabled
-          ? (raccoonHolder === account.id ? 'holder' : 'waiting')
-          : 'off',
+        // 031：账号级额度耗尽（402），到点自动恢复；不再写进 limits（模型级）。
+        quotaExhaustedUntil: Number(account.quotaExhaustedUntil ?? 0),
+        // 031：槽位状态（两渠道统一）：holder / waiting / off，以及本步已消耗 / 步长。
+        shift: slot === null ? 'off' : (slot.holderId === account.id ? 'holder' : 'waiting'),
+        slotSpent: slot !== null && slot.holderId === account.id ? slot.spent : null,
+        slotStep: slot === null ? null : slot.step,
+        slotSince: slot !== null && slot.holderId === account.id ? slot.since : null,
       }
     })
   }
@@ -507,34 +561,54 @@ export class Pool {
    * @param exclude 已试过、本次请求内不该再选的账号 id
    * @returns {{ account, credential }} ；没有任何可用账号时返回 null
    */
-  async #raccoonSettings() {
+  /**
+   * 031：渠道级参数（两渠道同一套形状，键前缀 buddy/raccoon）。
+   *
+   * 只有配置里显式给出该渠道的步长键（生产 config.js 总会给）才启用槽位；
+   * 未提供配置字段的嵌入式/测试池保持按请求轮换、无节流。
+   */
+  async #channelSettings(providerId) {
+    const id = String(providerId)
+    // 031：能力（是否槽位/计数来源/恢复时刻/间隔语义）全部查表，见 channel-capabilities.js。
+    // codearts 等未启用槽位的渠道沿用 raccoon 那组键与默认值，随后被中性化。
+    const caps = capabilitiesOf(id)
+    const usesBuddyDefaults = caps.configPrefix === 'buddy'
+    const prefix = caps.configPrefix
     let loaded = null
     if (this.#config !== null) {
       try { loaded = await this.#config.load() } catch { loaded = null }
     }
-    const concurrency = Number(loaded?.raccoonMaxConcurrency)
-    const queueTimeout = Number(loaded?.raccoonQueueTimeoutMs)
+    const read = key => Number(loaded?.[prefix + key])
+    const given = key => loaded?.[prefix + key] !== undefined
     const nonNegative = (value, fallback) => Number.isFinite(value) && value >= 0 ? value : fallback
-    return {
-      maxConcurrency: nonNegative(concurrency, DEFAULT_RACCOON_MAX_CONCURRENCY),
-      queueTimeoutMs: nonNegative(queueTimeout, DEFAULT_RACCOON_QUEUE_TIMEOUT_MS),
-      minIntervalMs: nonNegative(Number(loaded?.raccoonMinIntervalMs), DEFAULT_RACCOON_MIN_INTERVAL_MS),
-      hourlyLimit: nonNegative(Number(loaded?.raccoonHourlyLimit), DEFAULT_RACCOON_HOURLY_LIMIT),
-      rampUpMs: nonNegative(Number(loaded?.raccoonRampUpMs), DEFAULT_RACCOON_RAMP_UP_MS),
-      shiftMs: nonNegative(Number(loaded?.raccoonShiftMs), DEFAULT_RACCOON_SHIFT_MS),
-      // 030：每号每日额度（积分），默认 300 与商汤每日发放量一致。
-      // 显式配 0 = 关闭额度交班（只按台账到期排序）。
-      dailyQuota: nonNegative(Number(loaded?.raccoonDailyQuota), DEFAULT_RACCOON_DAILY_QUOTA),
-      // 只有配置里显式给出轮值项才启用 027 的轮值与恢复错峰；
-      // 未提供配置字段的嵌入式/测试池保持旧行为（按请求轮换、无偏移）。
-      shiftConfigured: loaded?.raccoonShiftMs !== undefined,
-      // 只有配置里显式给出节流项（生产 config.js 会补默认值）才启用节流；
-      // 未提供配置字段的嵌入式/测试池不节流，避免影响既有行为。
-      configured: loaded?.raccoonMinIntervalMs !== undefined || loaded?.raccoonHourlyLimit !== undefined,
+    const settings = {
+      providerId: id,
+      throttle: caps.throttle,
+      counter: caps.counter,
+      maxConcurrency: nonNegative(read('MaxConcurrency'), usesBuddyDefaults ? DEFAULT_BUDDY_MAX_CONCURRENCY : DEFAULT_RACCOON_MAX_CONCURRENCY),
+      queueTimeoutMs: nonNegative(read('QueueTimeoutMs'), DEFAULT_QUEUE_TIMEOUT_MS),
+      minIntervalMs: nonNegative(read('MinIntervalMs'), usesBuddyDefaults ? DEFAULT_BUDDY_MIN_INTERVAL_MS : DEFAULT_RACCOON_MIN_INTERVAL_MS),
+      hourlyLimit: nonNegative(read('HourlyLimit'), DEFAULT_HOURLY_LIMIT),
+      rampUpMs: nonNegative(read('RampUpMs'), DEFAULT_RAMP_UP_MS),
+      restrictedPauseMs: nonNegative(read('RestrictedPauseMs'), usesBuddyDefaults ? DEFAULT_BUDDY_RESTRICTED_PAUSE_MS : DEFAULT_RACCOON_RESTRICTED_PAUSE_MS),
+      spendStep: nonNegative(read('SpendStep'), usesBuddyDefaults ? DEFAULT_BUDDY_SPEND_STEP : DEFAULT_RACCOON_SPEND_STEP),
+      slotConfigured: caps.slot && given('SpendStep'),
+      configured: caps.slot && (given('MinIntervalMs') || given('HourlyLimit')),
     }
+    // 031 只覆盖 buddy / raccoon：其它渠道（codearts）在 031 前是「无节流、无并发上限」，
+    // 这里显式还原，避免它们静默继承商汤或 buddy 的参数。
+    if (!caps.slot) {
+      return { ...settings, maxConcurrency: 0, minIntervalMs: 0, hourlyLimit: 0, rampUpMs: 0 }
+    }
+    return settings
   }
 
-  /** 027：仅按每小时上限判断账号是否耗尽（最小间隔节流不属于「不可用」，不触发换号）。 */
+  /** 031：该渠道是否启用槽位（显式配置步长；步长 0 等价于每个请求都重评）。 */
+  #slotActive(settings) {
+    return settings !== null && settings !== undefined && settings.slotConfigured === true
+  }
+
+  /** 024：仅按每小时上限判断账号是否耗尽（最小间隔节流不属于「不可用」，不触发换号）。 */
   #hourlyExhausted(accountId, now, settings) {
     const { hourlyLimit } = settings
     if (!this.#throttleActive(settings) || !(hourlyLimit > 0)) return false
@@ -544,36 +618,67 @@ export class Pool {
     return recent.length >= limit
   }
 
-  /** 027：读取某渠道轮值状态（先载入磁盘，再读内存副本）。 */
-  async #ensureShiftLoaded(providerId) {
-    if (this.#shiftMem.has(providerId)) return
+  /** 031：读取某渠道槽位状态（先载入磁盘，再读内存副本）。 */
+  async #ensureSlotLoaded(providerId) {
+    const id = String(providerId)
+    if (this.#shiftMem.has(id)) return
     let entry = null
     if (this.#shiftStore !== null) {
-      try { entry = await this.#shiftStore.readProvider(providerId) } catch { entry = null }
+      try {
+        entry = await this.#shiftStore.readProvider(id)
+      } catch (error) {
+        // 只有文件不存在才是空状态；坏文件/权限错误不能静默当成空——否则会把
+        // 磁盘上的持班者当成没有槽位，下一次选号就重新选人并写盘覆盖掉它。
+        if (error?.code === 'ENOENT') {
+          entry = null
+        } else {
+          this.#log(`[pool] 读槽位状态失败（${id}）：${error?.message ?? error}`)
+          return
+        }
+      }
     }
-    if (!this.#shiftMem.has(providerId)) this.#shiftMem.set(providerId, entry)
+    if (!this.#shiftMem.has(id)) this.#shiftMem.set(id, entry)
   }
 
-  /** 027：写轮值状态（内存立即生效，磁盘异步落盘；并发写由 ShiftStore 串行化）。 */
-  #writeShift(providerId, entry) {
-    this.#shiftMem.set(providerId, entry)
+  /** 031：槽位内存副本（同步——占位不变量要求选号前不 await）。 */
+  #slotOf(providerId) {
+    return this.#shiftMem.get(String(providerId)) ?? null
+  }
+
+  /** 031：写槽位（内存立即生效，磁盘异步落盘；并发写由 ShiftStore 串行化）。 */
+  #writeSlot(providerId, entry) {
+    const id = String(providerId)
+    this.#shiftMem.set(id, entry)
     if (this.#shiftStore !== null) {
-      this.#shiftStore.write(providerId, entry).catch(error => {
-        this.#log(`[pool] 写轮值状态失败：${error?.message ?? error}`)
+      this.#shiftStore.write(id, entry).catch(error => {
+        this.#log(`[pool] 写槽位状态失败：${error?.message ?? error}`)
       })
     }
   }
 
-  /**
-   * 027：解析 raccoon 值班账号（同步，必须在不变量要求的 await 之前完成）。
-   * - 当前值班账号仍可用且未到期 → 继续值班
-   * - 到期或不可用（受限/停用/需重登/小时上限）→ 交班给下一个可用账号，排除刚交班者
-   */
-  #shiftActive(settings) {
-    return settings.shiftConfigured === true && settings.shiftMs > 0
+  /** 031：spent 落盘节流——每个响应都会涨，但没必要每次都写文件（重启最多丢 5s）。 */
+  #flushSlot(providerId, entry) {
+    const id = String(providerId)
+    const now = Date.now()
+    const last = this.#slotFlushAt.get(id) ?? 0
+    if (now - last >= SLOT_FLUSH_MS) {
+      this.#slotFlushAt.set(id, now)
+      this.#writeSlot(id, entry)
+      return
+    }
+    if (this.#slotTimers.has(id)) return
+    const timer = setTimeout(() => {
+      this.#slotTimers.delete(id)
+      const current = this.#shiftMem.get(id)
+      if (current === undefined || current === null) return
+      this.#slotFlushAt.set(id, Date.now())
+      this.#writeSlot(id, current)
+    }, SLOT_FLUSH_MS - (now - last))
+    if (typeof timer.unref === 'function') timer.unref()
+    this.#slotTimers.set(id, timer)
   }
 
-  /** 027：账号当前是否可担任值班（停用 / 需重登 / 受限 / 达小时上限 / 对目标模型限流 均视为不可用）。 */
+  /** 031：账号当前是否可担任槽位（停用 / 需重登 / 受限 / 达小时上限 / 对目标模型限流 均视为不可用）。 */
   #shiftAccountUsable(account, now, settings, model) {
     if (account.enabled === false) return false
     if (this.#inReloginCooldown(account, now)) return false
@@ -598,6 +703,7 @@ export class Pool {
   #todaySpend(account, now) {
     if (this.#spendOf === null) return null
     try {
+      // 注入方（src/index.js）的签名是 (account, now) —— billing.todaySpendOf 自己取 account.id。
       const value = this.#spendOf(account, now)
       return Number.isFinite(value) ? value : null
     } catch {
@@ -605,101 +711,134 @@ export class Pool {
     }
   }
 
-  /** 030：今日额度是否烧完。未配置额度、或消耗未知，都不算烧完。 */
-  #quotaExhausted(account, now, settings) {
-    const quota = Number(settings?.dailyQuota ?? 0)
-    if (!(quota > 0)) return false
-    const spend = this.#todaySpend(account, now)
-    return spend !== null && spend >= quota
-  }
-
-  /** 027：选出值班账号（只读，不写盘）：未到期且可用则续任，否则交班给下一个可用账号。 */
-  #nextShiftHolder(providerId, usable, now, settings) {
-    const entry = this.#shiftMem.get(providerId) ?? null
-    const isUsable = id => usable.some(account => account.id === id)
-    if (entry !== null && entry.holderId && entry.until > now && isUsable(entry.holderId)) {
-      return { holderId: entry.holderId, changed: false, previous: entry.lastHolderId ?? null }
-    }
-    const previous = entry?.holderId ?? entry?.lastHolderId ?? null
-    const ordered = [...usable].sort((a, b) => {
-      // 030：超额账号已在 #effectiveShift 里被滤掉（全超额才有它们在列表里，
-      // 那时两者的键恒等），所以排序只按「谁会先作废」——最近到期的那批优先烧；
-      // 无台账的排在已知之后。
-      const expireA = this.#ledgerNextExpire(a.id, now)
-      const expireB = this.#ledgerNextExpire(b.id, now)
-      if (expireA !== expireB) {
-        if (expireA === null) return 1
-        if (expireB === null) return -1
-        return expireA - expireB
-      }
-      const tierA = this.#cachedBalanceTier(a.id)
-      const tierB = this.#cachedBalanceTier(b.id)
-      if (tierA !== tierB) return tierA - tierB
-      return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
-    })
-    // 030：去掉「排除上一任」的硬约束——原值班号若仍是最优（额度没烧完、到期更早）就该续任。
-    const next = ordered[0]
-    return { holderId: next.id, changed: true, previous }
-  }
-
-  /** 027：同一套值班判定（pick / list / shiftHolder / unavailableSummary 共用；只读，不写盘）。
-   *  model 传入时把「对目标模型限流」也算不可用；只读视图传 null（不按模型筛）。 */
-  #effectiveShift(accounts, now, settings, model) {
-    const entry = this.#shiftMem.get('raccoon') ?? null
-    const candidates = accounts.filter(account =>
-      String(account.provider ?? 'buddy') === 'raccoon'
-      && this.#shiftAccountUsable(account, now, settings, model))
-    if (candidates.length === 0) return null
-    // 030：额度烧完的账号只是「排在后面」，不是不可用——全烧完时总得有人接活。
-    const withinQuota = candidates.filter(account => !this.#quotaExhausted(account, now, settings))
-    const usable = withinQuota.length > 0 ? withinQuota : candidates
-    const { holderId, changed, previous } = this.#nextShiftHolder('raccoon', usable, now, settings)
-    if (!changed) return { holderId, since: entry.since, until: entry.until, changed: false, previous }
-    return { holderId, since: now, until: now + settings.shiftMs, changed: true, previous }
-  }
-
-  #resolveShift(providerId, accounts, now, settings, model, allAccounts = accounts) {
-    const shift = this.#effectiveShift(accounts, now, settings, model)
-    if (shift === null) return null
-    if (shift.changed) {
-      this.#writeShift(providerId, {
-        holderId: shift.holderId,
-        since: shift.since,
-        until: shift.until,
-        lastHolderId: shift.previous,
-      })
-      // 原值班号续任（12 小时到期后重选，R5 允许续任）不是换号，不该记一条假交班。
-      if (shift.previous !== shift.holderId) {
-        this.#noteShiftChange(providerId, shift, allAccounts, now, settings)
-      }
-    }
-    return shift.holderId
+  /** 031：账号级额度耗尽（402 上报，到点自动恢复）；与模型无关。 */
+  #quotaExhausted(account, now = Date.now()) {
+    return Number(account?.quotaExhaustedUntil ?? 0) > now
   }
 
   /**
-   * 030：记下这次交班的原因，供管理台解释。
-   * 判定顺序：原值班号额度烧完 → 受限/限流 → 到期 → 其它（排序变化）。
+   * 031：该号的「积分包最先到期时刻」（越小越先烧）。
+   *
+   * raccoon 用 030 的每日发放台账（7 天作废）；buddy 用余额缓存里的 packages
+   * （`deductionEndTime`，不是 ExpiredTime）。取不到一律 Infinity——排后，但不判不可用。
    */
-  #noteShiftChange(providerId, shift, accounts, now, settings) {
-    const previous = shift.previous === null
+  #expireKey(settings, accountId, now) {
+    if (settings.counter === 'billDelta') {
+      const value = this.#ledgerNextExpire(accountId, now)
+      return value === null ? Number.POSITIVE_INFINITY : Number(value)
+    }
+    const packages = this.#balances.get(accountId)?.value?.packages
+    if (!Array.isArray(packages)) return Number.POSITIVE_INFINITY
+    let earliest = Number.POSITIVE_INFINITY
+    for (const item of packages) {
+      if (item?.active === false) continue
+      if (!(Number(item?.remaining ?? 0) > 0)) continue
+      const at = expireAtOf(item?.deductionEndTime)
+      if (at !== null && at < earliest) earliest = at
+    }
+    return earliest
+  }
+
+  /** 031：重评排序 = 402 软排后 → 到期升 → 余额档升 → 在途升 → 最久未用升。 */
+  #orderForSlot(settings, accounts, now) {
+    return [...accounts].sort((a, b) => {
+      const quotaA = this.#quotaExhausted(a, now) ? 1 : 0
+      const quotaB = this.#quotaExhausted(b, now) ? 1 : 0
+      if (quotaA !== quotaB) return quotaA - quotaB
+      const expireA = this.#expireKey(settings, a.id, now)
+      const expireB = this.#expireKey(settings, b.id, now)
+      if (expireA !== expireB) return expireA - expireB
+      const tierA = this.#cachedBalanceTier(a.id)
+      const tierB = this.#cachedBalanceTier(b.id)
+      if (tierA !== tierB) return tierA - tierB
+      const inflightA = this.#inflight.get(a.id) ?? 0
+      const inflightB = this.#inflight.get(b.id) ?? 0
+      if (inflightA !== inflightB) return inflightA - inflightB
+      return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
+    })
+  }
+
+  /**
+   * 031：槽位内已消耗的积分。
+   *
+   * buddy 的 SSE 带 `usage.credit`，由 noteSpend() 逐请求累加；商汤 SSE 不带 credit，
+   * 只能用「账单今日消耗 − 上次重评时的基线」倒推（60s 缓存，滞后不漏）。
+   */
+  #slotSpent(settings, entry, holder, now, persist = false) {
+    const direct = Math.max(0, Number(entry?.spent ?? 0))
+    if (settings.counter !== 'billDelta') return direct
+    const today = this.#todaySpend(holder, now)
+    if (today === null) return direct
+    // 账单按北京日：跨过 0 点后 today 从 0 重计，而 spendBase 是昨天的值。
+    // 所以每次观察都把「累计总额」和「基线」成对推进——spent 写成当前总额、spendBase
+    // 写成当前 today。跨日只需把基线挪到新一天的当前值（差值为 0），昨天已观察到的
+    // 部分早已累进 spent，既不会负数被吞，也不会像 max(spent, today) 那样把当天新消耗吞掉。
+    const day = beijingDayKey(new Date(now))
+    const sameDay = entry?.spendDay === day
+    const base = sameDay ? Math.min(Number(entry?.spendBase ?? 0), today) : today
+    const total = direct + (sameDay ? Math.max(0, today - base) : 0)
+    // 只读路径（管理台 list/shiftHolder）不落盘：查看状态不该产生副作用。
+    // 选号路径（#resolveSlot）才推进基线并落盘。
+    if (persist && entry !== null && entry !== undefined
+      && (Number(entry.spent ?? 0) !== total || Number(entry.spendBase ?? 0) !== today || entry.spendDay !== day)) {
+      this.#flushSlot(settings.providerId, { ...entry, spent: total, spendBase: today, spendDay: day })
+    }
+    return total
+  }
+
+  /**
+   * 031：解析当前槽位账号（同步，必须在不变量要求的 await 之前完成）。
+   * - 槽位号在候选中且本步消耗未达步长 → 继续用它（不排序）
+   * - 否则重评：候选 = 该渠道全部可用号（不按额度剔除），按 #orderForSlot 取第一个
+   * - 选出来的可能就是原槽位号 → 只把 spent 归零，不记交班
+   */
+  #resolveSlot(settings, accounts, now, model, allAccounts, exclude = new Set()) {
+    const providerId = settings.providerId
+    const usable = accounts.filter(account =>
+      !exclude.has(account.id) && this.#shiftAccountUsable(account, now, settings, model))
+    if (usable.length === 0) return null
+    const entry = this.#slotOf(providerId)
+    const holder = entry?.holderId ? usable.find(account => account.id === entry.holderId) ?? null : null
+    // persist=true：选号路径观察到的账单消耗要推进基线（否则 spent 永远停在旧值）。
+    if (holder !== null && this.#slotSpent(settings, entry, holder, now, true) < settings.spendStep) {
+      return holder.id
+    }
+    const next = this.#orderForSlot(settings, usable, now)[0]
+    // 402 会先把 holderId 清空再留 lastHolderId：原因判定要认得出「刚刚是谁被额度踢掉」，
+    // 否则一次 402 换号在管理台上会显示成「首次选定」。
+    const previous = entry?.holderId ?? entry?.lastHolderId ?? null
+    const changed = next.id !== previous
+    this.#writeSlot(providerId, {
+      holderId: next.id,
+      since: changed ? now : Number(entry?.since ?? now),
+      spent: 0,
+      // 商汤的消耗是账单差：重评时把当前账单值记成基线，下一段从 0 算。
+      spendBase: settings.counter === 'billDelta' ? (this.#todaySpend(next, now) ?? 0) : 0,
+      spendDay: beijingDayKey(new Date(now)),
+      lastHolderId: changed ? previous : (entry?.lastHolderId ?? null),
+    })
+    if (changed) this.#noteShiftChange(providerId, next.id, previous, allAccounts, now, settings)
+    return next.id
+  }
+
+  /** 031：记下这次重评换号的原因，供管理台解释。 */
+  #noteShiftChange(providerId, holderId, previousId, accounts, now, settings) {
+    const previous = previousId === null
       ? null
-      : accounts.find(account => account.id === shift.previous) ?? null
+      : accounts.find(account => account.id === previousId) ?? null
     let reason = 'initial'
     if (previous !== null) {
-      // 402 的上报比账单缓存更权威：TTL 内账单仍显示 299.x，重算会把 quota 改写成 reorder。
-      const quotaAt = this.#quotaReported.get(previous.id) ?? 0
-      if (quotaAt > now - QUOTA_REPORT_MEMORY_MS) reason = 'quota'
-      else if (this.#quotaExhausted(previous, now, settings)) reason = 'quota'
+      if (this.#quotaExhausted(previous, now)) reason = 'quota'
       else if (Number(previous.restrictedUntil ?? 0) > now) reason = 'restricted'
       else if (!this.#shiftAccountUsable(previous, now, settings, null)) reason = 'unavailable'
       else reason = 'reorder'
     }
     this.#shiftReasons.set(String(providerId), {
-      reason, at: now, holderId: shift.holderId, previous: shift.previous,
+      reason, at: now, holderId, previous: previousId,
     })
   }
 
-  /** 030：最近一次交班原因（只读，供 /accounts）。 */
+  /** 030：最近一次换号原因（只读，供 /accounts）。 */
   shiftReason(providerId) {
     return this.#shiftReasons.get(String(providerId)) ?? null
   }
@@ -718,16 +857,55 @@ export class Pool {
     }
   }
 
-  /** 027：管理台只读查询当前值班账号（统一入口，渠道与账号列表共用）。 */
+  /** 031：管理台只读查询当前槽位（两渠道统一入口）。 */
   async shiftHolder(providerId, now = Date.now()) {
-    const settings = await this.#raccoonSettings()
-    if (!this.#shiftActive(settings)) return null
+    const settings = await this.#channelSettings(providerId)
+    if (!this.#slotActive(settings)) return null
     const id = String(providerId)
-    await this.#ensureShiftLoaded(id)
+    await this.#ensureSlotLoaded(id)
+    const entry = this.#slotOf(id)
+    if (entry === null || entry.holderId === null || entry.holderId === undefined) return null
     const state = await this.#store.read()
-    const shift = this.#effectiveShift(state.accounts, now, settings, null)
-    if (shift === null) return null
-    return { provider: id, holderId: shift.holderId, since: shift.since, until: shift.until }
+    const holder = state.accounts.find(account => account.id === entry.holderId) ?? null
+    return {
+      provider: id,
+      holderId: entry.holderId,
+      since: Number(entry.since ?? 0),
+      spent: holder === null ? Number(entry.spent ?? 0) : this.#slotSpent(settings, entry, holder, now),
+      step: settings.spendStep,
+    }
+  }
+
+  /**
+   * 031：该渠道的排队等待预算（019 的 queued 重试与组合内的排队共用），取不到退回 30 秒。
+   * 之前 chat/combo 都写死读 `raccoonQueueTimeoutMs`，buddy 成员会用商汤的预算。
+   */
+  async queueTimeoutMsFor(providerId) {
+    try {
+      const settings = await this.#channelSettings(providerId)
+      const value = Number(settings?.queueTimeoutMs)
+      return Number.isFinite(value) && value > 0 ? value : DEFAULT_QUEUE_TIMEOUT_MS
+    } catch {
+      return DEFAULT_QUEUE_TIMEOUT_MS
+    }
+  }
+
+  /**
+   * 031：记一次消耗（buddy 的 SSE 带 usage.credit；商汤走账单差，不调这里）。
+   * 只有当前槽位号才累计；达到步长后由下一次 pick 重评。
+   */
+  noteSpend(accountId, credit) {
+    const amount = Number(credit)
+    if (!Number.isFinite(amount) || amount <= 0) return
+    const id = String(accountId)
+    for (const [providerId, entry] of this.#shiftMem) {
+      if (entry === null || entry?.holderId !== id) continue
+      // 只有按 SSE credit 计数的渠道才在这里累加；账单差渠道由 #slotSpent 倒推。
+      if (capabilitiesOf(providerId).counter !== 'usage') continue
+      const next = { ...entry, spent: Number(entry.spent ?? 0) + amount }
+      this.#shiftMem.set(providerId, next)
+      this.#flushSlot(providerId, next)
+    }
   }
 
   /** 024：账号固定的抖动比例（0–25%），按账号 id 确定性派生，避免每次选号抖动不同。 */
@@ -753,13 +931,14 @@ export class Pool {
    * 默认值）——未配置的嵌入式/测试池保持原行为。
    */
   #throttleActive(settings) {
+    if (settings === null || settings === undefined) return false
     return settings.configured === true && (settings.minIntervalMs > 0 || settings.hourlyLimit > 0)
   }
 
   /** 024：该账号此刻是否被节流；被节流时返回最早可再次请求的时刻。 */
   #throttledAt(accountId, now, settings) {
-    const { minIntervalMs, hourlyLimit } = settings
     if (!this.#throttleActive(settings)) return null
+    const { minIntervalMs, hourlyLimit } = settings
     if (!(minIntervalMs > 0) && !(hourlyLimit > 0)) return null
     const ramping = (this.#rampUntil.get(accountId) ?? 0) > now
     let resetAt = 0
@@ -797,14 +976,23 @@ export class Pool {
     // 内部调用（如模型目录拉取）不占用户请求的节流预算，避免拉一次 /v1/models
     // 就把真实对话请求挡在 10s 最小间隔之外。
     const internal = opts?.internal === true
-    const throttling = await this.#raccoonSettings()
-    const shiftActive = !internal && providerFilter !== null && String(providerFilter) === 'raccoon'
-      && this.#shiftActive(throttling)
-    if (shiftActive) await this.#ensureShiftLoaded('raccoon')
-    const limit = throttling.maxConcurrency > 0 ? throttling.maxConcurrency : Infinity
+    const channelId = providerFilter !== null ? String(providerFilter) : null
+    // 031：渠道参数按渠道取（buddy 不再借商汤的并发/间隔）；混合选号时两套都载入。
+    const settingsMap = channelId !== null
+      ? new Map([[channelId, await this.#channelSettings(channelId)]])
+      : new Map(await Promise.all(slotChannelIds().map(async id => [id, await this.#channelSettings(id)])))
+    const settingsOf = provider => settingsMap.get(String(provider)) ?? null
+    const concurrencyOf = provider => {
+      const value = Number(settingsOf(provider)?.maxConcurrency ?? 0)
+      return value > 0 ? value : Infinity
+    }
+    const slotSettings = channelId !== null ? settingsMap.get(channelId) : null
+    const slotActive = !internal && this.#slotActive(slotSettings)
+    if (slotActive) await this.#ensureSlotLoaded(slotSettings.providerId)
+    const logLimit = channelId === null ? Infinity : concurrencyOf(channelId)
     const queueTimeoutMs = Number.isFinite(Number(opts?.queueTimeoutMs))
       ? Math.max(0, Number(opts.queueTimeoutMs))
-      : throttling.queueTimeoutMs
+      : Number(settingsMap.get(channelId ?? 'raccoon')?.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS)
     let deadline = null
     let loggedWait = false
 
@@ -828,30 +1016,39 @@ export class Pool {
       // 账号级风控受限 + raccoon 并发上限 + 半开单探测（018）
       const candidates = []
       const busy = []
-      // 027：raccoon 时段独占轮值——只让值班账号参选；到期或不可用时在这里同步交班。
-      // ⚠️ exclude 是「本次请求已试过的账号」，不代表值班账号不可用：解析交班时不带 exclude，
-      // 否则一次临时重试就会把值班账号踢掉。
+      // 031：槽位短路——本步消耗未达步长的槽位号直接用（不排序）；达步长或不可用才重评。
+      // exclude 是「本次请求已试过的账号」：槽位号刚失败时应当换号，所以要带进可用性判定。
       // 原因判定要看**全部**账号：base 已把「对目标模型限流」的号滤掉，
-      // 只用 base 会找不到刚被 402 的上一任，把额度交班误记成 initial。
-      const holderId = shiftActive
-        ? this.#resolveShift('raccoon', base, now, throttling, model, state.accounts)
+      // 只用 base 会找不到刚被 402 的上一任，把额度换号误记成 initial。
+      // buddy 的到期键只读 #balances 缓存（60s TTL）：刷新由 index.js 的启动预热与
+      // 10 分钟巡检负责，不在选号路径发上游请求（见 warmBalances 注释与 AGENTS.md）。
+      const holderId = slotActive
+        ? this.#resolveSlot(slotSettings, base, now, model, state.accounts, exclude)
         : null
       for (const account of base) {
         if (exclude.has(account.id)) continue
-        if (shiftActive && account.id !== holderId) continue
+        if (slotActive && account.id !== holderId) continue
         const restrictedCount = Number(account.restrictedCount ?? 0)
         const restrictedUntil = Number(account.restrictedUntil ?? 0)
         // 账号级风控受限期间不参选（到期自动恢复）
         if (restrictedUntil > now) continue
         const provider = String(account.provider ?? 'buddy')
-        // 024：被节流的 raccoon 账号不参选（不进入满载等待，直接换成 429 + reset_at）。
-        if (!internal && provider === 'raccoon' && this.#throttledAt(account.id, now, throttling) !== null) continue
+        // 031：buddy 的「最小间隔」是**节奏**不是拒绝。并发上限允许 >1 时，被间隔挡住的
+        // 请求排队等到能发（≤ queueTimeout），否则 500ms 间隔 + 槽位独占会把 5 并发
+        // 合成 1 并发，第二个请求直接 429（评审 B1）。商汤保持原语义：被节流即 429。
+        const throttledAt = internal ? null : this.#throttledAt(account.id, now, settingsOf(provider))
+        if (throttledAt !== null) {
+          // 只有「间隔是节奏」的渠道（buddy）排队等；商汤沿用 027 的语义：被节流即让位。
+          // 混合选号（未指定渠道）时 slotSettings 为 null，按商汤语义处理。
+          if (slotSettings !== null && slotSettings.throttle === 'queue') busy.push({ account, wakeAt: throttledAt.resetAt })
+          continue
+        }
         const inflight = this.#inflight.get(account.id) ?? 0
-        const atLimit = provider === 'raccoon' && inflight >= limit
+        const atLimit = inflight >= concurrencyOf(provider)
         // 半开态（受限冷却刚到期且之前受限过）：只允许在途为 0 时单探测
         const halfOpen = restrictedCount > 0 && restrictedUntil <= now
         if (atLimit || (halfOpen && inflight > 0)) {
-          busy.push(account)
+          busy.push({ account, wakeAt: 0 })
           continue
         }
         candidates.push(account)
@@ -860,22 +1057,27 @@ export class Pool {
       if (candidates.length === 0) {
         if (busy.length === 0) return null
         if (deadline === null) deadline = Date.now() + queueTimeoutMs
-        const names = busy.map(a => a.nickname ?? a.id).join(',')
+        const names = busy.map(entry => entry.account.nickname ?? entry.account.id).join(',')
         if (!loggedWait) {
           loggedWait = true
-          const inflightText = busy.map(a => `${a.nickname ?? a.id}=${this.#inflight.get(a.id) ?? 0}`).join(',')
-          this.#log(`[pool] 满载等待 模型=${model || '*'} 账号=${names} 在途=${inflightText} 上限=${limit === Infinity ? '∞' : limit}`)
+          const inflightText = busy.map(entry => `${entry.account.nickname ?? entry.account.id}=${this.#inflight.get(entry.account.id) ?? 0}`).join(',')
+          this.#log(`[pool] 满载等待 模型=${model || '*'} 账号=${names} 在途=${inflightText} 上限=${logLimit === Infinity ? '∞' : logLimit}`)
         }
         const remaining = deadline - Date.now()
         if (queueTimeoutMs <= 0 || remaining <= 0) {
-          const inflightText = busy.map(a => this.#inflight.get(a.id) ?? 0).join(',')
+          const inflightText = busy.map(entry => this.#inflight.get(entry.account.id) ?? 0).join(',')
           this.#log(`[pool] 满载等待超时 模型=${model || '*'} 账号=${names} 在途=${inflightText}`)
           if (opts !== null && typeof opts === 'object') opts.capacityTimedOut = true
           return null
         }
-        const outcome = await this.#waitForSlot(signal, remaining)
+        // 若等待的主要原因是「间隔未到」而不是「在途满」，到点就重试，不当作超时。
+        const nowMs = Date.now()
+        const wakeAt = busy.reduce((min, entry) => (entry.wakeAt > nowMs ? Math.min(min, entry.wakeAt) : min), Infinity)
+        const waitMs = Number.isFinite(wakeAt) ? Math.max(1, Math.min(remaining, wakeAt - nowMs)) : remaining
+        const outcome = await this.#waitForSlot(signal, waitMs)
+        if (outcome === 'timeout' && waitMs < remaining) continue
         if (outcome === 'timeout') {
-          const inflightText = busy.map(a => this.#inflight.get(a.id) ?? 0).join(',')
+          const inflightText = busy.map(entry => this.#inflight.get(entry.account.id) ?? 0).join(',')
           this.#log(`[pool] 满载等待超时 模型=${model || '*'} 账号=${names} 在途=${inflightText}`)
           if (opts !== null && typeof opts === 'object') opts.capacityTimedOut = true
           return null
@@ -911,6 +1113,9 @@ export class Pool {
         return Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)
       })
 
+      // 本轮是否真的试过账号的凭据：试过但全都 #ensureFresh 返回 null（过期且续期
+      // 处于冷却/无 refresh_token）时不能再 continue——否则状态没变会无限重读重试。
+      let triedFresh = false
       for (const account of ordered) {
         const provider = String(account.provider ?? 'buddy')
         const restrictedCount = Number(account.restrictedCount ?? 0)
@@ -918,15 +1123,16 @@ export class Pool {
         const halfOpen = restrictedCount > 0 && restrictedUntil <= now
         const inflightNow = this.#inflight.get(account.id) ?? 0
         // 同步再校验一次：循环中前面的 await 可能让别的请求先占了槽位。
-        if (provider === 'raccoon' && inflightNow >= limit) continue
-        if (!internal && provider === 'raccoon' && this.#throttledAt(account.id, Date.now(), throttling) !== null) continue
+        if (inflightNow >= concurrencyOf(provider)) continue
+        if (!internal && this.#throttledAt(account.id, Date.now(), settingsOf(provider)) !== null) continue
         if (halfOpen && inflightNow > 0) continue
         if (halfOpen) {
           this.#log(`[pool] 账号 ${account.nickname ?? account.id} 半开探测 模型=${model || '*'} 在途=${inflightNow}`)
         }
         // 同步占位：直到 release() 之前，其它并发请求会看到这个账号在途 +1。
-        if (!internal && provider === 'raccoon') this.#recordPick(account.id, Date.now())
+        if (!internal && settingsOf(provider) !== null) this.#recordPick(account.id, Date.now())
         this.#inflight.set(account.id, inflightNow + 1)
+        triedFresh = true
         const credential = await this.#ensureFresh(account)
         if (credential !== null) {
           return { account, credential }
@@ -934,6 +1140,8 @@ export class Pool {
         // 这个账号这次用不了，把占位还回去再试下一个。
         this.release(account.id)
       }
+      // 试过凭据但全不可用：换号重试由上层做（tried 集合），这里不能死循环。
+      if (triedFresh) return null
       // 全部在循环中被并发抢走槽位：重新读状态，进入等待或返回 null。
       continue
     }
@@ -1078,9 +1286,11 @@ export class Pool {
   /** 记一次成功：更新最后使用时间并清掉之前的小错误。 */
   async reportSuccess(accountId, model) {
     let recovered = null
+    let provider = 'buddy'
     await this.#store.mutate(state => {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
+      provider = String(target.provider ?? 'buddy')
       target.lastUsedAt = Date.now()
       target.authFailures = 0
       target.lastError = null
@@ -1106,7 +1316,7 @@ export class Pool {
       this.#log(`[pool] 账号 ${recovered} 风控恢复 模型=${model ?? '*'} 在途=${inflight}`)
       // 024：风控恢复后进入降速期（最小间隔 ×2、每小时上限 ÷2），避免解除后按原速率
       // 立刻再次被上游命中（12-14、12-15 两次解除后几分钟内又重新受限）。
-      const { rampUpMs } = await this.#raccoonSettings()
+      const { rampUpMs } = await this.#channelSettings(provider)
       if (rampUpMs > 0) {
         const until = Date.now() + rampUpMs
         this.#rampUntil.set(accountId, until)
@@ -1128,7 +1338,6 @@ export class Pool {
    */
   async unavailableSummary(model, channels = null, now = Date.now()) {
     const state = await this.#store.read()
-    const settings = await this.#raccoonSettings()
     const enabled = state.accounts.filter(account => account.enabled !== false)
     if (enabled.length === 0) return { reason: 'no_account', resetAt: null, count: 0, provider: null }
     await this.refreshTripped().catch(() => null)
@@ -1136,27 +1345,22 @@ export class Pool {
       ? enabled.filter(account => channels.includes(String(account.provider ?? 'buddy')))
       : enabled
     if (scope.length === 0) return { reason: 'no_account', resetAt: null, count: 0, provider: null }
-    // 027：raccoon 时段独占轮值开启时，只有值班账号（或其应交接到的下一个可用账号）
-    // 代表整个渠道的可用性；其它排队账号不能算「可用」，否则节流中的值班账号会被误报为 502。
-    let effective = scope
-    const shiftEnabled = this.#shiftActive(settings)
-    if (shiftEnabled) {
-      const raccoonScope = scope.filter(account => String(account.provider ?? 'buddy') === 'raccoon')
-      if (raccoonScope.length > 0) {
-        await this.#ensureShiftLoaded('raccoon')
-        const others = scope.filter(account => String(account.provider ?? 'buddy') !== 'raccoon')
-        const shift = this.#effectiveShift(raccoonScope, now, settings, model)
-        if (shift === null) {
-          effective = others
-        } else {
-          const holder = raccoonScope.find(account => account.id === shift.holderId) ?? raccoonScope[0]
-          effective = [...others, holder]
-        }
-        if (effective.length === 0) {
-          // 全部 raccoon 账号都不可用：走下面的原因归并，范围用原 scope 以给出准确 resetAt。
-          effective = scope
-        }
-      }
+    // 031：槽位开启的渠道，只有槽位号（或它该换到的那一个）代表渠道可用性；
+    // 其它排队账号算「可用」会把节流中的槽位号误报成 502。
+    const settingsByChannel = new Map()
+    for (const providerId of new Set(scope.map(account => String(account.provider ?? 'buddy')))) {
+      settingsByChannel.set(providerId, await this.#channelSettings(providerId))
+    }
+    const effective = []
+    for (const [providerId, list] of groupByProvider(scope)) {
+      const settings = settingsByChannel.get(providerId) ?? null
+      if (!this.#slotActive(settings)) { effective.push(...list); continue }
+      await this.#ensureSlotLoaded(providerId)
+      const usable = list.filter(account =>
+        this.#shiftAccountUsable(account, now, settings, model)
+        && !this.#quotaExhausted(account, now))
+      const narrowed = usable.length > 0 ? this.#orderForSlot(settings, usable, now)[0] : list[0]
+      effective.push(narrowed)
     }
     const resets = []
     let allUnavailable = true
@@ -1168,10 +1372,10 @@ export class Pool {
       if (restrictedUntil > now) { resets.push(restrictedUntil); continue }
       const limitUntil = Number(account.limits?.[model] ?? 0)
       if (limitUntil > now) { resets.push(limitUntil); continue }
-      if (provider === 'raccoon') {
-        const throttled = this.#throttledAt(account.id, now, settings)
-        if (throttled !== null) { resets.push(throttled.resetAt); continue }
-      }
+      const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)
+      if (quotaUntil > now) { resets.push(quotaUntil); continue }
+      const throttled = this.#throttledAt(account.id, now, settingsByChannel.get(provider))
+      if (throttled !== null) { resets.push(throttled.resetAt); continue }
       if (this.#inReloginCooldown(account, now)) {
         const until = Number(account.reloginUntil ?? 0)
         if (until > now) resets.push(until)
@@ -1181,18 +1385,20 @@ export class Pool {
       allUnavailable = false
     }
     if (!allUnavailable) return null
-    // 原因优先级：渠道熔断 > 风控受限 > 模型限流 > 节流 > 重新登录冷却
+    // 原因优先级：渠道熔断 > 风控受限 > 额度耗尽 > 模型限流 > 节流 > 重新登录冷却
     const trippedProvider = [...new Set(effective.map(a => String(a.provider ?? 'buddy')))]
       .find(id => this.#trippedEntry(id, now) !== null)
     const restrictedAccount = effective.find(a => Number(a.restrictedUntil ?? 0) > now)
+    const quotaAccount = effective.find(a => Number(a.quotaExhaustedUntil ?? 0) > now)
     const limitedAccount = effective.find(a => Number(a.limits?.[model] ?? 0) > now)
-    const throttledAccount = effective.find(a => String(a.provider ?? 'buddy') === 'raccoon'
-      && this.#throttledAt(a.id, now, settings) !== null)
+    const throttledAccount = effective.find(a =>
+      this.#throttledAt(a.id, now, settingsByChannel.get(String(a.provider ?? 'buddy'))) !== null)
     const reloginAccount = effective.find(a => this.#inReloginCooldown(a, now) || a.needsRelogin === true)
     let reason = 'relogin_cooldown'
     let provider = String(reloginAccount?.provider ?? '') || null
     if (throttledAccount !== undefined) { reason = 'throttled'; provider = String(throttledAccount.provider ?? 'raccoon') }
     if (limitedAccount !== undefined) { reason = 'rate_limited'; provider = String(limitedAccount.provider ?? '') || null }
+    if (quotaAccount !== undefined) { reason = 'quota'; provider = String(quotaAccount.provider ?? '') || null }
     if (restrictedAccount !== undefined) { reason = 'account_restricted'; provider = String(restrictedAccount.provider ?? '') || null }
     if (trippedProvider !== undefined) { reason = 'channel_tripped'; provider = trippedProvider }
     const withTime = resets.filter(value => Number.isFinite(value) && value > now)
@@ -1205,32 +1411,92 @@ export class Pool {
   }
 
   /**
-   * 记一次限流：按上游给的精确重置时刻记忆。
-   * 030 起多收一个 `status`：商汤 402（积分不足）与 429（频率限制）都走这里，
-   * 但只有 402 该在管理台被说成「额度烧完」。
+   * 记一次限流。
+   *
+   * 031：`status === 402`（积分不足）是**账号级额度耗尽**——写 `quotaExhaustedUntil`，
+   * 不写 `limits[model]`（模型级标记会让同号换个模型继续 402），并立即清空该渠道槽位，
+   * 下一次选号必定重评。429/6004 仍是模型级频率限制，写 `limits[model]`。
    */
-  async reportLimited(accountId, model, resetAtMs, status = null) {
-    const resetAt = Number.isFinite(resetAtMs) ? resetAtMs : Date.now() + 3600_000
-    let isRaccoon = false
+  async reportLimited(accountId, model, resetAtMs, status = null, quotaHint = false) {
+    // 额度耗尽：HTTP 402，或渠道适配器标了 error.quota（上游可能 400 + 业务码 402）。
+    const quota = Number(status) === 402 || quotaHint === true
+    let resetAt = Number.isFinite(resetAtMs) ? resetAtMs : Date.now() + 3600_000
+    let provider = 'buddy'
+    if (quota) {
+      // 额度耗尽按**结算时刻**恢复，而不是沿用上游那个粗粒度的「+24h」：
+      // 商汤每天 ledger 时刻发新积分（默认 08:00），buddy 按自然日。
+      // 否则 10:00 撞 402 会锁到次日 10:00，白丢两个小时的额度。
+      const state = await this.#store.read()
+      provider = String(state.accounts.find(entry => entry.id === accountId)?.provider ?? 'buddy')
+      resetAt = await this.#quotaRecoveryAt(provider)
+    }
     await this.#store.mutate(state => {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
-      isRaccoon = String(target.provider ?? 'buddy') === 'raccoon'
+      provider = String(target.provider ?? 'buddy')
+      if (quota) {
+        // 只接受更晚的时刻：真值不该被兜底值覆盖。
+        const current = Number(target.quotaExhaustedUntil ?? 0)
+        if (resetAt > current) target.quotaExhaustedUntil = resetAt
+        target.quotaReportedAt = Date.now()
+        target.lastError = `积分不足，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
+        return state
+      }
       if (target.limits === undefined) target.limits = {}
-      // 只接受更晚的时刻：真值不该被兜底值覆盖（插件侧同类修复的同一理由）。
       const current = Number(target.limits[model] ?? 0)
       if (resetAt > current) target.limits[model] = resetAt
       target.lastError = `模型 ${model} 限流，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
       return state
     })
-    // 030：记下「为什么换号」。402 是额度耗尽，其余 429 只是频率限制——不能混为一谈，
-    // 否则管理台会把「慢点发」误报成「这个号今天的 300 用完了」。
-    if (isRaccoon) {
-      const reason = Number(status) === 402 ? 'quota' : 'rate_limited'
-      this.#shiftReasons.set('raccoon', { reason, at: Date.now(), holderId: null, previous: accountId })
-      // 只有 402 记入「额度上报」，供随后的交班原因重算采信。
-      if (Number(status) === 402) this.#quotaReported.set(accountId, Date.now())
+    const now = Date.now()
+    this.#shiftReasons.set(String(provider), {
+      reason: quota ? 'quota' : 'rate_limited',
+      at: now,
+      holderId: null,
+      previous: accountId,
+    })
+    // 402 后必须重评：清空槽位（写一条空槽位，避免被 #ensureSlotLoaded 用磁盘旧值复活）。
+    // 只对启用了槽位的渠道写槽位——codearts 等未启用槽位的渠道不落槽位文件。
+    if (quota) {
+      const settings = await this.#channelSettings(provider).catch(() => null)
+      if (this.#slotActive(settings)) {
+        this.#writeSlot(provider, {
+          holderId: null,
+          since: 0,
+          spent: 0,
+          spendBase: 0,
+          spendDay: beijingDayKey(new Date(now)),
+          lastHolderId: accountId,
+        })
+      }
     }
+  }
+
+  /** 031：额度耗尽的恢复时刻——商汤取下一次台账采集点，其它渠道取次日北京时间 0 点。 */
+  async #quotaRecoveryAt(providerId) {
+    const now = Date.now()
+    const offset = 8 * 3600 * 1000
+    const shifted = new Date(now + offset)
+    const day = shifted.toISOString().slice(0, 10)
+    if (capabilitiesOf(providerId).recovery === 'ledger') {
+      let hour = 8
+      let minute = 0
+      if (this.#config !== null) {
+        try {
+          const loaded = await this.#config.load()
+          hour = Number(loaded?.raccoonLedgerHour ?? hour)
+          minute = Number(loaded?.raccoonLedgerMinute ?? minute)
+        } catch { /* 用默认 08:00 */ }
+      }
+      const hh = String(hour).padStart(2, '0')
+      const mm = String(minute).padStart(2, '0')
+      let at = Date.parse(`${day}T${hh}:${mm}:00+08:00`)
+      if (!Number.isFinite(at)) at = now + 24 * 3600 * 1000
+      while (at <= now) at += 24 * 3600 * 1000
+      return at
+    }
+    const midnight = Date.parse(`${day}T00:00:00+08:00`) + 24 * 3600 * 1000
+    return midnight > now ? midnight : now + 24 * 3600 * 1000
   }
 
   /**
@@ -1294,6 +1560,9 @@ export class Pool {
         target.restrictedErrorCode = null
         target.restrictedAt = 0
         target.restrictedReason = null
+        // 031：人工启用同时解除 402 额度软排后，否则点了启用仍被排到最后。
+        target.quotaExhaustedUntil = 0
+        target.quotaReportedAt = undefined
       }
       return pool
     })
@@ -1320,6 +1589,9 @@ export class Pool {
       target.restrictedErrorCode = null
       target.restrictedAt = 0
       target.restrictedReason = null
+      // 031：人工重置同样解除 402 额度软排后。
+      target.quotaExhaustedUntil = 0
+      target.quotaReportedAt = undefined
       return pool
     })
     return state.accounts.some(entry => entry.id === accountId)
@@ -1333,8 +1605,13 @@ export class Pool {
    */
   async reportRestricted(accountId, { errorCode = 200109, reason = '', now = Date.now() } = {}) {
     const code = Number(errorCode) === 200108 ? 200108 : 200109
-    const baseMs = RESTRICTED_BASE_MS[code]
-    const settings = await this.#raccoonSettings()
+    const currentState = await this.#store.read()
+    const currentAccount = currentState.accounts.find(entry => entry.id === accountId) ?? null
+    const providerId = String(currentAccount?.provider ?? 'buddy')
+    const settings = await this.#channelSettings(providerId)
+    // 031：受限冷却按能力表——buddy 用渠道配置（默认 2h），其它渠道按错误码（3h / 12h）。
+    const byChannel = capabilitiesOf(providerId).restrictedBase === 'channel'
+    const baseMs = byChannel && settings.restrictedPauseMs > 0 ? settings.restrictedPauseMs : RESTRICTED_BASE_MS[code]
     // 027：raccoon 账号的恢复时间加确定性错峰偏移（0–30 分钟），避免同秒解禁同时半开探测。
     // 仅当配置显式启用轮值时生效；未提供该配置的旧测试保持精确时长断言。
     let offsetMs = 0
@@ -1343,8 +1620,8 @@ export class Pool {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
       const isRaccoon = String(target.provider ?? 'buddy') === 'raccoon'
-      // 错峰属于 R3，独立于轮值开关（raccoonShiftMs=0 也生效）；未提供配置字段的旧池不加偏移。
-      const applyOffset = isRaccoon && settings.shiftConfigured === true
+      // 错峰只对商汤生效；未提供配置字段的旧池不加偏移。
+      const applyOffset = isRaccoon && settings.slotConfigured === true
       offsetMs = applyOffset ? this.#restrictedOffset(accountId) : 0
       const currentUntil = Number(target.restrictedUntil ?? 0)
       target.restrictedErrorCode = code
@@ -1403,7 +1680,8 @@ export class Pool {
     for (const account of active) {
       const limitUntil = Number(account.limits?.[model] ?? 0)
       const restrictedUntil = Number(account.restrictedUntil ?? 0)
-      const limitedUntil = Math.max(limitUntil, restrictedUntil)
+      const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)
+      const limitedUntil = Math.max(limitUntil, restrictedUntil, quotaUntil)
       if (limitedUntil > now) resets.push(limitedUntil)
       else if (this.#inReloginCooldown(account, now)) {
         const until = Number(account.reloginUntil ?? 0)
@@ -1486,7 +1764,8 @@ export class Pool {
     const resets = active.map(account => {
       const limitReset = Number(account.limits?.[model] ?? 0)
       const restrictedUntil = Number(account.restrictedUntil ?? 0)
-      const resetAt = Math.max(limitReset, restrictedUntil)
+      const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)
+      const resetAt = Math.max(limitReset, restrictedUntil, quotaUntil)
       return resetAt > now ? resetAt : 0
     })
     if (resets.every(resetAt => resetAt > now)) {

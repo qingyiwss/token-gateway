@@ -73,7 +73,7 @@ async function setup({ accounts = 2, providerChat, combos = null, extraSettings 
   const settings = {
     port: 0, host: '127.0.0.1', adminKey: 'test-admin-key',
     modelsTtlMs: 300000, upstreamTimeoutMs: 5000, maxRetries: 2, wecomWebhookUrl: '',
-    raccoonShiftMs: 12 * 3600_000, raccoonRestrictedPauseMs: 30 * 60_000,
+    raccoonSpendStep: 300, raccoonRestrictedPauseMs: 30 * 60_000,
     ...extraSettings,
   }
   const config = { load: async () => settings }

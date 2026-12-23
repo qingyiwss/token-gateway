@@ -13,18 +13,38 @@ async function loadAccounts() {
     state.accounts = []
     $('accounts').innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
     $('kpi').innerHTML = ''
+    syncClaimButtons()
     throw error
   }
   state.accounts = payload.accounts || []
   state.shiftReason = payload.shiftReason || null
+  state.shiftReasons = payload.shiftReasons || { buddy: null, raccoon: null }
   renderAccounts()
   renderKpi()
+  syncClaimButtons()
   paintNavCounts()
   if (payload.billsPending === true) {
     scheduleBillsRecheck()
   } else {
     state.billsRetries = 0
   }
+}
+
+/**
+ * 签到按钮只在真有该渠道的账号时出现。
+ * 之前不分渠道一律显示——只有商汤号的人也会看到「每日签到」（那是 buddy 的动作），点了只会报错。
+ * 按钮上带 data-claim-channel，按当前账号列表里出现过的渠道决定显示。
+ */
+function syncClaimButtons() {
+  const providers = new Set((state.accounts || []).map(a => a.provider))
+  let any = false
+  for (const button of document.querySelectorAll('[data-claim-channel]')) {
+    const show = providers.has(button.dataset.claimChannel)
+    button.hidden = !show
+    if (show) any = true
+  }
+  const hint = $('claimHint')
+  if (hint) hint.hidden = !any
 }
 
 /** 账单在后台查完前的重拉上限：超过就不再自动拉，避免上游异常时每 5 秒无限打账单接口。 */
@@ -79,6 +99,15 @@ function fmtShiftReason(entry) {
   const label = SHIFT_REASON_LABELS[entry.reason] || entry.reason
   const at = entry.at ? new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false }) : ''
   return `${label}${at ? ` · ${at}` : ''}`
+}
+
+/** 031：槽位进度文案——「本步 37/100」。 */
+function fmtStep(slot) {
+  if (slot === null || slot === undefined) return ''
+  const spent = Number(slot.spent ?? 0)
+  const step = Number(slot.step ?? 0)
+  if (!(step > 0)) return ''
+  return ` · 本步 ${Math.min(spent, step)}/${step}`
 }
 
 /** 余额低于这个数时标红——快用完了，该充或该换号。 */
@@ -175,8 +204,8 @@ function renderAccounts() {
       <b>${escapeHtml(displayName)}</b>
       <span class="tag">${list.length} 个账号</span>
       ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
-      ${shiftHolder ? `<span class="tag ok">值班：${escapeHtml(shiftHolder.nickname)}${shift.until ? ` · 至 ${escapeHtml(new Date(shift.until).toLocaleString('zh-CN', { hour12: false }))}` : ''}</span>` : ''}
-      ${channelId === 'raccoon' && fmtShiftReason(state.shiftReason) ? `<span class="tag" title="030：额度驱动的交班原因">上次换号：${escapeHtml(fmtShiftReason(state.shiftReason))}</span>` : ''}
+      ${shiftHolder ? `<span class="tag ok" title="031：槽位内累计消耗满步长才重新选号">槽位：${escapeHtml(shiftHolder.nickname)}${fmtStep(shift) }</span>` : ''}
+      ${fmtShiftReason((state.shiftReasons || {})[channelId]) ? `<span class="tag" title="031：上一次重评的结果">上次重评：${escapeHtml(fmtShiftReason((state.shiftReasons || {})[channelId]))}</span>` : ''}
       <span class="spacer"></span>
       ${tripped
         ? `<button data-clear-channel="${escapeHtml(channelId)}">解除熔断</button>`
@@ -228,8 +257,20 @@ function accountRow(account) {
     tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
   }
 
-  if (account.shift === 'holder') tags.push('<span class="tag ok">值班中</span>')
-  else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
+  // 031：粘性槽位——当前被选中的号标出来，并显示本步进度。
+  if (account.shift === 'holder') {
+    const step = Number(account.slotStep ?? 0)
+    const spent = Number(account.slotSpent ?? 0)
+    const progress = step > 0 ? `（本步 ${Math.min(spent, step)}/${step}）` : ''
+    tags.push(`<span class="tag ok">当前槽位${progress}</span>`)
+  } else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
+
+  // 031：402 账号级额度耗尽，到点自动恢复（软排后，不是禁用）。
+  const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)
+  if (quotaUntil > Date.now()) {
+    const at = new Date(quotaUntil).toLocaleString('zh-CN', { hour12: false })
+    tags.push(`<span class="tag bad">额度耗尽 · ${escapeHtml(at)} 恢复</span>`)
+  }
 
   // 030：台账摘要——「这批积分什么时候作废」是选号的第一排序键，得让用户看得见。
   if (account.ledger && account.ledger.nextExpireAt) {

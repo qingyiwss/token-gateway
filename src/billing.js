@@ -92,6 +92,9 @@ export function createBillingContext() {
     const day = beijingDayKey(new Date(now))
     const cached = raccoonSpendCache.get(account.id)
     if (cached === undefined || cached.day !== day) return null
+    // 拉取失败的那次缓存写的是 value:0 + error:true——那不是「今天 0 消耗」，
+    // 是「不知道」。当成 0 会让配额排序误判这个号还没消耗。
+    if (cached.error === true) return null
     return cached.value ?? 0
   }
 

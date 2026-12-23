@@ -88,6 +88,80 @@ if (fs.existsSync(uiDir)) {
   }
 }
 
+// ── 视图注册一致性（031 后加）──
+// 新增一个视图要在 5 处登记：nav 按钮、view div、script 标签、core.js 的 VIEWS 与
+// VIEW_REFRESH。漏任一处都不报错，只是切换时静默失效——所以在这里交叉校验。
+const coreFile = path.join(uiDir, 'core.js')
+if (fs.existsSync(coreFile)) {
+  const core = fs.readFileSync(coreFile, 'utf8')
+  const viewsMatch = core.match(/const VIEWS = \[([^\]]*)\]/)
+  const refreshMatch = core.match(/const VIEW_REFRESH = \{([\s\S]*?)\n\}/)
+  if (!viewsMatch) findings.push({ line: 0, rule: 'views/parse', detail: 'core.js 里找不到 `const VIEWS = [...]`' })
+  if (!refreshMatch) findings.push({ line: 0, rule: 'views/parse', detail: 'core.js 里找不到 `const VIEW_REFRESH = {...}`' })
+  const views = viewsMatch ? [...viewsMatch[1].matchAll(/'([\w-]+)'/g)].map(m => m[1]) : []
+  const refreshKeys = refreshMatch ? [...refreshMatch[1].matchAll(/^\s*([\w-]+)\s*:/gm)].map(m => m[1]) : []
+  // 这两个视图不需要 VIEW_REFRESH：login 是鉴权门，flow 自己起轮询
+  const REFRESH_EXEMPT = ['login', 'flow']
+  const navViews = [...html.matchAll(/data-view="([\w-]+)"/g)].map(m => m[1])
+  const divViews = [...html.matchAll(/id="view-([\w-]+)"/g)].map(m => m[1])
+  for (const v of navViews) {
+    if (!views.includes(v)) findings.push({ line: 0, rule: 'views/nav', detail: `nav 按钮 data-view="${v}" 不在 VIEWS 里` })
+  }
+  for (const v of views) {
+    if (!navViews.includes(v)) findings.push({ line: 0, rule: 'views/nav', detail: `VIEWS 有 '${v}' 但 nav 里没有对应按钮` })
+    if (!divViews.includes(v)) findings.push({ line: 0, rule: 'views/dom', detail: `VIEWS 有 '${v}' 但 ui.html 里没有 id="view-${v}"` })
+    if (!refreshKeys.includes(v) && !REFRESH_EXEMPT.includes(v)) findings.push({ line: 0, rule: 'views/refresh', detail: `VIEWS 有 '${v}' 但 VIEW_REFRESH 里没有它（切页时不会刷新数据）` })
+  }
+  for (const v of divViews) {
+    if (!views.includes(v)) findings.push({ line: 0, rule: 'views/dom', detail: `ui.html 有 id="view-${v}" 但 VIEWS 里没有它（永远显示不出来）` })
+  }
+  for (const k of refreshKeys) {
+    if (!views.includes(k)) findings.push({ line: 0, rule: 'views/refresh', detail: `VIEW_REFRESH 有 '${k}' 但 VIEWS 里没有它` })
+  }
+  // script 标签指向的文件必须存在（拆分布局后最容易漏抄文件名）
+  // 注意用 src（完整文件）：html 变量在第一个 <script 处被截断了
+  for (const m of src.matchAll(/<script src="\/admin\/assets\/([\w.-]+)"/g)) {
+    if (!fs.existsSync(path.join(uiDir, m[1]))) findings.push({ line: 0, rule: 'views/script', detail: `ui.html 引用了不存在的脚本 src/ui/${m[1]}` })
+  }
+}
+// ── 视图 div 嵌套/闭合（031 后加）──
+// 少一个 </div> 不会报语法错，但下一个 view 会变成上一个 view 的子元素：
+// 切换后两个视图同时显示/同时隐藏。用栈扫一遍 div 开闭配对。
+{
+  const open = []
+  let lineNo = 0
+  const token = /<div\b[^>]*>|<\/div\s*>/g
+  let match
+  while ((match = token.exec(html)) !== null) {
+    lineNo = html.slice(0, match.index).split('\n').length
+    if (!match[0].startsWith('</')) {
+      const idMatch = match[0].match(/id="view-([\w-]+)"/)
+      if (idMatch) {
+        const parentView = open.find(item => item.view !== null)
+        if (parentView) {
+          findings.push({ line: lineNo, rule: 'views/nest', detail: `#view-${idMatch[1]} 嵌套在 #view-${parentView.view} 里（缺少 </div>？）` })
+        }
+        open.push({ view: idMatch[1], line: lineNo })
+      } else {
+        open.push({ view: null, line: lineNo })
+      }
+    } else {
+      if (open.length === 0) {
+        findings.push({ line: lineNo, rule: 'views/unbalanced', detail: '多余的 </div>（没有对应的 <div>）' })
+      } else {
+        open.pop()
+      }
+    }
+  }
+  for (const item of open) {
+    findings.push({
+      line: item.line,
+      rule: 'views/unbalanced',
+      detail: item.view !== null ? `#view-${item.view} 没有闭合的 </div>` : `第 ${item.line} 行的 <div> 没有闭合`,
+    })
+  }
+}
+
 // 输出
 if (findings.length === 0) {
   console.log('✓ 无机器可判定的规范问题')

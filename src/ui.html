@@ -556,6 +556,8 @@
       <button data-view="usage">用量</button>
       <button data-view="models">模型</button>
       <button data-view="access">接入方式</button>
+      <button data-view="settings">通道参数</button>
+      <button data-view="notify">通知</button>
     </nav>
 
     <div class="sidebar-foot">
@@ -601,9 +603,10 @@
 
               <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
                 <b>一句话</b>：每个请求先确定渠道（由模型决定），再在该渠道的账号里
-                排除停用 / 重登冷却 / 模型限流 / 风控受限冷却 / 熔断渠道，商汤渠道还只让<b>当前值班账号</b>参选
-                （每个账号连续独占 12 小时，到期或不可用才轮换，不按请求轮换），再按 <b>余额 → 在途数 → 最久未用</b>
-                三级排序取第一个（商汤单号最多同时 2 个在途请求，满了排队最多 30 秒）。失败就换下一个号。
+                排除停用 / 重登冷却 / 模型限流 / 风控受限冷却 / 额度耗尽 / 熔断渠道，然后先看这个渠道的<b>槽位账号</b>
+                能不能直接用——它没攒满重评步长（buddy 100 分、商汤 300 分）就继续用它；攒满了才重新评估，把该渠道
+                <b>全部</b>可用号放在一起比：<b>402 软排后 → 积分包最快到期 → 余额档 → 在途数 → 最久未用</b>，取第一个。
+                重新评估选出来的很可能还是原号（计数归零继续用）。失败就换下一个号。
               </div>
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一步 · 确定渠道</h4>
@@ -635,8 +638,10 @@
                 <li>需重新登录的、处于重新登录冷却期（30 分钟）的</li>
                 <li>所属渠道被熔断的（人工熔断需手动恢复；商汤账号首个风控受限即自动暂停 30 分钟，到期自动恢复；其余渠道全部账号 10 分钟内陆续受限时自动暂停 1 小时）</li>
                 <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
-                <li>处于<b>风控受限冷却</b>的（上游返回 200108/200109 后按账号冷却，首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时；商汤账号另加 0–30 分钟的确定性恢复错峰；到期前半开只放 1 个探测请求）</li>
-                <li>商汤账号同时在途达到并发上限（默认 3）的——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
+                <li>处于<b>风控受限冷却</b>的（商汤 200108/200109：首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟恢复错峰；buddy 11140「request illegal」：按 <code>buddyRestrictedPauseMs</code> 默认 2 小时。到期前半开只放 1 个探测请求）</li>
+                <li><b>积分耗尽</b>的（上游 402：账号级 <code>quotaExhaustedUntil</code> 内不参选，buddy 到次日 0 点、商汤到下一次台账采集后恢复）</li>
+                <li>同时在途达到并发上限的（buddy 5、商汤 3）——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
+                <li>两次请求间隔不足的（buddy 默认 500ms）——排队等到可以发，不直接失败</li>
                 <li>本次请求已经试过的</li>
               </ul>
               <p style="margin:0 0 10px">
@@ -647,7 +652,7 @@
                 有好号时不用快过期的，全快过期时才用。
               </p>
 
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三步 · 三级排序</h4>
+              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三步 · 重新评估时的排序</h4>
               <p style="margin:0 0 8px">
                 <b>字典序</b>比较：只有前一档相同才比下一档。不是加权求和。
               </p>
@@ -659,20 +664,34 @@
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">1</td>
-                  <td style="padding:4px 8px"><b>余额档次</b><br>
-                    <span class="muted" style="font-size:11.5px">有 15 天内到期的 → 长期积分 → 读不到余额</span>
+                  <td style="padding:4px 8px"><b>额度耗尽排后</b><br>
+                    <span class="muted" style="font-size:11.5px">撞过 402、还在恢复窗口内的排到最后</span>
                   </td>
-                  <td style="padding:4px 8px">快到期的积分不用就作废，优先烧掉</td>
+                  <td style="padding:4px 8px">刚报过积分不足的号再用一次大概率还是 402</td>
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">2</td>
+                  <td style="padding:4px 8px"><b>积分包最快到期</b><br>
+                    <span class="muted" style="font-size:11.5px">商汤看台账批次，buddy 看余额包（<code>deductionEndTime</code>），取不到排最后</span>
+                  </td>
+                  <td style="padding:4px 8px">积分是包到期的，不用就作废——先烧最快作废的那个号</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">3</td>
+                  <td style="padding:4px 8px"><b>余额档次</b><br>
+                    <span class="muted" style="font-size:11.5px">有 15 天内到期的 → 长期积分 → 读不到余额</span>
+                  </td>
+                  <td style="padding:4px 8px">到期时刻相同或取不到时的次级判据</td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">4</td>
                   <td style="padding:4px 8px"><b>当前在途数</b><br>
                     <span class="muted" style="font-size:11.5px">正在处理请求少的优先</span>
                   </td>
                   <td style="padding:4px 8px">并发请求不压到同一个账号上</td>
                 </tr>
                 <tr>
-                  <td style="padding:4px 8px 4px 0">3</td>
+                  <td style="padding:4px 8px 4px 0">5</td>
                   <td style="padding:4px 8px"><b>最久未用</b><br>
                     <span class="muted" style="font-size:11.5px">上次使用时间最早的优先</span>
                   </td>
@@ -691,7 +710,9 @@
                   <th style="text-align:left;padding:4px 8px;font-weight:500">网关怎么做</th>
                 </tr>
                 <tr>
-                  <td style="padding:4px 8px 4px 0">限流 / 额度用完</td>
+                  <td style="padding:4px 8px 4px 0">限流<br>
+                    <span class="muted" style="font-size:11.5px">429 / 6004</span>
+                  </td>
                   <td style="padding:4px 8px">给这个<b>账号 × 模型</b>打限流标记（商汤 429 <code>user_model_rate_limited</code> 冷却默认 25 分钟），<b>换下一个号</b>立即重试</td>
                 </tr>
                 <tr>
@@ -716,7 +737,7 @@
                   <td style="padding:4px 8px 4px 0">风控受限<br>
                     <span class="muted" style="font-size:11.5px">200108 / 200109</span>
                   </td>
-                  <td style="padding:4px 8px">商汤：账号级冷却，<b>首个即暂停整条渠道 30 分钟</b>并推企业微信告警，<b>本次不换号</b>，返回 429 + <code>Retry-After</code>。其余渠道：账号级冷却并换下一个号；全部启用账号 10 分钟内都受限时，自动暂停该渠道 1 小时</td>
+                  <td style="padding:4px 8px">商汤（200108/200109）：账号级冷却，<b>首个即暂停整条渠道 30 分钟</b>并推企业微信告警，<b>本次不换号</b>，返回 429 + <code>Retry-After</code>；全部启用账号 10 分钟内都受限时自动暂停该渠道 1 小时。buddy（11140 <code>request illegal</code>）：账号级冷却 <code>buddyRestrictedPauseMs</code>（默认 2 小时），<b>本次也不换号</b></td>
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">高危错误<br>
@@ -738,8 +759,8 @@
                   而不是换一个能跑的。唯一例外是你显式选了组合路由。
                 </li>
                 <li>
-                  <b>余额档次优先于轮转。</b>如果某账号有即将到期的积分，它会连续被选中直到那部分烧完，
-                  这段时间内轮转不起作用。这是有意的。
+                  <b>先看积分包什么时候到期，再谈轮转。</b>槽位账号没攒满重评步长就一直用它；攒满后重评按
+                  「积分包最快到期」选，所以最快要作废的那个号会被连续选中，直到它攒满下一个步长。这是有意的。
                 </li>
                 <li>
                   <b>限流是账号 × 模型。</b>某账号对 <code>glm-5.3</code> 限流，不影响它对
@@ -769,9 +790,9 @@
           <div class="row" style="margin-bottom:14px">
             <button id="btnRefreshAll">全局续期</button>
             <button id="btnFillNicknames">回填昵称</button>
-            <button class="primary" id="btnDailyClaim">每日签到</button>
-            <button id="btnRaccoonClaim">领取商汤积分</button>
-            <span class="muted" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
+            <button class="primary" id="btnDailyClaim" data-claim-channel="buddy">每日签到</button>
+            <button id="btnRaccoonClaim" data-claim-channel="raccoon">领取商汤积分</button>
+            <span class="muted" id="claimHint" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
         </section>
@@ -802,77 +823,6 @@
           <div id="schedHistory"></div>
         </section>
 
-        <section class="panel">
-          <div class="view-head" style="margin-bottom:12px">
-            <h2 style="font-size:14px">通知</h2>
-            <p style="font-size:12.5px">
-              渠道熔断与商汤待领取会推到企业微信。不配置也不影响其它功能。
-            </p>
-          </div>
-
-          <div class="row" style="margin-bottom:12px">
-            <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微消息推送 Webhook 地址…"
-              autocomplete="off" spellcheck="false" aria-label="企业微信 Webhook 地址"
-              style="flex:1;min-width:280px">
-            <button id="btnSaveWecom" class="primary">保存</button>
-            <button id="btnTestWecom">发送测试</button>
-            <button id="btnClearWecom">清除</button>
-          </div>
-          <div id="wecomStatus" class="muted" style="font-size:12.5px;margin-bottom:14px"></div>
-
-          <details class="guide">
-            <summary>怎么拿到 Webhook 地址（4 步）</summary>
-            <div class="guide-body">
-              <ol class="guide-steps">
-                <li>
-                  <b>建一个群</b><br>
-                  在企业微信里新建群聊，建议叫「网关告警」之类的名字，只用来收这类消息——
-                  告警和日常聊天混在一起容易被忽略。
-                </li>
-                <li>
-                  <b>添加消息推送</b><br>
-                  打开这个群 → 右上角 <code>⋯</code> → <b>消息推送</b> → <b>添加</b> →
-                  起个名字（如「Token Gateway」）→ 确认。
-                </li>
-                <li>
-                  <b>复制 Webhook 地址</b><br>
-                  建好后会显示一串地址，形如：
-                  <pre class="guide-code">https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</pre>
-                  点「复制」。
-                </li>
-                <li>
-                  <b>粘到上面的输入框，点「保存」</b><br>
-                  然后点「发送测试」——群里应该立刻收到一条消息。
-                  收不到就看下面的排查。
-                </li>
-              </ol>
-
-              <div class="guide-note">
-                <b>这个地址等同于凭据</b>：拿到它的人能往你群里发消息。
-                所以保存后页面只显示末尾 8 位，不会回显完整地址。
-                存在服务器的 <code>config.json</code> 里（权限 600），不会进 git。
-              </div>
-
-              <div class="guide-note">
-                <b>收不到消息时依次检查</b>
-                <ul style="margin:6px 0 0;padding-left:18px">
-                  <li>这条消息推送是否还在群里（被删除就失效）</li>
-                  <li>地址是否完整（少一个字符都不行，注意别漏掉 <code>?key=</code>）</li>
-                  <li>服务器能否访问 <code>qyapi.weixin.qq.com</code>（在容器里 <code>curl</code> 一下）</li>
-                  <li>企微群是否对该推送设置了「消息免打扰」</li>
-                </ul>
-              </div>
-
-              <div class="guide-note">
-                <b>会推送什么</b>
-                <ul style="margin:6px 0 0;padding-left:18px">
-                  <li><b>渠道熔断</b>：某个渠道触发高危错误、被整体停用时</li>
-                  <li><b>商汤待领取</b>：定时任务发现当天积分还没领时（每天最多一条）</li>
-                </ul>
-              </div>
-            </div>
-          </details>
-        </section>
       </div>
 
       <!-- 添加账号 -->
@@ -975,24 +925,29 @@
               <ol class="guide-steps" style="margin-bottom:10px">
                 <li><b>先排除</b>：停用的、需重新登录的、被熔断的渠道、该模型正在限流的、本次已试过的。</li>
                 <li><b>再优先</b>：凭据快过期的排后面（避免用到一半过期）。</li>
-                <li><b>然后排序</b>，三个判据依次比较：
+                <li><b>槽位先短路</b>：该渠道的槽位账号没攒满重评步长（buddy 100 分、商汤 300 分）就直接用它，不排序。</li>
+                <li><b>攒满后才重新评估</b>，五个判据依次比较（候选是该渠道全部可用号，不按额度剔除）：
                   <ul style="margin:5px 0 0;padding-left:18px">
-                    <li><b>余额</b>：有 15 天内到期积分的排最前（不用会作废），其次是长期积分，读不到余额的排最后。</li>
+                    <li><b>额度耗尽</b>：撞过 402、还在恢复窗口内的排最后。</li>
+                    <li><b>积分包到期</b>：最快作废的排最前（商汤看台账批次，buddy 看余额包），取不到排最后。</li>
+                    <li><b>余额</b>：有 15 天内到期积分的排前，其次是长期积分，读不到余额的排最后。</li>
                     <li><b>在途数</b>：当前正在处理请求少的优先，避免并发全压一个号。</li>
                     <li><b>最久未用</b>：上次使用时间最早的优先，实现轮转。</li>
                   </ul>
                 </li>
               </ol>
               <p style="margin:0 0 8px">
-                三个判据是<b>字典序</b>——只有前一档相同才比下一档。所以余额档次不同时，轮转会让位于余额。
+                五个判据是<b>字典序</b>——只有前一档相同才比下一档。所以积分包到期早的号会优先于轮转，
+                重新评估选出来的也可能是原号（它的计数归零，继续用）。
               </p>
 
               <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三层 · 失败后怎么退</h4>
               <p style="margin:0 0 8px">
                 <b>先在本渠道内换号</b>：这个号失败就试同渠道的下一个号，直到试完或用满重试次数（默认 3 次）。
-                这样模型保持不变。商汤账号另有时段独占轮值：每个账号连续独占 12 小时，到期或不可用才轮换。
+                这样模型保持不变。两渠道都按「槽位 + 重评步长」轮换，没有定时交班。
                 遇到商汤 200108/200109 风控受限时冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时，
                 另加 0–30 分钟恢复错峰），<b>并立即暂停整条商汤渠道 30 分钟、本次不换号</b>，返回 429；
+                buddy 11140 同样只冷却账号、本次不换号。
                 上游排队（10605）则等待重试，不算失败。
               </p>
               <p style="margin:0 0 8px">
@@ -1242,6 +1197,99 @@
 
       </div>
 
+      <!-- 通道参数 -->
+      <div class="view" id="view-settings" hidden>
+        <div class="view-head">
+          <h2>通道参数</h2>
+          <p>
+            每个渠道的账号按「槽位 + 步长」轮换：当前槽位里的号累计消耗满
+            <b>重评步长</b>，才重新按「积分包最快到期」选号。改完即时生效，下一次选号就用新值。
+          </p>
+          <p style="font-size:12.5px;margin-top:6px">
+            来源是 <span class="tag warn">环境变量</span> 的项，改这里的值不会生效——
+            环境变量优先级最高，要去掉环境变量再回这里改。
+          </p>
+        </div>
+        <section class="panel">
+          <div id="channelSettings"><div class="empty">加载中…</div></div>
+        </section>
+      </div>
+
+      <!-- 通知 -->
+      <div class="view" id="view-notify" hidden>
+        <section class="panel">
+          <div class="view-head" style="margin-bottom:12px">
+            <h2 style="font-size:14px">通知</h2>
+            <p style="font-size:12.5px">
+              渠道熔断与商汤待领取会推到企业微信。不配置也不影响其它功能。
+            </p>
+          </div>
+
+          <div class="row" style="margin-bottom:12px">
+            <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微消息推送 Webhook 地址…"
+              autocomplete="off" spellcheck="false"
+              style="flex:1;min-width:280px">
+            <button id="btnSaveWecom" class="primary">保存</button>
+            <button id="btnTestWecom">发送测试</button>
+            <button id="btnClearWecom">清除</button>
+          </div>
+          <div id="wecomStatus" class="muted" style="font-size:12.5px;margin-bottom:14px"></div>
+
+          <details class="guide">
+            <summary>怎么拿到 Webhook 地址（4 步）</summary>
+            <div class="guide-body">
+              <ol class="guide-steps">
+                <li>
+                  <b>建一个群</b><br>
+                  在企业微信里新建群聊，建议叫「网关告警」之类的名字，只用来收这类消息——
+                  告警和日常聊天混在一起容易被忽略。
+                </li>
+                <li>
+                  <b>添加消息推送</b><br>
+                  打开这个群 → 右上角 <code>⋯</code> → <b>消息推送</b> → <b>添加</b> →
+                  起个名字（如「Token Gateway」）→ 确认。
+                </li>
+                <li>
+                  <b>复制 Webhook 地址</b><br>
+                  建好后会显示一串地址，形如：
+                  <pre class="guide-code">https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</pre>
+                  点「复制」。
+                </li>
+                <li>
+                  <b>粘到上面的输入框，点「保存」</b><br>
+                  然后点「发送测试」——群里应该立刻收到一条消息。
+                  收不到就看下面的排查。
+                </li>
+              </ol>
+
+              <div class="guide-note">
+                <b>这个地址等同于凭据</b>：拿到它的人能往你群里发消息。
+                所以保存后页面只显示末尾 8 位，不会回显完整地址。
+                存在服务器的 <code>config.json</code> 里（权限 600），不会进 git。
+              </div>
+
+              <div class="guide-note">
+                <b>收不到消息时依次检查</b>
+                <ul style="margin:6px 0 0;padding-left:18px">
+                  <li>这条消息推送是否还在群里（被删除就失效）</li>
+                  <li>地址是否完整（少一个字符都不行，注意别漏掉 <code>?key=</code>）</li>
+                  <li>服务器能否访问 <code>qyapi.weixin.qq.com</code>（在容器里 <code>curl</code> 一下）</li>
+                  <li>企微群是否对该推送设置了「消息免打扰」</li>
+                </ul>
+              </div>
+
+              <div class="guide-note">
+                <b>会推送什么</b>
+                <ul style="margin:6px 0 0;padding-left:18px">
+                  <li><b>渠道熔断</b>：某个渠道触发高危错误、被整体停用时</li>
+                  <li><b>商汤待领取</b>：定时任务发现当天积分还没领时（每天最多一条）</li>
+                </ul>
+              </div>
+            </div>
+          </details>
+        </section>
+      </div>
+
     </div>
   </main>
 </div>
@@ -1261,6 +1309,7 @@
 <script src="/admin/assets/login.js"></script>
 <script src="/admin/assets/service.js"></script>
 <script src="/admin/assets/access.js"></script>
+<script src="/admin/assets/settings.js"></script>
 <script src="/admin/assets/tenants.js"></script>
 <script src="/admin/assets/combos.js"></script>
 <script src="/admin/assets/usage.js"></script>
