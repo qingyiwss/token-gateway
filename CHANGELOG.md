@@ -1,3 +1,14 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- 账号页槽位进度保留两位小数：`15.129999999999999/100` → `15.13/100`（渠道头与行内两处共用 `fmtStepNumber`）· Slot progress now shows two decimals (15.129999999999999/100 → 15.13/100); both the channel header and row tag share fmtStepNumber
+- 「额度耗尽」换号原因文案从「额度烧完」改为「额度耗尽」，与 031 口径一致 · The quota re-election reason label now reads 额度耗尽 instead of 额度烧完, matching 031 wording
+
+### Changed / 变更
+
+- 文档与管理台站点说明按现行版本重写：README（031 槽位+重评步长与五判据、失败处理表 402/11140/200108/200109/10605、10 个管理台视图、配置全集、管理接口全集、本地开发 455+ 条与四道门禁）；CONTRIBUTING 与 scripts/install.sh 要求 Node 22.13+ 并补 ui-lint/ui-smoke；DEPLOY.md 的按钮名与排障口径；ui.html 账号页同名口径、模型页促销说明、通道参数页五判据、通知页推送范围 · Docs and admin-site copy rewritten for the current version (README, CONTRIBUTING, DEPLOY, install.sh, ui.html)
+
 ## [1.16.2] - 2026-12-23
 
 ### Fixed / 修复

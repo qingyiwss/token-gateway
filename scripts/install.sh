@@ -23,11 +23,13 @@ warn() { echo "⚠️  $*" >&2; }
 
 # ── 前置检查 ──────────────────────────────────────────────────────
 
-command -v node >/dev/null 2>&1 || die "找不到 node。请先安装 Node.js 20+，或改用 Docker 部署（见 docker-compose.yml）。"
+command -v node >/dev/null 2>&1 || die "找不到 node。请先安装 Node.js 22.13+，或改用 Docker 部署（见 docker-compose.yml）。"
 
 NODE_BIN="$(command -v node)"
-NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-[ "$NODE_MAJOR" -ge 20 ] || die "Node 版本过低（$("$NODE_BIN" -v)），需要 20+。"
+NODE_VERSION="$("$NODE_BIN" -v 2>/dev/null || echo v0)"
+# 需要 22.13+（用到内置 node:sqlite，22.13 起免 flag；Node 20 不可用）
+node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=13)?0:1)' 2>/dev/null \
+  || die "Node 版本过低（$NODE_VERSION），需要 22.13+。"
 
 if ! command -v systemctl >/dev/null 2>&1; then
   warn "本机没有 systemd。这个脚本无法托管服务。"

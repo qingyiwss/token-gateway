@@ -623,8 +623,9 @@
                 发过去上游只会报 <code>service info not found</code>）。
               </p>
               <div class="guide-note" style="margin:8px 0">
+                注意区分：模型页标的「同名」只是<b>显示名相同、ID 不同</b>（如 <code>glm-5.3-flash</code> 与
+                <code>sn-glm-5-3-flash</code>），不会跨渠道轮换。跨渠道轮换只认同一个 ID；
                 代码里确实支持「同一个 ID 在多个渠道时按渠道轮换」，但<b>目前一个同名 ID 都没有</b>。
-                这条能力要等两家上了完全同名的模型才会生效。
               </div>
               <p style="margin:0 0 8px">
                 想让一个请求在多个渠道之间分流，<b>唯一的办法是建组合路由</b>——
@@ -1029,7 +1030,7 @@
         <div class="view-head">
           <h2>模型</h2>
           <p>
-            上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗。
+            上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗；有促销时显示实付倍率、划掉原价并标活动名。
           </p>
           <p style="font-size:12.5px;margin-top:6px">
             标 <span class="tag warn" style="font-size:10px">同名</span> 表示这个模型在多个渠道都有——
@@ -1203,7 +1204,7 @@
           <h2>通道参数</h2>
           <p>
             每个渠道的账号按「槽位 + 步长」轮换：当前槽位里的号累计消耗满
-            <b>重评步长</b>，才重新按「积分包最快到期」选号。改完即时生效，下一次选号就用新值。
+            <b>重评步长</b>，才把该渠道全部可用号按五判据（额度耗尽 → 积分包最快到期 → 余额档 → 在途数 → 最久未用）重评。改完即时生效，下一次选号就用新值。
           </p>
           <p style="font-size:12.5px;margin-top:6px">
             来源是 <span class="tag warn">环境变量</span> 的项，改这里的值不会生效——
@@ -1221,7 +1222,7 @@
           <div class="view-head" style="margin-bottom:12px">
             <h2 style="font-size:14px">通知</h2>
             <p style="font-size:12.5px">
-              渠道熔断与商汤待领取会推到企业微信。不配置也不影响其它功能。
+              渠道熔断、渠道自动暂停与商汤待领取会推到企业微信。不配置也不影响其它功能。
             </p>
           </div>
 
@@ -1282,6 +1283,7 @@
                 <b>会推送什么</b>
                 <ul style="margin:6px 0 0;padding-left:18px">
                   <li><b>渠道熔断</b>：某个渠道触发高危错误、被整体停用时</li>
+                  <li><b>渠道自动暂停</b>：商汤账号风控受限立即暂停整条渠道 30 分钟，或某渠道全部账号 10 分钟内陆续受限自动暂停 1 小时</li>
                   <li><b>商汤待领取</b>：定时任务发现当天积分还没领时（每天最多一条）</li>
                 </ul>
               </div>

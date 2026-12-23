@@ -2,18 +2,18 @@
 
 ## 环境
 
-只需要 **Node 20+**。项目零运行时依赖，不需要 `npm install`。
+只需要 **Node 22.13+**（`package.json` 的 `engines`）——用到内置 `node:sqlite`，22.13 起免 flag，Node 20 不可用。项目零运行时依赖，不需要 `npm install`。
 
 ```bash
-node -v            # 确认 >= 20
-npm test           # 跑全部测试
+node -v            # 确认 >= 22.13
+npm test           # 跑全部测试（455+ 条，全部离线）
 ```
 
 ---
 
 ## 提 PR 前必做
 
-三项都要过，CI 也会检查同样的事：
+四项都要过，CI 也会检查同样的事：
 
 ```bash
 # 1. 测试
@@ -22,11 +22,20 @@ npm test
 # 2. 语法
 for f in src/*.js; do node --check "$f" || exit 1; done
 
-# 3. 脱敏
+# 3. UI 规范（web 可判定项 + src/ui/*.js 语法）
+node scripts/ui-lint.mjs src/ui.html
+
+# 4. 脱敏
 bash scripts/check-redaction.sh
 ```
 
-第 3 项尤其重要：**这是公开仓库**，误提交真实域名、IP、凭据或厂商标识
+改动 UI 时还要跑一次真浏览器冒烟（本机 Chrome；找不到会打印「跳过」）：
+
+```bash
+node scripts/ui-smoke.mjs
+```
+
+第 4 项尤其重要：**这是公开仓库**，误提交真实域名、IP、凭据或厂商标识
 会把私有部署暴露出去。脚本会拦住，但别依赖它兜底。
 
 ---

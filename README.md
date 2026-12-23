@@ -14,17 +14,17 @@
 
 ## 它解决什么问题
 
-单个免费账号有每日额度，且**额度是按「账号 × 模型」分开算的**——A 模型用完了，
+单个免费账号有额度上限，且**额度是按「账号 × 模型」分开算的**——A 模型用完了，
 B 模型还能用；换个账号，A 模型又能用。
 
 手工维护这件事很痛苦：哪个账号还能用？什么时候解禁？token 过期了怎么续？
 本项目把这些自动化：
 
-- **多账号轮换**——优先用最久没被用过的账号，并发时按在途数分摊
-- **限流记忆**——上游返回「将于 X 时刻重置」，就精确记住到 X，期间跳过该账号的该模型
-- **自动换号重试**——单个请求内遇到限流/鉴权/5xx 自动切下一个账号，调用方无感
+- **槽位 + 重评步长**——渠道内先粘住当前槽位账号，消耗攒满步长（CodeBuddy 默认 100 分、商汤 300 分）才重新评估：额度耗尽（402）软排后 → 积分包最快到期 → 余额档 → 在途数 → 最久未用
+- **限流记忆**——上游返回「将于 X 时刻重置」，就精确记住到 X，期间跳过该账号的该模型；402 额度耗尽按恢复时刻软排后
+- **自动换号重试**——单个请求内遇到限流/鉴权/5xx 自动切下一个账号，调用方无感；风控受限按渠道规则冷却账号或整渠道短暂暂停
 - **自动续期**——token 临期前用 `refresh_token` 静默续期
-- **Web 管理台**——账号增删启停、浏览器内登录、看模型倍率与促销
+- **Web 管理台**——账号增删启停、浏览器内登录、流转总览、组合路由、用量统计、模型倍率与促销、通道参数与通知设置
 
 ---
 
@@ -38,7 +38,7 @@ bash /opt/token-gateway/scripts/install.sh
 
 # 2. 配 HTTPS 反代（Caddy，模板见 scripts/Caddyfile.example）
 
-# 3. 打开 https://你的域名/admin，用 adminKey 登录，点「登录新账号」
+# 3. 打开 https://你的域名/admin，用 adminKey 登录，点「添加账号」
 ```
 
 然后就能用了：
@@ -87,7 +87,7 @@ const r = await client.chat.completions.create({
 | 推理档位 | 请求未指定 `reasoning_effort` 时默认按中档 `medium` 下发（显式指定以调用方为准）；`/v1/models` 声明各模型可用档位 |
 | `tool_calls` | 工具调用透传，含增量分片聚合 |
 | 多账号负载均衡 | 见下文 |
-| Web 管理台 | 账号管理、浏览器登录、模型清单、服务开关 |
+| Web 管理台 | 流转总览、账号管理、添加账号、租户、组合路由、用量、模型清单、接入方式、通道参数、通知 |
 
 ---
 
@@ -144,7 +144,7 @@ key 无效           → 401（不记录，无法归属）
 
 每次请求落一行到 `usage.db`，包含：
 
-`时间 / 请求 ID / 租户 / 调用方 / 模型 / 账号 / 是否流式 / 成败 / 状态码 / 耗时 / prompt tokens / completion tokens / 缓存命中 / credit / 错误类别`
+`时间 / 请求 ID / 租户 / 调用方 / 渠道 / 模型 / 账号 / 是否流式 / 成败 / 状态码 / 耗时 / prompt tokens / completion tokens / 缓存命中 / credit / 错误类别 / 首字耗时 / reasoning / 错误码与错误信息 / 配额模型与重置时刻`
 
 **不记录** prompt 正文与响应正文。
 
@@ -176,21 +176,25 @@ GET /admin/api/usage/export
 
 ## 负载均衡怎么做的
 
-选一个账号的流程：
+每个请求先由模型 ID 确定渠道（跨渠道同 ID 的模型按渠道轮换），再在该渠道的账号里选一个号：
 
 ```
-① 过滤  排除：已停用 / 在「需重新登录」冷却期 / 本请求已试过 / 对该模型已限流
+① 过滤  排除：已停用 / 需重新登录或重登冷却 / 被熔断的渠道 / 本请求已试过 /
+         对该模型已限流 / 正在风控受限冷却（受限号不在候选里）
    ↓
-② 分组  token 剩 >10 分钟的优先；都没有才用临期的
+② 槽位  该渠道启用槽位时，先看当前槽位账号是否可用且没攒满重评步长
+         （CodeBuddy 默认 100 分、商汤 300 分）→ 没满就直接用它，不排序
    ↓
-③ 排序  在途请求数少的优先 → lastUsedAt 早的优先
+③ 重评  攒满或槽位失效 → 该渠道全部可用号一起比，五判据字典序：
+         额度耗尽（402 软排后） → 积分包最快到期 → 余额档 → 在途数 → 最久未用
+         （候选集永不因额度剔除，重评出来的可能还是原号、计数归零）
    ↓
 ④ 占位  立即 inflight +1（必须在任何 await 之前，否则并发会选出同一个）
    ↓
-⑤ 失败  还回占位，试下一个账号
+⑤ 失败  还回占位，试同渠道下一个账号；同渠道试完才换渠道（组合路由）
 ```
 
-**不是严格轮询**——没有游标，靠「谁最久没用谁先上」形成近似轮转。
+槽位是「粘住当前号直到消耗攒满步长」，不是定时轮班；额度是排序规则，不是资格过滤。
 
 ### 限流是「账号 × 模型」二维的
 
@@ -204,10 +208,14 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 
 | 上游返回 | 处理 | 换号重试 |
 |---|---|---|
-| 429 + `resetAt` | 按精确时刻记忆限流 | ✅ |
+| 429 + `resetAt` | 按精确时刻记忆限流（模型级）| ✅ |
+| 402 / 文案「积分不足」| 账号级额度耗尽：软排后，到恢复时刻（CodeBuddy 次日北京 0 点；商汤按台账采集点）| ✅ |
 | 401 | 累计鉴权失败（10 分钟内 3 次 → 冷却 30 分钟）| ✅ |
 | 403 | 视为风控，不判死账号 | ✅ |
 | 5xx / 网络错误 | 直接换 | ✅ |
+| `code 11140` | CodeBuddy 账号级风控受限：冷却该账号，本次不换号 | ❌（本次） |
+| `code 200108 / 200109` | 商汤风控受限：冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟错峰），并暂停整条渠道 30 分钟、本次不换号 | ❌（本次） |
+| `code 10605` | 上游排队：等待后重试，不算失败 | — |
 | 400 / `code 11128` | system 提示词被拦，换号无用 | ❌ |
 
 最多重试 3 次（`CBG_MAX_RETRIES` 可配），全试完才报错。
@@ -229,10 +237,9 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 
 浏览器打开 `https://你的域名/admin`，输入 `adminKey`。
 
-能做的事：看账号列表与状态、单账号启停/删除、**登录新账号**、**手动续期**、
-重置失败状态、看模型倍率与促销、整体启停服务。
+左侧 10 个视图：**流转**（总览与事件）、**账号**（每号余额/今日消耗/槽位与受限状态、全局续期、回填昵称、每日签到）、**添加账号**、**租户**、**组合路由**、**用量**（聚合与 CSV 导出）、**模型**（倍率与促销）、**接入方式**、**通道参数**（节流/并发/步长等热生效）、**通知**（企微 webhook）。
 
-**登录流程**：点「登录新账号」→ 弹出企鹅官方登录页 → 你在那里完成登录 →
+**登录流程**：在「添加账号」页选择渠道 → 企鹅官方登录页 / 微信扫码 / 粘贴回调链接 → 你在那里完成登录 →
 本服务轮询拿到 token 后自动入库。**密码与验证码只在官方页面填写，本服务接触不到。**
 
 每个账号行的按钮按状态出现：
@@ -278,6 +285,20 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `CBG_MODELS_TTL_MS` | `300000` | 模型目录缓存时长 |
 | `CBG_UPSTREAM_TIMEOUT_MS` | `300000` | 上游超时 |
 | `CBG_MAX_RETRIES` | `3` | 换号重试上限 |
+| `CBG_WECOM_WEBHOOK` | 空 | 企业微信机器人 webhook（通知与熔断推送）|
+| `CBG_BUDDY_SPEND_STEP` | `100` | CodeBuddy 槽位重评步长（积分）|
+| `CBG_RACCOON_SPEND_STEP` | `300` | 商汤槽位重评步长（积分）|
+| `CBG_BUDDY_MAX_CONCURRENCY` / `CBG_RACCOON_MAX_CONCURRENCY` | `5` / `3` | 渠道并发上限 |
+| `CBG_BUDDY_MIN_INTERVAL_MS` / `CBG_RACCOON_MIN_INTERVAL_MS` | `500` / `1000` | 渠道最小请求间隔 |
+| `CBG_BUDDY_QUEUE_TIMEOUT_MS` / `CBG_RACCOON_QUEUE_TIMEOUT_MS` | `30000` | 满载排队上限 |
+| `CBG_BUDDY_RESTRICTED_PAUSE_MS` / `CBG_RACCOON_RESTRICTED_PAUSE_MS` | `7200000` / `1800000` | 风控受限时暂停整条渠道的时长 |
+| `CBG_RACCOON_LEDGER` | 默认开 | 商汤台账（批次到期与消耗差）|
+| `CBG_RACCOON_LEDGER_HOUR` / `CBG_RACCOON_LEDGER_MINUTE` | `8` / `0` | 台账采集时刻（北京时间）|
+| `CBG_RACCOON_MODEL_RATE_LIMIT_MS` | `1500000` | 商汤模型限流记忆时长 |
+| `CBG_RACCOON_BILLS_BUDGET_MS` | `4000` | 商汤账单查询同步预算 |
+
+完整变量（含各渠道并发/限流/节流）见管理台「通道参数」页，或 `src/config.js`。
+`config.json` 中的通道参数（`buddy*/raccoon*` 键）可在「通道参数」页热改，环境变量优先。
 
 ---
 
@@ -289,7 +310,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `GET /v1/models` | accessKey | 可对话模型（已滤掉内部别名）|
 | `POST /v1/chat/completions` | accessKey | 对话，流式/非流式 |
 | `GET /admin` | — | 管理台页面 |
-| `GET /admin/api/accounts` | adminKey | 账号列表（脱敏，不含凭据）|
+| `GET /admin/api/accounts` | adminKey | 账号列表（脱敏，不含凭据；含余额/今日消耗/槽位/受限状态）|
 | `POST /admin/api/accounts/import` | adminKey | 批量导入凭据 |
 | `POST /admin/api/accounts/:id/enabled` | adminKey | 启停单账号 |
 | `POST /admin/api/accounts/:id/refresh` | adminKey | 立即续期 |
@@ -298,6 +319,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `POST /admin/api/login/start` | adminKey | 发起登录，返回 authUrl |
 | `GET /admin/api/login/poll?state=` | adminKey | 轮询登录结果 |
 | `POST /admin/api/service/enabled` | adminKey | 整体启停 |
+| `GET /admin/api/service/state` | adminKey | 服务开关状态 |
 | `GET /admin/api/models` | adminKey | 模型清单（含倍率与促销）|
 | `POST /admin/api/models/refresh` | adminKey | 刷新模型缓存 |
 | `GET /admin/api/tenants` | adminKey | 租户列表（不含 key）|
@@ -307,7 +329,24 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `POST /admin/api/tenants/:id/enabled` | adminKey | 启停租户 |
 | `GET /admin/api/usage` | adminKey | 用量查询与聚合 |
 | `GET /admin/api/usage/recent` | adminKey | 最近明细（游标分页）|
-| `GET /admin/api/usage/export` | adminKey | CSV 导出 |
+| `GET /admin/api/usage/export` | adminKey | CSV 导出（上限 10000 行，超出标 truncated）|
+| `GET /admin/api/flow/events` | adminKey | 流转事件（选号/换号轨迹）|
+| `GET /admin/api/claims/status` | adminKey | 每日签到状态（30 秒缓存）|
+| `POST /admin/api/claims/run` | adminKey | 每日签到；商汤进待领取流程 |
+| `POST /admin/api/claims/prepare/:id` | adminKey | 商汤待领取准备（仅 raccoon 账号）|
+| `POST /admin/api/claims/raccoon` | adminKey | 提交商汤积分领取 |
+| `GET/POST /admin/api/settings/notify` | adminKey | 通知（企业微信 webhook）配置 |
+| `POST /admin/api/settings/notify/test` | adminKey | 发送测试通知 |
+| `GET/POST /admin/api/settings/channels` | adminKey | 通道参数（节流/并发/步长，热生效）|
+| `GET/POST /admin/api/schedule` | adminKey | 定时签到配置（北京时间）|
+| `POST /admin/api/schedule/run` | adminKey | 立即执行一次签到 |
+| `GET /admin/api/channels` | adminKey | 渠道熔断与槽位状态 |
+| `POST /admin/api/channels/:id/clear` | adminKey | 解除单渠道熔断 |
+| `POST /admin/api/channels/clear-all` | adminKey | 解除全部熔断 |
+| `POST /admin/api/accounts/refresh-all` | adminKey | 全局续期（串行，并发请求 409）|
+| `POST /admin/api/accounts/fill-nicknames` | adminKey | 回填昵称 |
+| `GET/POST /admin/api/combos` | adminKey | 组合路由列表 / 新建 |
+| `GET/PUT/DELETE /admin/api/combos/:name` | adminKey | 组合详情 / 修改 / 删除 |
 
 ---
 
@@ -337,8 +376,13 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 ## 本地开发
 
 ```bash
-# 跑测试（33 个，全部离线，不碰网络、不需要真实账号）
-node --test test/core.test.js
+# 全部测试（455+ 条，全部离线，不碰网络、不需要真实账号）
+npm test
+
+# 四道门禁（CI 同款）
+node scripts/ui-lint.mjs src/ui.html
+node scripts/ui-smoke.mjs        # 真浏览器冒烟，找不到 Chrome 时打印「跳过」
+bash scripts/check-redaction.sh
 
 # 本地起一份
 CBG_PORT=8327 CBG_DATA_DIR=./data node src/index.js

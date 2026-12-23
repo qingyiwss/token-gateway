@@ -86,7 +86,7 @@ function fmtDuration(ms) {
 
 /** 030：把服务端给的交班原因翻成人话——管理台要能回答「为什么换号了」。 */
 const SHIFT_REASON_LABELS = {
-  quota: '额度烧完',
+  quota: '额度耗尽',
   rate_limited: '频率限制',
   restricted: '风控受限',
   unavailable: '账号不可用',
@@ -101,13 +101,17 @@ function fmtShiftReason(entry) {
   return `${label}${at ? ` · ${at}` : ''}`
 }
 
-/** 031：槽位进度文案——「本步 37/100」。 */
+/** 031：槽位进度文案——「本步 37.00/100」（两位小数，避免浮点累加出现 15.129999999999999）。 */
+function fmtStepNumber(value) {
+  return Number(value).toFixed(2)
+}
+
 function fmtStep(slot) {
   if (slot === null || slot === undefined) return ''
   const spent = Number(slot.spent ?? 0)
   const step = Number(slot.step ?? 0)
   if (!(step > 0)) return ''
-  return ` · 本步 ${Math.min(spent, step)}/${step}`
+  return ` · 本步 ${fmtStepNumber(Math.min(spent, step))}/${step}`
 }
 
 /** 余额低于这个数时标红——快用完了，该充或该换号。 */
@@ -261,7 +265,7 @@ function accountRow(account) {
   if (account.shift === 'holder') {
     const step = Number(account.slotStep ?? 0)
     const spent = Number(account.slotSpent ?? 0)
-    const progress = step > 0 ? `（本步 ${Math.min(spent, step)}/${step}）` : ''
+    const progress = step > 0 ? `（本步 ${fmtStepNumber(Math.min(spent, step))}/${step}）` : ''
     tags.push(`<span class="tag ok">当前槽位${progress}</span>`)
   } else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
 
