@@ -279,6 +279,13 @@ function accountRow(account) {
     tags.push(`<span class="tag warn" title="${escapeHtml(detail)}">最早 ${escapeHtml(at)} 到期</span>`)
   }
 
+  // buddy：余额缓存里最早到期的积分包（商汤走上面的批次台账，两者取其一）
+  const balanceExpireAt = Number(account.balance?.nextExpireAt ?? 0)
+  if (balanceExpireAt > 0 && !(account.ledger && account.ledger.nextExpireAt)) {
+    const at = new Date(balanceExpireAt).toLocaleString('zh-CN', { hour12: false })
+    tags.push(`<span class="tag warn">最早 ${escapeHtml(at)} 到期</span>`)
+  }
+
   const limits = (account.activeLimits || [])
     .map(l => `<span class="tag warn">${escapeHtml(l.model)} · ${fmtDuration(l.resetAt - Date.now())}解禁</span>`)
     .join(' ')

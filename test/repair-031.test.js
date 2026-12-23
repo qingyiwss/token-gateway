@@ -71,7 +71,8 @@ async function tempStore(accounts) {
 async function setupHttp({ accounts = [], stored = {}, providers = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-repair-031-http-'))
   const file = path.join(dir, 'config.json')
-  fs.writeFileSync(file, JSON.stringify({ adminKey: 'test-admin-key', ...stored }, null, 2))
+  // 显式 port: 0：否则退回默认 8327，与 channel-settings 并行跑会 EADDRINUSE
+  fs.writeFileSync(file, JSON.stringify({ port: 0, host: '127.0.0.1', adminKey: 'test-admin-key', ...stored }, null, 2))
   const config = new Config(file)
   const store = new Store(path.join(dir, 'accounts.json'))
   await store.mutate(state => ({ ...state, accounts }))

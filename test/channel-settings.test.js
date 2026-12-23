@@ -35,7 +35,8 @@ function fakeProvider(id) {
 async function setup({ stored = {}, env = {}, ledgerScheduler = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-channel-settings-'))
   const file = path.join(dir, 'config.json')
-  fs.writeFileSync(file, JSON.stringify({ adminKey: 'test-admin-key', ...stored }, null, 2))
+  // 显式 port: 0：否则 Config.load 会退回默认端口 8327，与 repair-031 共用同一端口，并行跑就 EADDRINUSE
+  fs.writeFileSync(file, JSON.stringify({ port: 0, host: '127.0.0.1', adminKey: 'test-admin-key', ...stored }, null, 2))
   const savedEnv = {}
   for (const [key, value] of Object.entries(env)) {
     savedEnv[key] = process.env[key]

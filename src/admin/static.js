@@ -34,15 +34,18 @@ async function serveScript(req, res, dir, name) {
     res.end('bad asset name')
     return
   }
-  try {
-    const asset = await fs.readFile(path.join(dir, name))
-    // 文件名不带 hash，按内容算 ETag：内容没变就 304，变了浏览器立刻拿到新版本。
-    const etag = `"${createHash('sha1').update(asset).digest('hex').slice(0, 16)}"`
-    const headers = {
-      'content-type': 'text/javascript; charset=utf-8',
-      'cache-control': 'public, max-age=3600',
-      etag,
-    }
+ try {
+   const asset = await fs.readFile(path.join(dir, name))
+    // 文件名不带 hash，只能按内容算 ETag；因此必须每次回源校验（no-cache）——
+    // 之前用 public, max-age=3600，部署后浏览器最多一小时还在跑旧脚本，
+    // 031 就出过「新 HTML 的按钮点了回退到 flow」这种新旧混搭故障。
+    // no-cache 不是不缓存：命中 ETag 仍是 304，开销只有一次条件请求。
+   const etag = `"${createHash('sha1').update(asset).digest('hex').slice(0, 16)}"`
+   const headers = {
+     'content-type': 'text/javascript; charset=utf-8',
+      'cache-control': 'no-cache',
+     etag,
+   }
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, headers)
       res.end()

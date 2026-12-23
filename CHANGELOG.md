@@ -1,3 +1,17 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- 部署后管理台跑旧脚本导致新视图回退「流转」页：`/admin/assets/*.js` 缓存头从 `public, max-age=3600` 改为 `no-cache`（保留 ETag/304 校验）。文件名不带内容哈希，长缓存会让浏览器拿新 HTML 配旧 `core.js`，旧版 `VIEWS` 不认识 `settings`/`notify` 就回退到 `flow` · Stale admin scripts after deploy made new views fall back to the flow page: `/admin/assets/*.js` switched from `public, max-age=3600` to `no-cache` (ETag/304 kept). The filenames carry no content hash, so long caching left new HTML paired with an old `core.js` whose `VIEWS` did not know `settings`/`notify` and fell back to `flow`
+
+### Added / 新增
+
+- 账号页 buddy 也显示「最早 … 到期」：`/admin/api/accounts` 的 `balance.nextExpireAt` 取有效且仍有剩余积分包的最早 `deductionEndTime`（与选号 `#expireKey` 同口径），前端在状态列渲染与商汤台账同款标签 · Buddy accounts now show the earliest package expiry too: `balance.nextExpireAt` from `/admin/api/accounts` is the earliest `deductionEndTime` among active packages with remaining points (same rule as selection's `#expireKey`), rendered in the status column with the same tag as Raccoon's ledger
+
+### Changed / 变更
+
+- 测试夹具显式 `port: 0`（`channel-settings.test.js` / `repair-031.test.js`），避免并行跑 `node --test` 时抢默认端口 8327 报 `EADDRINUSE` · Test fixtures now set `port: 0` explicitly (`channel-settings.test.js` / `repair-031.test.js`) so parallel `node --test` runs no longer collide on the default port 8327
+
 ## [1.16.0] - 2026-12-23
 
 ### Added / 新增

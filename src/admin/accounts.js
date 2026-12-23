@@ -5,6 +5,26 @@ import { settleWithin, RACCOON_BILLS_BUDGET_MS, PENDING } from '../spend.js'
 import { json } from '../shared/http.js'
 
 /**
+ * buddy：余额缓存里有效且还有剩余的包中最早的扣减截止时刻（毫秒）。
+ *
+ * 口径与选号 pool.js 的 #expireKey 一致：只认 active 且 remaining>0 的包，
+ * 取 deductionEndTime（不是名义 ExpiredTime）。没有 / 认不出 → null。
+ */
+function nextPackageExpireAt(balance, now = Date.now()) {
+  const packages = balance?.packages
+  if (!Array.isArray(packages)) return null
+  let earliest = null
+  for (const pkg of packages) {
+    if (pkg?.active === false) continue
+    if (!(Number(pkg?.remaining ?? 0) > 0)) continue
+    const at = Number(pkg?.deductionEndTime)
+    if (!(Number.isFinite(at) && at > now)) continue
+    if (earliest === null || at < earliest) earliest = at
+  }
+  return earliest
+}
+
+/**
  * GET /accounts：账号列表 + 余额 + 今日消耗。
  *
  * 商汤的 SSE usage 不带 credit，所以额外向账单接口问一次今日扣分；账单慢到秒级，
@@ -59,6 +79,8 @@ export async function accounts(ctx, req, res) {
         permanent: balance.permanent,
         activePackageCount: balance.activePackageCount,
         fetchedAt: balance.fetchedAt,
+        // buddy 的逐包到期时刻（商汤没有 packages，走下面的 ledger）
+        nextExpireAt: nextPackageExpireAt(balance),
       },
       // 030：商汤账号附上台账摘要（最近到期 / 在期积分 / 批次数），前端据此解释交班。
       ledger: account.provider === 'raccoon' ? pool.ledgerSummary(account.id) : null,
