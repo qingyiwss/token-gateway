@@ -97,7 +97,7 @@ const SHIFT_REASON_LABELS = {
 function fmtShiftReason(entry) {
   if (entry === null || typeof entry !== 'object' || !entry.reason) return ''
   const label = SHIFT_REASON_LABELS[entry.reason] || entry.reason
-  const at = entry.at ? new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false }) : ''
+  const at = entry.at ? new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : ''
   return `${label}${at ? ` · ${at}` : ''}`
 }
 
@@ -203,7 +203,7 @@ function renderAccounts() {
     const head = `<div class="channel-head">
       <b>${escapeHtml(displayName)}</b>
       <span class="tag">${list.length} 个账号</span>
-      ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false }))}` : '已熔断'}</span>` : ''}
+      ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))}` : '已熔断'}</span>` : ''}
       ${shiftHolder ? `<span class="tag ok" title="031：槽位内累计消耗满步长才重新选号">槽位：${escapeHtml(shiftHolder.nickname)}${fmtStep(shift) }</span>` : ''}
       ${fmtShiftReason((state.shiftReasons || {})[channelId]) ? `<span class="tag" title="031：上一次重评的结果">上次重评：${escapeHtml(fmtShiftReason((state.shiftReasons || {})[channelId]))}</span>` : ''}
       <span class="spacer"></span>
@@ -252,7 +252,7 @@ function accountRow(account) {
   const restrictedUntil = Number(account.restrictedUntil ?? 0)
   const restricted = restrictedUntil > Date.now()
   if (restricted) {
-    const untilText = new Date(restrictedUntil).toLocaleString('zh-CN', { hour12: false })
+    const untilText = new Date(restrictedUntil).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     const why = account.restrictedReason ? ` title="${escapeHtml(String(account.restrictedReason).slice(0, 200))}"` : ''
     tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
   }
@@ -268,13 +268,13 @@ function accountRow(account) {
   // 031：402 账号级额度耗尽，到点自动恢复（软排后，不是禁用）。
   const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)
   if (quotaUntil > Date.now()) {
-    const at = new Date(quotaUntil).toLocaleString('zh-CN', { hour12: false })
+    const at = new Date(quotaUntil).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     tags.push(`<span class="tag bad">额度耗尽 · ${escapeHtml(at)} 恢复</span>`)
   }
 
   // 030：台账摘要——「这批积分什么时候作废」是选号的第一排序键，得让用户看得见。
   if (account.ledger && account.ledger.nextExpireAt) {
-    const at = new Date(account.ledger.nextExpireAt).toLocaleString('zh-CN', { hour12: false })
+    const at = new Date(account.ledger.nextExpireAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     const detail = `在期 ${account.ledger.expiringPoints ?? 0} 分 / ${account.ledger.lots ?? 0} 个批次`
     tags.push(`<span class="tag warn" title="${escapeHtml(detail)}">最早 ${escapeHtml(at)} 到期</span>`)
   }
@@ -282,7 +282,7 @@ function accountRow(account) {
   // buddy：余额缓存里最早到期的积分包（商汤走上面的批次台账，两者取其一）
   const balanceExpireAt = Number(account.balance?.nextExpireAt ?? 0)
   if (balanceExpireAt > 0 && !(account.ledger && account.ledger.nextExpireAt)) {
-    const at = new Date(balanceExpireAt).toLocaleString('zh-CN', { hour12: false })
+    const at = new Date(balanceExpireAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     tags.push(`<span class="tag warn">最早 ${escapeHtml(at)} 到期</span>`)
   }
 

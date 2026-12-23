@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- 时间显示统一按北京时间（032）：容器 `TZ=UTC`，`toLocaleString('zh-CN')` 未带 `timeZone` 时按 UTC 输出，账号 `lastError`「限流将于 … 解禁」与对外 429 文案的时间比北京时间早 8 小时。现给 19 处 `toLocale*` 调用补上 `timeZone: 'Asia/Shanghai'`（`src/pool.js`、`src/chat/{errors,combo,chat}.js`、`src/ui/{usage,accounts,accounts-view}.js`）；ISO/epoch 机器字段（`reset_at`、CSV `ts`、日志行首 UTC ISO）保持不变 · All human-readable timestamps now use Beijing time (032): with container `TZ=UTC`, `toLocaleString('zh-CN')` without `timeZone` rendered UTC, so `lastError` "limit lifts at …" and 429 messages were 8 hours early. Added `timeZone: 'Asia/Shanghai'` to all 19 `toLocale*` call sites (`src/pool.js`, `src/chat/{errors,combo,chat}.js`, `src/ui/{usage,accounts,accounts-view}.js`); ISO/epoch machine fields (`reset_at`, CSV `ts`, UTC log prefix) are unchanged
+
 ## [1.16.1] - 2026-12-23
 
 ### Fixed / 修复

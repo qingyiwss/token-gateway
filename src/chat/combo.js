@@ -50,14 +50,14 @@ export async function maybePauseChannelForBurst(ctx, channelId, error) {
     log(`[breaker] 写自动暂停状态失败：${tripError?.message ?? tripError}`)
   })
   await pool.refreshTripped().catch(() => null)
-  log(`[breaker] 渠道 ${id} 全部账号受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN')}`)
+  log(`[breaker] 渠道 ${id} 全部账号受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}`)
   const settingsForNotify = await config.load().catch(() => ({}))
   void notifyWebhook(settingsForNotify.wecomWebhookUrl, {
     title: `渠道自动暂停：${id}`,
     lines: [
       `**原因**：全部账号在 10 分钟内被上游风控受限`,
       `**错误码**：${Number(error?.code ?? 0) || '(无)'}`,
-      `**暂停至**：${new Date(until).toLocaleString('zh-CN')}（到期自动恢复）`,
+      `**暂停至**：${new Date(until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}（到期自动恢复）`,
     ],
   })
 }
@@ -109,13 +109,13 @@ export async function pauseChannelOnRestricted(ctx, channelId, error) {
     return 0
   }
   await pool.refreshTripped().catch(() => null)
-  log(`[breaker] 渠道 ${id} 风控受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN')}`)
+  log(`[breaker] 渠道 ${id} 风控受限，自动暂停至 ${new Date(until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}`)
   void notifyWebhook(settings.wecomWebhookUrl, {
     title: `渠道自动暂停：${id}`,
     lines: [
       `**原因**：账号被上游风控受限（首个即暂停，不再换号）`,
       `**错误码**：${Number(error?.code ?? 0) || '(无)'}`,
-      `**暂停至**：${new Date(until).toLocaleString('zh-CN')}（到期自动恢复）`,
+      `**暂停至**：${new Date(until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}（到期自动恢复）`,
     ],
   })
   return until

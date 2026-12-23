@@ -300,7 +300,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
           restrictedBlockUntil = pausedUntil > 0
             ? pausedUntil
             : Number(accountState?.restrictedUntil ?? Date.now())
-          log(`[chat] 账号 ${picked.account.nickname} 风控受限，${channelId} 暂停至 ${new Date(restrictedBlockUntil).toLocaleString('zh-CN')}，本次不换号`)
+          log(`[chat] 账号 ${picked.account.nickname} 风控受限，${channelId} 暂停至 ${new Date(restrictedBlockUntil).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}，本次不换号`)
           break
         }
         // 031：非商汤渠道的账号级风控（buddy 11140）也只冷却这个号、本次不换号——

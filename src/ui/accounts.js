@@ -74,7 +74,7 @@ function paintChannelWarning() {
   host.innerHTML = tripped.map(c => `
     <div class="danger-banner" role="alert">
       <div style="flex:1;min-width:0">
-        <b>渠道「${escapeHtml(c.displayName)}」${c.until ? `已自动暂停至 ${escapeHtml(new Date(c.until).toLocaleString('zh-CN', { hour12: false }))}` : '已停止使用'}</b>
+        <b>渠道「${escapeHtml(c.displayName)}」${c.until ? `已自动暂停至 ${escapeHtml(new Date(c.until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))}` : '已停止使用'}</b>
         <div style="font-size:12.5px;margin-top:4px">
           ${escapeHtml(String(c.reason || '触发高危错误').slice(0, 200))}
         </div>

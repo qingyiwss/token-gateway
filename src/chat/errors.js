@@ -49,7 +49,7 @@ export function rateLimitedMessage(model, summary) {
   return resetAt === null
     ? `模型 ${model} 当前没有可用账号（均在限流或冷却中），请稍后重试`
     : `模型 ${model} 的 ${count} 个启用账号均在限流中，` +
-      `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
+      `最早 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 解禁`
 }
 
 /** 429「账号均不可用」的人话说明（024）。响应体与 usage 的 error_message 共用。 */
@@ -69,7 +69,7 @@ export function unavailableMessage(model, summary) {
   const countText = Number(summary?.count) > 0 ? `${summary.count} 个账号` : ''
   const whenText = resetAt === null
     ? '恢复时间未知，请稍后重试或到管理台检查'
-    : `最早 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
+    : `最早 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 恢复`
   return `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}，${whenText}`
 }
 

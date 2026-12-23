@@ -71,7 +71,7 @@ function renderRecent(rows) {
     return
   }
   const html = rows.map(r => `<tr>
-    <td class="muted mono" style="font-size:11.5px">${new Date(r.ts).toLocaleString('zh-CN')}</td>
+    <td class="muted mono" style="font-size:11.5px">${new Date(r.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}</td>
     <td>${escapeHtml(r.tenantId)}</td>
     <td class="muted">${escapeHtml(r.client)}</td>
     <td><span class="tag" style="font-size:10.5px">${escapeHtml(channelName(r.provider))}</span></td>

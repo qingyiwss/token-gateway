@@ -1320,7 +1320,7 @@ export class Pool {
       if (rampUpMs > 0) {
         const until = Date.now() + rampUpMs
         this.#rampUntil.set(accountId, until)
-        this.#log(`[pool] 账号 ${recovered} 进入降速期至 ${new Date(until).toLocaleString('zh-CN')}`)
+        this.#log(`[pool] 账号 ${recovered} 进入降速期至 ${new Date(until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}`)
       }
     }
   }
@@ -1439,13 +1439,13 @@ export class Pool {
         const current = Number(target.quotaExhaustedUntil ?? 0)
         if (resetAt > current) target.quotaExhaustedUntil = resetAt
         target.quotaReportedAt = Date.now()
-        target.lastError = `积分不足，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 恢复`
+        target.lastError = `积分不足，将于 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 恢复`
         return state
       }
       if (target.limits === undefined) target.limits = {}
       const current = Number(target.limits[model] ?? 0)
       if (resetAt > current) target.limits[model] = resetAt
-      target.lastError = `模型 ${model} 限流，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 解禁`
+      target.lastError = `模型 ${model} 限流，将于 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 解禁`
       return state
     })
     const now = Date.now()
@@ -1639,7 +1639,7 @@ export class Pool {
       result = { restrictedUntil: target.restrictedUntil, restrictedCount: count }
       return state
     })
-    this.#log(`[pool] 账号 ${accountId} 风控受限 ${code}：${reason}（至 ${new Date(result?.restrictedUntil ?? now).toLocaleString('zh-CN')}）`)
+    this.#log(`[pool] 账号 ${accountId} 风控受限 ${code}：${reason}（至 ${new Date(result?.restrictedUntil ?? now).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}）`)
     return result
   }
 
