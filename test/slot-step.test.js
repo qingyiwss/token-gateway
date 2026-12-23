@@ -8,6 +8,7 @@ import { Pool } from '../src/pool.js'
 import { ShiftStore } from '../src/shift.js'
 import { Store, toAccountEntry } from '../src/store.js'
 import { classifyError } from '../src/upstream.js'
+import { RaccoonLedgerStore } from '../src/raccoon-ledger.js'
 
 /** 临时账号库：provider 可指定，id 可预测（用于断言换号结果）。 */
 async function makePool({ settings = {}, accounts = [], spend = null, ledger = null, balanceOf = null } = {}) {
@@ -365,4 +366,44 @@ test('031：未覆盖的渠道（codearts）不启用槽位，仍按请求轮换
     settle(pool, second.account.id)
     assert.equal(id('C1') !== undefined, true)
   } finally { await cleanup() }
+})
+
+test('033：选号按余额 breakdown.daily 扣减台账——已扣完的最早到期号不再排第一', async () => {
+  const DAY = 86400_000
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-033-'))
+  const ledger = new RaccoonLedgerStore(dir)
+  const now = Date.now()
+  const accounts = [{ nickname: 'A', provider: 'raccoon' }, { nickname: 'B', provider: 'raccoon' }]
+  // 两个号各一个「最早到期」批次；A 的这批已经被消耗完（daily_points 只剩 278，批次 300）
+  const balanceOf = async account => ({
+    total: 278, expiring: 278, permanent: 0, packages: [],
+    breakdown: { daily: account.nickname === 'A' ? 278 : 300 },
+  })
+  try {
+    const store = new Store(path.join(dir, 'accounts.json'))
+    const entries = accounts.map((spec, index) => toAccountEntry(
+      { access_token: `tok-${index}`, refresh_token: '', expires_at: String(now + 6 * 3600_000), nickname: spec.nickname, user_id: `uid-${index}` },
+      { nickname: spec.nickname, provider: 'raccoon' },
+    ))
+    await store.mutate(state => ({ ...state, accounts: entries }))
+    await ledger.record(entries[0].id, [{ grantAt: now - 6 * DAY, expireAt: now + 1 * DAY, points: 300 }, { grantAt: now - 2 * DAY, expireAt: now + 5 * DAY, points: 300 }], now)
+    await ledger.record(entries[1].id, [{ grantAt: now - 1 * DAY, expireAt: now + 2 * DAY, points: 300 }], now)
+    const config = { load: async () => ({ buddySpendStep: 100, raccoonSpendStep: 300 }) }
+    const pool = new Pool({ store, config, ledger, balanceOf })
+    await pool.warmBalances()
+    const picked = await pool.pick('m', new Set(), 'raccoon')
+    assert.equal(picked.account.nickname, 'B', 'A 的最早批次已扣完 → 排序键应是 12-28，B 的 12-25 在先')
+    pool.release(picked.account.id)
+    const summaryA = pool.ledgerSummary(entries[0].id, now)
+    assert.equal(summaryA.nextExpireAt, now + 5 * DAY)
+    assert.equal(summaryA.expiringPoints, 278)
+    assert.equal(summaryA.lots, 1, '在期批次只数还有剩余的')
+    // 余额缓存缺失时不扣减 → 退回原排序（A 的 12-24 在先）
+    pool.invalidateBalance()
+    const fallbackPool = new Pool({ store, config, ledger, balanceOf: null })
+    const pickedNoBalance = await fallbackPool.pick('m', new Set(), 'raccoon')
+    assert.equal(pickedNoBalance.account.nickname, 'A', '没有余额缓存 → 按原始批次 points 排序')
+    fallbackPool.release(pickedNoBalance.account.id)
+    await pool.flushSlots?.()
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

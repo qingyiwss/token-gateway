@@ -65,16 +65,37 @@ export function grantLotsFromBills(body, now = Date.now()) {
   return lots
 }
 
-/** 台账摘要：最近到期时刻（已过期的不算）与仍在有效期内的积分总数。 */
-function summarize(lots, now) {
+/**
+ * 台账摘要：最近到期时刻（已过期的不算）与仍在有效期内的积分总数。
+ *
+ * 033：传入 `remainingDaily`（余额接口的 `daily_points`，= 每日发放积分剩余总额）时，
+ * 按 `expireAt` 升序（同到期按 `grantAt` 升序）FIFO 扣掉已消耗的部分，只统计还有剩余的批次。
+ * 拿不到余额（null/非有限/负数）或大于批次总和时不扣减，退回旧口径。
+ */
+function summarize(lots, now, remainingDaily = null) {
+  const active = lots.filter(lot => lot.expireAt > now)
+  const deduct =
+    typeof remainingDaily === 'number' && Number.isFinite(remainingDaily) && remainingDaily >= 0
+  let consumed = 0
+  if (deduct) {
+    const total = active.reduce((sum, lot) => sum + lot.points, 0)
+    consumed = Math.max(0, total - remainingDaily)
+  }
+  const ordered = deduct
+    ? [...active].sort((a, b) => a.expireAt - b.expireAt || a.grantAt - b.grantAt)
+    : active
   let nextExpireAt = null
   let expiringPoints = 0
-  for (const lot of lots) {
-    if (lot.expireAt <= now) continue
+  let activeLots = 0
+  for (const lot of ordered) {
+    const remaining = deduct ? Math.max(0, lot.points - consumed) : lot.points
+    if (deduct) consumed = Math.max(0, consumed - lot.points)
+    if (remaining <= 0) continue
+    activeLots += 1
     if (nextExpireAt === null || lot.expireAt < nextExpireAt) nextExpireAt = lot.expireAt
-    if (lot.expireAt <= now + EXPIRING_WINDOW_MS) expiringPoints += lot.points
+    if (lot.expireAt <= now + EXPIRING_WINDOW_MS) expiringPoints += remaining
   }
-  return { nextExpireAt, expiringPoints }
+  return { nextExpireAt, expiringPoints, activeLots }
 }
 
 export class RaccoonLedgerStore {
@@ -99,11 +120,11 @@ export class RaccoonLedgerStore {
     return this.#cache
   }
 
-  /** 某账号的台账摘要（同步，选号路径用）。 */
-  read(accountId, now = Date.now()) {
+  /** 某账号的台账摘要（同步，选号路径用）。remainingDaily 见 summarize。 */
+  read(accountId, now = Date.now(), remainingDaily = null) {
     const entry = this.#ensure()[String(accountId)]
     const lots = Array.isArray(entry?.lots) ? entry.lots : []
-    return { lots, ...summarize(lots, now) }
+    return { lots, ...summarize(lots, now, remainingDaily) }
   }
 
   /**

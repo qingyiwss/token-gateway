@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- 商汤台账计入已消耗（033）：`nextExpireAt` / `expiringPoints` 此前只按是否过期统计，已烧完的批次仍算「最早到期」并被当作选号第一排序键。现在读台账时用余额接口的 `daily_points`（`breakdown.daily`，= 每日发放积分剩余总额）按到期升序 FIFO 扣减已消耗，只统计还有剩余的批次；`ledgerSummary` 的 `lots` 改为还有剩余的批次数；拿不到余额（缓存缺失/非有限/负数）时退回原口径不扣减 · Raccoon ledger now accounts for consumed points (033): nextExpireAt / expiringPoints previously ignored consumption, so exhausted lots still counted as the earliest expiry and drove the first selection sort key. Ledger reads now FIFO-deduct consumed points from balance daily_points (breakdown.daily, the remaining total of daily grants) ordered by expiry, counting only lots with remaining points; ledgerSummary lots now counts active lots; when the balance is unavailable the old behaviour is kept
+
 ## [1.16.3] - 2026-12-23
 
 ### Fixed / 修复

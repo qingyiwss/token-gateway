@@ -88,10 +88,10 @@ test('030 R2：台账损坏 / 缺失 → 空台账，不抛错', () => {
   const dir = makeDir()
   try {
     const store = new RaccoonLedgerStore(dir)
-    assert.deepEqual(store.read('acc-1'), { lots: [], nextExpireAt: null, expiringPoints: 0 })
+    assert.deepEqual(store.read('acc-1'), { lots: [], nextExpireAt: null, expiringPoints: 0, activeLots: 0 })
     fs.writeFileSync(path.join(dir, LEDGER_FILE), '{ 不是 json')
     const again = new RaccoonLedgerStore(dir)
-    assert.deepEqual(again.read('acc-1'), { lots: [], nextExpireAt: null, expiringPoints: 0 })
+    assert.deepEqual(again.read('acc-1'), { lots: [], nextExpireAt: null, expiringPoints: 0, activeLots: 0 })
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -111,5 +111,64 @@ test('030 R2：摘要取最近一批到期时刻，在期积分只算未过期�
     const later = store.read('acc-1', now + 4 * DAY + 1000)
     assert.equal(later.nextExpireAt, now + 6 * DAY)
     assert.equal(later.expiringPoints, 200)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('033：余额 daily_points 不足批次总分时按到期升序 FIFO 扣减已消耗', async () => {
+  const dir = makeDir()
+  try {
+    const store = new RaccoonLedgerStore(dir)
+    const now = Date.parse('2026-12-23T18:00:00+08:00')
+    // 6817 实例：4 批各 300，daily_points 剩 278 → 已耗 922 → 前三批扣完，第 4 批剩 278
+    await store.record('acc-1', [
+      { grantAt: now - 6 * DAY, expireAt: now + 1 * DAY, points: 300 },
+      { grantAt: now - 5 * DAY, expireAt: now + 2 * DAY, points: 300 },
+      { grantAt: now - 4 * DAY, expireAt: now + 3 * DAY, points: 300 },
+      { grantAt: now - 2 * DAY, expireAt: now + 5 * DAY, points: 300 },
+    ], now)
+    const summary = store.read('acc-1', now, 278)
+    assert.equal(summary.nextExpireAt, now + 5 * DAY)
+    assert.equal(summary.expiringPoints, 278)
+    assert.equal(summary.activeLots, 1)
+    assert.equal(summary.lots.length, 4, 'lots 保持原始未过期批次数组，语义不变')
+    // 只有第一批被扣掉一部分时，最早到期仍是第一批、在期积分按剩余计
+    const partial = store.read('acc-1', now, 1000)
+    assert.equal(partial.nextExpireAt, now + 1 * DAY)
+    assert.equal(partial.expiringPoints, 1000)
+    assert.equal(partial.activeLots, 4)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('033：remainingDaily 缺省 / 负数 / 非有限 / 大于批次总和时按现状不扣减', async () => {
+  const dir = makeDir()
+  try {
+    const store = new RaccoonLedgerStore(dir)
+    const now = Date.parse('2026-12-23T18:00:00+08:00')
+    await store.record('acc-1', [
+      { grantAt: now - 2 * DAY, expireAt: now + 1 * DAY, points: 300 },
+      { grantAt: now - 1 * DAY, expireAt: now + 3 * DAY, points: 300 },
+    ], now)
+    for (const third of [undefined, null, -1, Number.NaN, Number.POSITIVE_INFINITY, 99999]) {
+      const summary = store.read('acc-1', now, third)
+      assert.equal(summary.nextExpireAt, now + 1 * DAY, `third=${String(third)} 应不扣减`)
+      assert.equal(summary.expiringPoints, 600, `third=${String(third)} 应不扣减`)
+      assert.equal(summary.activeLots, 2, `third=${String(third)} 应不扣减`)
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('033：daily_points 为 0 时全部扣完 → nextExpireAt null / activeLots 0', async () => {
+  const dir = makeDir()
+  try {
+    const store = new RaccoonLedgerStore(dir)
+    const now = Date.parse('2026-12-23T18:00:00+08:00')
+    await store.record('acc-1', [
+      { grantAt: now - 2 * DAY, expireAt: now + 1 * DAY, points: 300 },
+      { grantAt: now - 1 * DAY, expireAt: now + 3 * DAY, points: 300 },
+    ], now)
+    const summary = store.read('acc-1', now, 0)
+    assert.equal(summary.nextExpireAt, null)
+    assert.equal(summary.expiringPoints, 0)
+    assert.equal(summary.activeLots, 0)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

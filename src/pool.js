@@ -689,11 +689,18 @@ export class Pool {
     return true
   }
 
-  /** 030：台账里该账号最近一批的到期时刻（无台账 → null）。 */
+  /** 033：余额缓存里的每日积分剩余总额（daily_points）；拿不到 / 非有限 / 负数 → null（不扣减）。 */
+  #dailyRemaining(accountId) {
+    const value = this.#balances.get(String(accountId))?.value
+    const daily = value?.breakdown?.daily
+    return typeof daily === 'number' && Number.isFinite(daily) && daily >= 0 ? daily : null
+  }
+
+  /** 030/033：台账里该账号最近一批的到期时刻（无台账 → null）；已消耗按余额 daily 扣减。 */
   #ledgerNextExpire(accountId, now) {
     if (this.#ledger === null) return null
     try {
-      return this.#ledger.read(accountId, now).nextExpireAt ?? null
+      return this.#ledger.read(accountId, now, this.#dailyRemaining(accountId)).nextExpireAt ?? null
     } catch {
       return null
     }
@@ -850,8 +857,8 @@ export class Pool {
   ledgerSummary(accountId, now = Date.now()) {
     if (this.#ledger === null) return null
     try {
-      const { lots, nextExpireAt, expiringPoints } = this.#ledger.read(accountId, now)
-      return { nextExpireAt, expiringPoints, lots: lots.length }
+      const { nextExpireAt, expiringPoints, activeLots } = this.#ledger.read(accountId, now, this.#dailyRemaining(accountId))
+      return { nextExpireAt, expiringPoints, lots: activeLots }
     } catch {
       return null
     }
