@@ -1,3 +1,14 @@
+## [Unreleased]
+
+### Added / 新增
+
+- 渠道错误防御（034）：14003 容量紧张不再锁号——`classifyError` 识别 `code 14003` → `kind capacity`，直连与 combo 都在同一账号原地等 1.5s、3s 重试（不占 `maxRetries`），用尽返回 429 `upstream_capacity` + `Retry-After: 10` · Channel error defense (034): 14003 capacity errors no longer lock accounts — classifyError maps code 14003 to kind capacity, both direct and combo paths retry the same account in place after 1.5s and 3s (not counted against maxRetries) and return 429 upstream_capacity with Retry-After: 10 when exhausted
+- 疑似渠道级错误「最多再试 1 个号即自动暂停」：403 / 上游 5xx / 网络层失败 / 非暂停型渠道的受限（buddy 11140）同一请求里第 1 个号命中换 1 个号，第 2 个号同类 → 复用 ChannelStore 自动暂停整条渠道（10 分钟起步、连续触发翻倍、封顶 6 小时、上次暂停结束超 24h 重新计；永久熔断不覆盖）并推送企业微信「渠道自动暂停」，本次请求立刻 429 `channel_tripped` + reset_at，暂停期零上游请求。商汤 200109/200108 仍首个即暂停 30 分钟 · Suspected channel-wide errors (403 / upstream 5xx / transport failures / restricted on non-pausing channels like buddy 11140) get at most one more account in the same request; a second account hitting the same class auto-pauses the whole channel via ChannelStore (10 min base, doubling per repeat, capped at 6 h, reset after 24 h idle; permanent trips untouched) and pushes a WeCom alert; the request returns 429 channel_tripped + reset_at and the paused channel sees zero upstream calls. Raccoon 200109/200108 still pauses on the first hit for 30 min
+
+### Changed / 变更
+
+- 管理台「账号状态标记」说明文案补充 034 的自动暂停与 14003 规则；`test/beijing-time.test.js` 的「次日北京 0 点」断言改为按当天动态计算（原先写死 2026/12/24，跨天后会失效）· Admin status-marker docs updated for 034; the beijing-time test now computes the next Beijing midnight dynamically instead of hard-coding 2026/12/24 (it broke after the date rolled over)
+
 ## [1.16.4] - 2026-12-23
 
 ### Fixed / 修复

@@ -8,6 +8,7 @@ import { abortSignalOf, json, openAiError, sleepAbortable } from '../shared/http
 import { relay } from './relay.js'
 import {
   capacityLimited,
+  capacityTight,
   errorFieldsOf,
   queuedExhausted as queuedExhaustedResponse,
   rateLimited,
@@ -17,6 +18,10 @@ import {
 } from './errors.js'
 import { handleComboChat, maybePauseChannelForBurst, pauseChannelOnRestricted } from './combo.js'
 import { capabilitiesOf } from '../settings/channel-capabilities.js'
+import {
+  capacityRetryDelaysOf,
+  observeSuspect,
+} from './channel-guard.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
@@ -192,6 +197,12 @@ export async function handleChat(ctx, req, res, body, tenant) {
   let queuedWaitedMs = 0
   let queuedExhausted = false
   let waitBeforeNextAttempt = 0
+  // 034：14003 容量紧张原地重试用尽；疑似渠道级错误触发自动暂停后的响应时刻与渠道。
+  let capacityExhausted = false
+  let channelPausedUntil = 0
+  let channelPaused = ''
+  const suspectCounts = new Map()
+  const capacityDelays = capacityRetryDelaysOf(settings)
   for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
     if (waitBeforeNextAttempt > 0) {
       if (signal?.aborted) break
@@ -235,10 +246,24 @@ export async function handleChat(ctx, req, res, body, tenant) {
     const wireBody = withDefaultReasoning(body, catalogEntry)
 
     try {
-      const response = await accountProvider.chat(picked.credential, wireBody, {
-        signal,
-        timeoutMs: settings.upstreamTimeoutMs,
-      })
+      // 034：14003 容量紧张——同一账号原地短暂等待后重试，不换号、不动账号状态。
+      let response
+      for (let capacityAttempt = 0; ; capacityAttempt += 1) {
+        try {
+          response = await accountProvider.chat(picked.credential, wireBody, {
+            signal,
+            timeoutMs: settings.upstreamTimeoutMs,
+          })
+          break
+        } catch (capacityError) {
+          const delay = capacityDelays[capacityAttempt]
+          if (capacityError?.kind !== 'capacity' || delay === undefined || signal?.aborted === true) {
+            throw capacityError
+          }
+          log(`[chat] 账号 ${picked.account.nickname} 上游容量紧张（14003），等待 ${delay}ms 后重试（第 ${capacityAttempt + 1} 次）`)
+          if (delay > 0) await sleepAbortable(delay, signal)
+        }
+      }
       // ⚠️ 先把响应交给下游，成功再记成功。
       // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
       // 502，下游据此重试 → 再烧一次额度；而且 relay 从未执行，上游响应体
@@ -303,9 +328,25 @@ export async function handleChat(ctx, req, res, body, tenant) {
           log(`[chat] 账号 ${picked.account.nickname} 风控受限，${channelId} 暂停至 ${new Date(restrictedBlockUntil).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}，本次不换号`)
           break
         }
-        // 031：非商汤渠道的账号级风控（buddy 11140）也只冷却这个号、本次不换号——
-        // 换号继续打只会把风控标记扩散到更多号。
-        log(`[chat] 账号 ${picked.account.nickname} 风控受限，账号级冷却，本次不换号`)
+        // 034：非暂停型渠道的受限（buddy 11140）也计入疑似渠道级错误：
+        // 第 1 个号再试 1 个号；第 2 个号同样受限 → 自动暂停整条渠道。
+        const verdict = await observeSuspect(ctx, suspectCounts, {
+          channelId,
+          error,
+          account: picked.account.nickname,
+        })
+        if (verdict.action === 'retry') continue
+        if (verdict.action === 'paused' && verdict.until > 0) {
+          channelPaused = channelId
+          channelPausedUntil = verdict.until
+        }
+        break
+      }
+
+      // 034：14003 容量紧张原地重试用尽 → 不换号、不写账号状态，直接 429 + Retry-After: 10。
+      if (error?.kind === 'capacity') {
+        capacityExhausted = true
+        log(`[chat] 账号 ${picked.account.nickname} 上游容量紧张（14003），原地重试用尽`)
         break
       }
 
@@ -394,10 +435,61 @@ export async function handleChat(ctx, req, res, body, tenant) {
         log(`[chat] 账号 ${picked.account.nickname} 鉴权失败，换号重试`)
         continue
       }
+      // 034：疑似渠道级错误（403 / 5xx / 网络层）——最多再试 1 个号，第 2 个号同类 → 暂停渠道。
+      {
+        const channelId = String(picked.account.provider ?? 'buddy')
+        const verdict = await observeSuspect(ctx, suspectCounts, {
+          channelId,
+          error,
+          account: picked.account.nickname,
+        })
+        if (verdict.action === 'paused' && verdict.until > 0) {
+          channelPaused = channelId
+          channelPausedUntil = verdict.until
+          break
+        }
+        if (verdict.action === 'paused' || verdict.action === 'break') break
+      }
       log(`[chat] 上游 ${error.kind} 错误，换号重试：${error.message}`)
     } finally {
       pool.release(picked.account.id)
     }
+  }
+
+  if (capacityExhausted) {
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: 'upstream_capacity',
+      errorMessage: `模型 ${model} 上游容量紧张（14003），请 10 秒后重试`,
+    })
+    capacityTight(res, model)
+    return
+  }
+
+  if (channelPausedUntil > 0) {
+    const state = await store.read().catch(() => null)
+    const pausedCount = (state?.accounts ?? []).filter(a => a.enabled !== false && String(a.provider ?? 'buddy') === channelPaused).length
+    const summary = {
+      reason: 'channel_tripped',
+      resetAt: channelPausedUntil,
+      count: pausedCount,
+      provider: channelPaused,
+    }
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      provider: channelPaused,
+      account: lastAccount ?? undefined,
+      errorCode: 'channel_tripped',
+      errorMessage: unavailableMessage(model, summary),
+    })
+    unavailable(res, model, summary)
+    return
   }
 
   if (capacityTimedOut) {

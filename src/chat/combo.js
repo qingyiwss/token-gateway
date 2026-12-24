@@ -22,7 +22,12 @@ import { openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 import {
+  capacityRetryDelaysOf,
+  observeSuspect,
+} from './channel-guard.js'
+import {
   capacityLimited,
+  capacityTight,
   errorFieldsOf,
   queuedExhausted as queuedExhaustedResponse,
   unavailable,
@@ -170,6 +175,10 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   let restrictedBlockUntil = 0
   /** 触发整渠道暂停的渠道 id，失败出口按它回报（不再写死 raccoon）。 */
   let pausedChannel = ''
+  // 034：14003 容量紧张原地重试用尽；疑似渠道级错误（按 渠道:类别 计数，跨成员共享）。
+  let capacityExhausted = false
+  const suspectCounts = new Map()
+  const capacityDelays = capacityRetryDelaysOf(settings)
 
   for (const step of plan) {
     if (restrictedStop) break
@@ -245,10 +254,24 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
               && String(entry.provider ?? '') === String(step.provider)),
           )
           : body
-        const response = await provider.chat(picked.credential, memberBody, {
-          signal,
-          timeoutMs: settings.upstreamTimeoutMs,
-        })
+        // 034：14003 容量紧张——同一账号原地短暂等待后重试，不换号、不动账号状态。
+        let response
+        for (let capacityAttempt = 0; ; capacityAttempt += 1) {
+          try {
+            response = await provider.chat(picked.credential, memberBody, {
+              signal,
+              timeoutMs: settings.upstreamTimeoutMs,
+            })
+            break
+          } catch (capacityError) {
+            const delay = capacityDelays[capacityAttempt]
+            if (capacityError?.kind !== 'capacity' || delay === undefined || signal?.aborted === true) {
+              throw capacityError
+            }
+            log(`[combo] ${name} 账号 ${picked.account.nickname} 上游容量紧张（14003），等待 ${delay}ms 后重试（第 ${capacityAttempt + 1} 次）`)
+            if (delay > 0) await sleepAbortable(delay, signal)
+          }
+        }
         const outcome = await relay(response, res, wantsStream, step.model, {
           startedAt,
           ...(step.provider === 'raccoon' ? {
@@ -308,7 +331,20 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             restrictedStop = true
             break
           }
-          // 031：非商汤渠道（buddy 的 11140）只记账号受限，本次不换号、也不暂停渠道。
+          // 034：非暂停型渠道的受限（buddy 11140）第 1 个号再试 1 个号；第 2 个号同样受限 → 暂停渠道。
+          const verdict = await observeSuspect(ctx, suspectCounts, {
+            channelId: restrictedChannel,
+            error,
+            account: picked.account.nickname,
+          })
+          if (verdict.action === 'retry') continue
+          break
+        }
+
+        // 034：14003 容量紧张原地重试用尽 → 不换号，直接试下一个组合成员。
+        if (error?.kind === 'capacity') {
+          capacityExhausted = true
+          log(`[combo] ${name} 账号 ${picked.account.nickname} 上游容量紧张（14003），原地重试用尽，试下一个成员`)
           break
         }
 
@@ -340,6 +376,14 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
 
         // 不可重试的错误（模板拦截等）换号也没意义，放弃整个渠道
         if (error?.retryable === false) break
+        // 034：疑似渠道级错误（403 / 5xx / 网络层）——最多再试 1 个号，第 2 个号同类 → 暂停渠道。
+        const verdict = await observeSuspect(ctx, suspectCounts, {
+          channelId: step.provider,
+          error,
+          account: picked.account.nickname,
+        })
+        if (verdict.action === 'retry') continue
+        break
         // 否则继续试本渠道的下一个号
       }
     }
@@ -374,6 +418,22 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       errorMessage: '组合内账号全部在并发上限上，排队等待超时',
     })
     capacityLimited(res, settings, name)
+    return
+  }
+
+  // 034：全部成员失败且最后是 14003 容量紧张 → 429 upstream_capacity + Retry-After: 10。
+  if (lastError?.kind === 'capacity' && capacityExhausted) {
+    track({
+      ok: false,
+      status: 429,
+      errorKind: 'rate_limited',
+      model,
+      provider: lastProvider ?? undefined,
+      account: lastAccount ?? undefined,
+      errorCode: 'upstream_capacity',
+      errorMessage: `模型 ${name} 上游容量紧张（14003），请 10 秒后重试`,
+    })
+    capacityTight(res, name)
     return
   }
 

@@ -116,6 +116,24 @@ export function unavailable(res, model, summary) {
   }))
 }
 
+/** 034：上游容量紧张（14003）原地重试用尽 → 429 + Retry-After: 10。 */
+export function capacityTight(res, model) {
+  if (!res.headersSent) {
+    res.writeHead(429, {
+      'content-type': 'application/json; charset=utf-8',
+      'retry-after': '10',
+      ...corsHeaders(),
+    })
+  }
+  res.end(JSON.stringify({
+    error: {
+      message: `模型 ${model} 上游容量紧张（14003），请 10 秒后重试`,
+      type: 'rate_limit_error',
+      code: 'upstream_capacity',
+    },
+  }))
+}
+
 /** 019：排队重试用尽仍在上游排队，回 429 + Retry-After。 */
 export function queuedExhausted(res, model, lastError) {
   const retryAfterSec = Math.max(1, Math.ceil((Number(lastError?.retryAfterMs) || QUEUE_DEFAULT_RETRY_AFTER_MS) / 1000))

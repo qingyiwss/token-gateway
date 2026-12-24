@@ -230,6 +230,17 @@ export function classifyError(status, bodyText, requestModel) {
     error.quota = true
     return error
   }
+  // 034：14003 = 渠道容量紧张（不是账号级限流）。用户实测「稍等再发能挤进去」，
+  // 所以不锁号、不换号：交给上层原地等待重试，用尽回 429 + Retry-After: 10。
+  if (code === 14003) {
+    return new UpstreamError(msg || 'upstream capacity tight', {
+      status,
+      code,
+      kind: 'capacity',
+      retryable: true,
+      resetAtMs: null,
+    })
+  }
   if (status === 429 || code === 6004) {
     let resetAtMs = null
     const raw = Number(body?.resetAt ?? body?.extra?.resetAt ?? 0)

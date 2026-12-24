@@ -46,8 +46,13 @@ test('032：reportLimited 写进账号 lastError 的时刻按北京时间显示'
     await pool.reportLimited('buddy-time-1', 'm', null, 402, true)
     const quotaAccount = (await store.read()).accounts[0]
     assert.ok(quotaAccount.lastError.includes('恢复'))
-    // 额度耗尽恢复到次日北京 0 点：北京时间显示 2026/12/24 00:00:00（若按 UTC 会显示 12/23 16:00:00）
-    assert.ok(quotaAccount.lastError.includes('2026/12/24 00:00:00'), '额度 lastError 应为北京时间次日 0 点：' + quotaAccount.lastError)
+    // 额度耗尽恢复到次日北京 0 点：按当前时刻算（写死日期会在跨天后失效）。
+    // 北京时间显示 <明天> 00:00:00（若按 UTC 会显示今天 16:00:00）
+    const now = Date.now()
+    const beijingNow = new Date(now + 8 * 3600_000)
+    const nextDay = new Date(Date.UTC(beijingNow.getUTCFullYear(), beijingNow.getUTCMonth(), beijingNow.getUTCDate() + 1))
+    const expected = `${nextDay.getUTCFullYear()}/${String(nextDay.getUTCMonth() + 1).padStart(2, '0')}/${String(nextDay.getUTCDate()).padStart(2, '0')} 00:00:00`
+    assert.ok(quotaAccount.lastError.includes(expected), '额度 lastError 应为北京时间次日 0 点（' + expected + '）：' + quotaAccount.lastError)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
