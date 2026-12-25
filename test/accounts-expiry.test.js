@@ -105,3 +105,29 @@ test('账号页：没有 packages 或查不到余额时 balance.nextExpireAt 为
     await ctx2.close()
   }
 })
+
+/** 把毫秒格式化成上游 CycleEndTime 那种北京墙上时间字符串。 */
+function beijingWallClock(ms) {
+  const d = new Date(ms + 8 * 3600_000)
+  const p = n => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`
+}
+
+test('035 账号页：体验版 dedEnd 2035 + cycleEnd 近期 → nextExpireAt 取 cycleEnd', async () => {
+  const now = Date.now()
+  // 周期结束 = 3 天后整秒（动态算，避免写死日期跨天后失效）
+  const cycleEndMs = Math.floor((now + 3 * 86400_000) / 1000) * 1000
+  const ctx = await setup({
+    total: 2611.41, expiring: 411.41, permanent: 2200, activePackageCount: 2, fetchedAt: now,
+    packages: [
+      { remaining: 411.41, active: true, deductionEndTime: Date.parse('2035-02-09T12:16:13+08:00'), cycleEndTime: beijingWallClock(cycleEndMs) },
+      { remaining: 2200, active: true, deductionEndTime: now + 20 * 86400_000 },
+    ],
+  })
+  try {
+    const body = await (await fetch(`${ctx.base}/admin/api/accounts`, admin)).json()
+    assert.equal(body.accounts[0].balance.nextExpireAt, cycleEndMs, '周期包按 cycleEndTime 算到期，早于裂变包')
+  } finally {
+    await ctx.close()
+  }
+})

@@ -3,12 +3,13 @@ import {
 } from '../usage.js'
 import { settleWithin, RACCOON_BILLS_BUDGET_MS, PENDING } from '../spend.js'
 import { json } from '../shared/http.js'
+import { creditPackageExpireAt } from '../upstream.js'
 
 /**
- * buddy：余额缓存里有效且还有剩余的包中最早的扣减截止时刻（毫秒）。
+ * buddy：余额缓存里有效且还有剩余的包中最先到期的时刻（毫秒）。
  *
  * 口径与选号 pool.js 的 #expireKey 一致：只认 active 且 remaining>0 的包，
- * 取 deductionEndTime（不是名义 ExpiredTime）。没有 / 认不出 → null。
+ * 取 min(deductionEndTime, cycleEndTime)（035；不是名义 ExpiredTime）。没有 / 认不出 → null。
  */
 function nextPackageExpireAt(balance, now = Date.now()) {
   const packages = balance?.packages
@@ -17,7 +18,7 @@ function nextPackageExpireAt(balance, now = Date.now()) {
   for (const pkg of packages) {
     if (pkg?.active === false) continue
     if (!(Number(pkg?.remaining ?? 0) > 0)) continue
-    const at = Number(pkg?.deductionEndTime)
+    const at = creditPackageExpireAt(pkg)
     if (!(Number.isFinite(at) && at > now)) continue
     if (earliest === null || at < earliest) earliest = at
   }

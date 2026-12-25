@@ -609,6 +609,59 @@ function readString3(source, key) {
   return typeof value === 'string' ? value : ''
 }
 
+/**
+ * 035：把上游的「到期时刻」字段解析成毫秒。
+ *
+ * 上游会用三种形态：毫秒数、秒级数、无时区的北京墙上时间字符串
+ * （`YYYY-MM-DD HH:mm:ss` 或 `YYYY/MM/DD HH:mm:ss`）。裸字符串必须按
+ * +08 解析——容器本地时区是 UTC，直接 `Date.parse` 会偏 8 小时。
+ * 带 `Z` / `±hh:mm` 的按原样解析。解析不出返回 null。
+ */
+function numericInstant(value) {
+  if (!Number.isFinite(value) || value <= 0) return null
+  return value > 1e12 ? value : value * 1000
+}
+
+function parseExpireInstant(value) {
+  if (typeof value === 'number') return numericInstant(value)
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text === '') return null
+  // 数字字符串（旧 admin 用 Number() 能读，不能回归成 null）
+  if (/^\d{9,14}$/.test(text)) return numericInstant(Number(text))
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+  if (hasZone) {
+    const parsed = Date.parse(text)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  }
+  // 裸北京墙上时间：补零 / 非补零（'2026/1/5 23:59:59'）、纯日期（'2026-12-31'）、
+  // [T] 分隔、可带小数秒。直接 Date.parse 对非补零和纯日期在 +08 后缀下是 NaN，
+  // 所以先拆字段归一成 ISO 再解析（评审 B2）。
+  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/.exec(text)
+  if (!m) return null
+  const [, y, mo, d, h = '0', mi = '0', s = '0'] = m
+  if (Number(mo) < 1 || Number(mo) > 12 || Number(d) < 1 || Number(d) > 31) return null
+  if (Number(h) > 23 || Number(mi) > 59 || Number(s) > 59) return null
+  const pad = n => String(n).padStart(2, '0')
+  const parsed = Date.parse(`${y}-${pad(mo)}-${pad(d)}T${pad(h)}:${pad(mi)}:${pad(s)}+08:00`)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+/**
+ * 035：一个余额包的「最早到期时刻」（毫秒 / null）。
+ *
+ * 取 `min(DeductionEndTime, CycleEndTime)`：裂变包两者同刻；体验版这类
+ * 周期包 `DeductionEndTime` 在 2035 年，但每个月的余额在 `CycleEndTime`
+ * 就作废/重置（上游扣减按最早到期优先，周期额度也算）。
+ */
+export function creditPackageExpireAt(pkg) {
+  const candidates = [
+    parseExpireInstant(pkg?.deductionEndTime),
+    parseExpireInstant(pkg?.cycleEndTime),
+  ].filter(at => at !== null)
+  return candidates.length > 0 ? Math.min(...candidates) : null
+}
+
 /** 解析一个积分包。字段名与语义完全照搬插件（那边实测过）。 */
 function parseCreditPackage(entry) {
   const name = readString3(entry, 'PackageName')
@@ -624,6 +677,8 @@ function parseCreditPackage(entry) {
     && !(Number.isFinite(expiredAt) && Date.now() >= expiredAt)
     && !(deductionEndTime > 0 && Date.now() >= deductionEndTime)
 
+  const expireAt = creditPackageExpireAt({ deductionEndTime, cycleEndTime: readString3(entry, 'CycleEndTime') })
+
   return {
     name,
     unit: readString3(entry, 'CapacityUnit') || readString3(entry, 'OriginUnit'),
@@ -635,6 +690,7 @@ function parseCreditPackage(entry) {
     cycleEndTime: readString3(entry, 'CycleEndTime'),
     expiredTime,
     ...(deductionEndTime > 0 ? { deductionEndTime } : {}),
+    ...(expireAt !== null ? { expireAt } : {}),
   }
 }
 
@@ -696,17 +752,23 @@ export async function fetchCreditBalance(credential, { timeoutMs = 30_000 } = {}
   let permanent = 0
   let expiredTotal = 0
 
+  // 035（评审 B1）：expireAt 已过的包余额已作废——不能再算 total/expiring。
+  // 周期包（体验版）active 仍是 true（DeductionEndTime 在 2035），只有 expireAt 说它过期了；
+  // 三处消费点（这里 / pool #expireKey / admin nextPackageExpireAt）统一按「已过期」处理。
+  const expiredByExpireAt = pkg =>
+    typeof pkg.expireAt === 'number' && Number.isFinite(pkg.expireAt) && pkg.expireAt > 0 && pkg.expireAt <= now
+
   for (const pkg of packages) {
     const remaining = pkg.remaining > 0 ? pkg.remaining : 0
-    if (!pkg.active) {
+    if (!pkg.active || expiredByExpireAt(pkg)) {
       expiredTotal += remaining
       continue
     }
     total += remaining
-    // ⚠️ 用 deductionEndTime 判「即将过期」，不是 ExpiredTime。
-    // deductionEndTime 是「扣减截止」，比名义过期更早，才是真正该抢着用的时刻。
-    const known = typeof pkg.deductionEndTime === 'number' && Number.isFinite(pkg.deductionEndTime) && pkg.deductionEndTime > 0
-    if (known && pkg.deductionEndTime - now < EXPIRING_WINDOW_MS) expiring += remaining
+    // ⚠️ 用 expireAt（min(deductionEndTime, cycleEndTime)）判「即将过期」，不是 ExpiredTime。
+    // 两者都是比名义过期更早的「真正该抢着用」的时刻；周期包的余额在 cycleEndTime 作废。
+    if (typeof pkg.expireAt === 'number' && Number.isFinite(pkg.expireAt) && pkg.expireAt > 0
+      && pkg.expireAt - now < EXPIRING_WINDOW_MS) expiring += remaining
     else permanent += remaining
   }
 
@@ -716,7 +778,7 @@ export async function fetchCreditBalance(credential, { timeoutMs = 30_000 } = {}
     permanent: round2(permanent),
     expiredTotal: round2(expiredTotal),
     packageCount: packages.length,
-    activePackageCount: packages.filter(pkg => pkg.active && pkg.remaining > 0).length,
+    activePackageCount: packages.filter(pkg => pkg.active && pkg.remaining > 0 && !expiredByExpireAt(pkg)).length,
     packages,
     fetchedAt: now,
   }

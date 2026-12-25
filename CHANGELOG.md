@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- buddy 到期口径计入周期包（035）：余额包「最早到期时刻」改为 `min(DeductionEndTime, CycleEndTime)`——体验版这类周期包的 `DeductionEndTime` 在 2035 年，但每月 500 的周期余额在 `CycleEndTime`（如 2026-12-31 23:59:59）就作废，上游按最早到期优先扣减。`src/upstream.js` 新增导出 `creditPackageExpireAt(pkg)`（裸 `YYYY-MM-DD HH:mm:ss` 按 +08 解析），`parseCreditPackage` 带 `expireAt`，`fetchCreditBalance` 的 expiring/permanent 分桶、选号 `pool.#expireKey`、管理台 `nextPackageExpireAt` 三处同口径；线上 2780 号的「最早到期」从 2027/1/1 10:19:53 改为 2026/12/31 23:59:59，expiring 从 900 变为 1311.41 · Buddy expiry now accounts for cycle packages (035): a package's earliest expiry is min(DeductionEndTime, CycleEndTime) — experience-tier packages have DeductionEndTime in 2035 but their monthly 500 cycle balance expires at CycleEndTime (e.g. 2026-12-31 23:59:59), and upstream drains earliest-expiring points first. New exported creditPackageExpireAt(pkg) in src/upstream.js (bare YYYY-MM-DD HH:mm:ss parsed as +08), parseCreditPackage carries expireAt, and fetchCreditBalance bucketing, pool.#expireKey selection and admin nextPackageExpireAt all share it; for production account 2780 the earliest expiry moves from 2027-01-01 10:19:53 to 2026-12-31 23:59:59 and expiring from 900 to 1311.41. Also, once a package's expiry has passed its balance counts as expired again (expiredTotal, not total/expiring/permanent) and is skipped by selection ordering, so a month-end cycle rollover cannot leave a stale past timestamp as the top sort key; and bare non-padded dates, date-only and numeric-string expiry values still parse (they did before 035)
+
 ## [1.16.5] - 2026-12-24
 
 ### Added / 新增

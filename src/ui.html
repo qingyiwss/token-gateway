@@ -673,7 +673,7 @@
                 <tr>
                   <td style="padding:4px 8px 4px 0">2</td>
                   <td style="padding:4px 8px"><b>积分包最快到期</b><br>
-                    <span class="muted" style="font-size:11.5px">商汤看台账批次，buddy 看余额包（<code>deductionEndTime</code>），取不到排最后</span>
+                    <span class="muted" style="font-size:11.5px">商汤看台账批次，buddy 看余额包（<code>min(deductionEndTime, cycleEndTime)</code>——周期包按周期结束算），取不到排最后</span>
                   </td>
                   <td style="padding:4px 8px">积分是包到期的，不用就作废——先烧最快作废的那个号</td>
                 </tr>

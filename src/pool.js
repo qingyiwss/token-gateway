@@ -11,7 +11,7 @@
  * 这条来自上游实际行为——限流响应里带的是具体模型的重置时刻。
  */
 
-import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError, fetchCreditBalance } from './upstream.js'
+import { refreshCredential, expiresAtMs, isRefreshable, UpstreamError, fetchCreditBalance, creditPackageExpireAt } from './upstream.js'
 import { getProvider, hasProvider } from './providers/registry.js'
 import { beijingDayKey } from './claim/raccoon.js'
 import { capabilitiesOf, slotChannelIds } from './settings/channel-capabilities.js'
@@ -105,21 +105,6 @@ const BALANCE_ERROR_TTL_MS = 5 * 1000
 function providerOf(account) {
   const id = String(account?.provider ?? 'buddy')
   return hasProvider(id) ? getProvider(id) : null
-}
-
-/**
- * 031：余额包到期时刻（毫秒）。
- * 上游字段可能是毫秒数、秒数或 ISO 字符串；认不出返回 null（调用方按「未知」排后）。
- */
-function expireAtOf(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value > 1e12 ? value : value * 1000
-  }
-  if (typeof value === 'string' && value !== '') {
-    const at = Date.parse(value)
-    return Number.isFinite(at) ? at : null
-  }
-  return null
 }
 
 /** 031：按渠道分组（保持入参顺序）。 */
@@ -727,7 +712,7 @@ export class Pool {
    * 031：该号的「积分包最先到期时刻」（越小越先烧）。
    *
    * raccoon 用 030 的每日发放台账（7 天作废）；buddy 用余额缓存里的 packages
-   * （`deductionEndTime`，不是 ExpiredTime）。取不到一律 Infinity——排后，但不判不可用。
+   * （035：`min(deductionEndTime, cycleEndTime)`，不是 ExpiredTime）。取不到一律 Infinity——排后，但不判不可用。
    */
   #expireKey(settings, accountId, now) {
     if (settings.counter === 'billDelta') {
@@ -740,8 +725,9 @@ export class Pool {
     for (const item of packages) {
       if (item?.active === false) continue
       if (!(Number(item?.remaining ?? 0) > 0)) continue
-      const at = expireAtOf(item?.deductionEndTime)
-      if (at !== null && at < earliest) earliest = at
+      const at = creditPackageExpireAt(item)
+      // 035（评审 B1）：expireAt 已过的包余额作废，不能当排序键（否则永远是过去时刻、永久首选）。
+      if (at !== null && at > now && at < earliest) earliest = at
     }
     return earliest
   }

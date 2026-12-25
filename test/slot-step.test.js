@@ -407,3 +407,53 @@ test('033：选号按余额 breakdown.daily 扣减台账——已扣完的最早
     await pool.flushSlots?.()
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+/** 035：带周期结束时间的余额包（体验版：deductionEndTime 很晚，cycleEndTime 按 +08 墙上时间）。 */
+function cycleBalanceWith(cycleEndTime, points = 411.41) {
+  return {
+    total: points,
+    expiring: 0,
+    permanent: points,
+    expiredTotal: 0,
+    packageCount: 1,
+    activePackageCount: 1,
+    packages: [{ remaining: points, active: true, deductionEndTime: Date.now() + 8 * 365 * 86400_000, cycleEndTime }],
+  }
+}
+
+test('035：A 的到期来自体验版 cycleEnd（更早）< B 的裂变包 → 选 A', async () => {
+  // A 的周期结束 3 天后（北京墙上时间字符串），B 的裂变包 9 天后 → A 的到期键更小
+  const cycleEndMs = Math.floor((Date.now() + 3 * 86400_000) / 1000) * 1000
+  const d = new Date(cycleEndMs + 8 * 3600_000)
+  const p = n => String(n).padStart(2, '0')
+  const cycleEnd = `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`
+  const { pool, id, cleanup } = await makePool({
+    accounts: [{ nickname: 'A', provider: 'buddy' }, { nickname: 'B', provider: 'buddy' }],
+    balanceOf: account => account.nickname === 'A'
+      ? cycleBalanceWith(cycleEnd)
+      : balanceWith(Date.now() + 9 * 86400_000, 2500),
+  })
+  try {
+    const picked = await pool.pick('m', new Set(), 'buddy')
+    assert.equal(picked.account.id, id('A'), '体验版 cycleEnd 早于裂变包 → A 到期键更小')
+    settle(pool, picked.account.id)
+  } finally { await cleanup() }
+})
+
+test('035：A 的体验版 cycleEnd 已过（作废）< B 的裂变包未来 → 选 B（评审 B1）', async () => {
+  const cycleEndMs = Math.floor((Date.now() - 2 * 86400_000) / 1000) * 1000
+  const d = new Date(cycleEndMs + 8 * 3600_000)
+  const p = n => String(n).padStart(2, '0')
+  const pastCycleEnd = `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`
+  const { pool, id, cleanup } = await makePool({
+    accounts: [{ nickname: 'A', provider: 'buddy' }, { nickname: 'B', provider: 'buddy' }],
+    balanceOf: account => account.nickname === 'A'
+      ? cycleBalanceWith(pastCycleEnd)
+      : balanceWith(Date.now() + 9 * 86400_000, 2500),
+  })
+  try {
+    const picked = await pool.pick('m', new Set(), 'buddy')
+    assert.equal(picked.account.id, id('B'), '已过的 cycleEnd 不能当排序键，A 的余额已作废')
+    settle(pool, picked.account.id)
+  } finally { await cleanup() }
+})
