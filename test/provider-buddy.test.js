@@ -390,3 +390,12 @@ test('015 分类：200109 为 restricted 3h，200108 为 restricted 12h', async 
   const plain = classifyRaccoonError(429, '{}')
   assert.equal(plain.kind, 'rate_limited', '普通 429 仍走限流')
 })
+
+test('036 分类：403 + 200114 归 restricted（账号级限制），不再落 forbidden', async () => {
+  const { classifyRaccoonError } = await import('../src/providers/raccoon.js')
+  const e = classifyRaccoonError(403, JSON.stringify({ code: 200114, message: '当前请求无权访问模型服务' }))
+  assert.equal(e.kind, 'restricted')
+  assert.equal(e.code, 200114)
+  assert.equal(e.retryable, true)
+  assert.ok(String(e.rawBody).includes('200114'))
+})

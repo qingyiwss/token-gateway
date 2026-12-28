@@ -65,6 +65,29 @@ function renderUsage(data) {
     ${rows}</table>`
 }
 
+/**
+ * 036：明细结果列。失败时标签本身保持原样（点开才看详情）：
+ * - client_aborted → 中性 info 标签（客户端自己断开，不是上游失败）
+ * - 其它失败 → bad 标签，外层 <details> 展开显示错误码与描述
+ */
+function resultCell(r) {
+  // client_aborted 虽然 ok=1 记账，但展示用中性 info 标签（不是绿 OK）。
+  const aborted = r.errorKind === 'client_aborted'
+  if (r.ok && !aborted) return '<span class="tag ok">OK</span>'
+  const kind = r.errorKind || String(r.status)
+  const tag = aborted
+    ? `<span class="tag info">${escapeHtml(kind)}</span>`
+    : `<span class="tag bad">${escapeHtml(kind)}</span>`
+  const code = r.errorCode === null || r.errorCode === undefined || r.errorCode === '' ? '' : String(r.errorCode)
+  const message = r.errorMessage === null || r.errorMessage === undefined ? '' : String(r.errorMessage)
+  const hasDetail = code !== '' || message !== ''
+  if (!hasDetail) return tag
+  const lines = []
+  if (code !== '') lines.push(`<div>错误码：<span class="err-code">${escapeHtml(code)}</span></div>`)
+  if (message !== '') lines.push(`<div>描述：${escapeHtml(message)}</div>`)
+  return `<details class="err-detail"><summary>${tag}</summary><div class="err-detail-body">${lines.join('')}</div></details>`
+}
+
 function renderRecent(rows) {
   if (rows.length === 0) {
     $('usageRecent').innerHTML = '<div class="empty">暂无记录</div>'
@@ -78,7 +101,7 @@ function renderRecent(rows) {
     <td class="muted">${escapeHtml(r.account)}</td>
     <td class="mono">${escapeHtml(r.model)}</td>
     <td class="muted">${escapeHtml(r.reasoning ?? '—')}</td>
-    <td>${r.ok ? '<span class="tag ok">OK</span>' : `<span class="tag bad">${escapeHtml(r.errorKind || r.status)}</span>`}</td>
+    <td>${resultCell(r)}</td>
     <td class="muted">${r.ms}ms</td>
     <td class="muted">${r.promptTokens}+${r.completionTokens}</td>
     <td class="muted">${Number(r.credit).toFixed(2)}</td>

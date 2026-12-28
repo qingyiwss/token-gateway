@@ -46,8 +46,12 @@ const RISK_PATTERNS = [
   /risk\s+control/i,
 ]
 
-/** 账号级风控错误码：属于账号临时受限（由 pool 做账号级冷却，不直接触发渠道熔断）。 */
-export const ACCOUNT_RESTRICTED_CODES = new Set([200108, 200109])
+/**
+ * 账号级风控错误码：不交给 classifyHighRisk 的高危兜底（渠道熔断在那里是另一条路）。
+ * - 200108 / 200109（商汤风控）：账号冷却 + 首个即暂停整条渠道 30 分钟；
+ * - 200114（商汤账号级永久限制）：036 起该号停用 + 整条渠道永久熔断（见 chat.js）。
+ */
+export const ACCOUNT_RESTRICTED_CODES = new Set([200108, 200109, 200114])
 
 /**
  * 判断一个上游错误是否为高危（渠道级）。
@@ -157,11 +161,31 @@ export class ChannelStore {
     return true
   }
 
-  /** 熔断一个渠道。已有记录时保留首次触发时刻（不因重复触发而刷新）。 */
+  /**
+   * 熔断一个渠道。已有记录时保留首次触发时刻（不因重复触发而刷新）。
+   *
+   * 036：已有**永久熔断**（until=0、disabled=true）时，后来的定时熔断（until>0）不能
+   * 把它降级成定时——否则并发请求里「先 read 到旧状态、再 trip」的自动暂停会覆盖掉
+   * 200114 的永久熔断，到期自愈。此时只更新 lastSeenAt / occurrences。
+   */
   async trip(channelId, { reason, errorCode = 0, sample = '', until = null } = {}) {
     const id = String(channelId)
     return this.#mutate(draft => {
       const existing = draft.channels[id]
+      const requestedUntil = Number(until) > 0 ? Number(until) : 0
+      // 只在「已有永久熔断（until=0）+ 本次想写成定时（until>0）」时锁住 until：
+      // 重复的永久熔断仍按老语义更新 reason / errorCode，保持既有行为。
+      const permanentLocked = existing?.disabled === true
+        && Number(existing.until ?? 0) === 0
+        && requestedUntil > 0
+      if (permanentLocked) {
+        draft.channels[id] = {
+          ...existing,
+          lastSeenAt: Date.now(),
+          occurrences: Number(existing.occurrences ?? 0) + 1,
+        }
+        return draft
+      }
       draft.channels[id] = {
         disabled: true,
         reason: String(reason ?? ''),
@@ -173,7 +197,7 @@ export class ChannelStore {
         source: 'auto',
         sample: String(sample ?? '').slice(0, 500),
         occurrences: Number(existing?.occurrences ?? 0) + 1,
-        until: Number(until) > 0 ? Number(until) : 0,
+        until: requestedUntil,
       }
       return draft
     })

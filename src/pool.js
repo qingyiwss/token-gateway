@@ -1533,6 +1533,30 @@ export class Pool {
     }
   }
 
+  /**
+   * 036：账号级永久限制（200114）—— 停用该号并留下原因，管理台展开可见。
+   * 与 setEnabled(false) 的区别：不清 restricted* 字段，而是把它们写成停用原因；
+   * 恢复只能人工「启用」（setEnabled(true) 会一并清掉这些字段）。
+   */
+  async disableRestricted(accountId, { errorCode = 200114, reason = '' } = {}) {
+    const state = await this.#store.mutate(pool => {
+      const target = pool.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return undefined
+      target.enabled = false
+      target.restrictedErrorCode = Number(errorCode) || 200114
+      target.restrictedReason = String(reason ?? '')
+      target.restrictedAt = Date.now()
+      // 036：清掉此前 200109 冷却留下的 restrictedUntil/restrictedCount——
+      // 否则账号页会先显示旧的「风控受限至 …」，看不到「已停用·账号级限制（200114）」。
+      target.restrictedUntil = 0
+      target.restrictedCount = 0
+      return pool
+    })
+    if (state === undefined) return false
+    this.#log(`[pool] 账号 ${accountId} 账号级永久限制 ${errorCode}，已停用（需人工启用）：${String(reason ?? '').slice(0, 120)}`)
+    return state.accounts.some(entry => entry.id === accountId)
+  }
+
   /** 启用/停用单个账号。 */
   async setEnabled(accountId, enabled) {
     const state = await this.#store.mutate(pool => {

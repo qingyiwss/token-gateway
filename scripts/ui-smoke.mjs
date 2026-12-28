@@ -35,8 +35,16 @@ const buddyAccounts = [
 ]
 const raccoonAccounts = [
   { id: 'raccoon-a', nickname: '商汤甲', provider: 'raccoon', enabled: true, shift: 'holder', slotSpent: 120, slotStep: 300, todayCredit: 120, todayRequests: 3, balance: { total: 900, expiring: 900, permanent: 0, activePackageCount: 1 }, ledger: { nextExpireAt: now + 86400000, expiringPoints: 900, lots: 2 } },
+  // 036：200114 账号级永久限制 → 已停用 + 可展开看错误码与描述
+  { id: 'raccoon-b', nickname: '商汤乙', provider: 'raccoon', enabled: false, restrictedUntil: 0, restrictedErrorCode: 200114, restrictedReason: '当前请求无权访问模型服务', restrictedAt: now - 60000, balance: null },
 ]
 let accountSet = buddyAccounts
+// 036：明细行的错误码/描述要能展开看到；client_aborted 用中性 info 标签。
+const usageRows = [
+  { ts: now - 2000, tenantId: 't1', client: 'smoke', provider: 'raccoon', account: '商汤甲', model: 'sn-test', reasoning: null, ok: true, status: 200, errorKind: null, errorCode: null, errorMessage: null, ms: 120, promptTokens: 3, completionTokens: 2, credit: 0 },
+  { ts: now - 1000, tenantId: 't1', client: 'smoke', provider: 'raccoon', account: '商汤甲', model: 'sn-test', reasoning: null, ok: false, status: 429, errorKind: 'rate_limited', errorCode: 'account_restricted', errorMessage: '模型 sn-test 当前无可用账号：渠道 raccoon 的 账号被上游风控受限（错误码 200114），需到管理台手动启用账号并解除渠道熔断后恢复', ms: 12, promptTokens: 0, completionTokens: 0, credit: 0 },
+  { ts: now - 500, tenantId: 't1', client: 'smoke', provider: 'raccoon', account: '商汤甲', model: 'sn-test', reasoning: null, ok: true, status: 499, errorKind: 'client_aborted', errorCode: 'client_aborted', errorMessage: 'client aborted', ms: 30, promptTokens: 0, completionTokens: 0, credit: 0 },
+]
 const channels = [
   { id: 'buddy', displayName: 'Buddy', accountCount: 2, disabled: false, shift: { provider: 'buddy', holderId: 'buddy-a', since: now, spent: 37, step: 100 } },
   { id: 'raccoon', displayName: 'Raccoon (商汤)', accountCount: 1, disabled: false, shift: { provider: 'raccoon', holderId: 'raccoon-a', since: now, spent: 120, step: 300 } },
@@ -81,7 +89,7 @@ const server = http.createServer((req, res) => {
   if (sub === '/service/state') return json({ enabled: true })
   if (sub.startsWith('/claims/status')) return json({ results: [] })
   if (sub.startsWith('/flow/events')) return json({ rows: [], latestId: 0 })
-  if (sub.startsWith('/usage')) return json({ summary: { requests: 0, ok: 0, credit: 0 }, groups: [], latency: { count: 0, p50: 0, p95: 0, p99: 0 }, rows: [] })
+  if (sub.startsWith('/usage')) return json({ summary: { requests: 0, ok: 0, credit: 0 }, groups: [], latency: { count: 0, p50: 0, p95: 0, p99: 0 }, rows: usageRows })
   return json({})
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -212,6 +220,16 @@ for (const view of viewIds) {
   check('视图可切换：' + view, shown && current.value === view, shown ? '导航高亮=' + current.value : '没有显示')
 }
 
+await evaluate("document.querySelector('#nav button[data-view=\"usage\"]').click(); 1")
+const usageDetail = await waitFor("document.querySelectorAll('#usageRecent details.err-detail').length >= 2")
+check('用量页失败行可展开看错误码与描述', usageDetail, 'details.err-detail 数量不足')
+const usageDetailText = await evaluate("Array.from(document.querySelectorAll('#usageRecent details.err-detail')).map(d => d.textContent).join('|')")
+check('展开内容含具体错误码', String(usageDetailText.value).includes('account_restricted') && String(usageDetailText.value).includes('200114'), String(usageDetailText.value).slice(0, 160))
+const usageAbortedTag = await evaluate("!!document.querySelector('#usageRecent details.err-detail .tag.info')")
+check('client_aborted 用中性 info 标签', usageAbortedTag.value === true)
+const usageOkTag = await evaluate("!!document.querySelector('#usageRecent .tag.ok')")
+check('成功行仍显示 OK 标签', usageOkTag.value === true)
+
 await evaluate("document.querySelector('#nav button[data-view=\"settings\"]').click(); 1")
 const settingsOk = await waitFor(`document.querySelectorAll('#channelSettings input[data-key]').length === ${channelItemCount}`)
 check('参数页渲染出输入框', settingsOk, '期望 ' + channelItemCount + ' 个')
@@ -241,6 +259,10 @@ await evaluate('void loadAccounts()')
 await sleep(400)
 const raccoonButtons = await evaluate("JSON.stringify({ daily: document.getElementById('btnDailyClaim').hidden, raccoon: document.getElementById('btnRaccoonClaim').hidden })")
 check('只有商汤号时反过来显示领取按钮', raccoonButtons.value === JSON.stringify({ daily: true, raccoon: false }), raccoonButtons.value)
+
+// 036：200114 停用号的状态标签可展开看错误码与描述
+const restrictedDetail = await evaluate("(() => { const d = document.querySelector('#accounts details.err-detail'); return d ? { text: d.textContent, summary: d.querySelector('summary').textContent } : null })()")
+check('账号页 200114 停用号可展开看错误码与描述', !!restrictedDetail.value && restrictedDetail.value.text.includes('200114') && restrictedDetail.value.text.includes('当前请求无权访问模型服务'), JSON.stringify(restrictedDetail.value))
 
 await evaluate("document.querySelector('#nav button[data-view=\"notify\"]').click(); 1")
 const notifyOk = await waitFor("!!document.querySelector('#view-notify #wecomUrl')")

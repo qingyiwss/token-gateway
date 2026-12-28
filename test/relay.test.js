@@ -126,3 +126,40 @@ test('relay 非流式：空闲超时抛 502 UpstreamError(kind=chunk_timeout)', 
     error => error instanceof UpstreamError && error.kind === 'chunk_timeout' && error.status === 502 && error.retryable === false,
   )
 })
+
+// ── 036：客户端主动断开（signal abort）不是上游失败 ──────────────
+
+test('036 流式：客户端读到一半 abort → clientAborted、不写 error 帧也不补 [DONE]、不抛', async () => {
+  const res = fakeRes()
+  const controller = new AbortController()
+  const pending = relay(sse(okFrames('m1', 'hello'), { delays: [0, 40, 40] }), res, true, 'm1', {
+    startedAt: Date.now(),
+    signal: controller.signal,
+  })
+  setTimeout(() => controller.abort(), 15)
+  const out = await pending
+  assert.equal(out.clientAborted, true)
+  assert.equal(out.ok, true)
+  assert.equal(out.errorKind, 'client_aborted')
+  assert.doesNotMatch(res.body(), /\[DONE\]/)
+  assert.doesNotMatch(res.body(), /"error"/)
+  assert.equal(res.writableEnded, false, '客户端已断开，不再 end 响应')
+  assert.equal(res.statusCode, 200)
+})
+
+test('036 流式：首帧前 abort → clientAborted、不写响应头、不抛', async () => {
+  const res = fakeRes()
+  const controller = new AbortController()
+  const pending = relay(sse(okFrames('m1', 'late'), { delays: [200, 0, 0] }), res, true, 'm1', {
+    startedAt: Date.now(),
+    signal: controller.signal,
+  })
+  setTimeout(() => controller.abort(), 15)
+  const out = await pending
+  assert.equal(out.clientAborted, true)
+  assert.equal(out.ok, true)
+  assert.equal(out.errorKind, 'client_aborted')
+  assert.equal(res.headersSent, false)
+  assert.equal(res.writableEnded, false)
+  assert.equal(res.body(), '')
+})

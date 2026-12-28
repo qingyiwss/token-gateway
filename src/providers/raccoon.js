@@ -621,6 +621,19 @@ export function classifyRaccoonError(status, bodyText, { modelRateLimitMs = MODE
     })
   }
 
+  // 036：200114 是账号级永久限制（实测 403「当前请求无权访问模型服务」）——
+  // 走 restricted（账号级）而不是 forbidden（渠道级 403 守卫），由上层停用该号 + 熔断渠道。
+  if (code === 200114) {
+    return new RaccoonError(message || '当前请求无权访问模型服务', {
+      status,
+      code: 200114,
+      kind: 'restricted',
+      retryable: true,
+      resetAtMs: null,
+      rawBody: raw,
+    })
+  }
+
   if (status === 401 || status === 403) {
     return new RaccoonError(message || `HTTP ${status}`, {
       status, code,

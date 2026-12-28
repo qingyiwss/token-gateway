@@ -257,8 +257,28 @@ function accountRow(account) {
   const restricted = restrictedUntil > Date.now()
   if (restricted) {
     const untilText = new Date(restrictedUntil).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
-    const why = account.restrictedReason ? ` title="${escapeHtml(String(account.restrictedReason).slice(0, 200))}"` : ''
-    tags.push(`<span class="tag bad"${why}>风控受限至 ${escapeHtml(untilText)}${account.restrictedErrorCode ? `（${escapeHtml(account.restrictedErrorCode)}）` : ''}</span>`)
+    const codeText = account.restrictedErrorCode ? String(account.restrictedErrorCode) : ''
+    const reasonText = account.restrictedReason ? String(account.restrictedReason).slice(0, 300) : ''
+    const tag = `<span class="tag bad">风控受限至 ${escapeHtml(untilText)}${codeText ? `（${escapeHtml(codeText)}）` : ''}</span>`
+    // 036（R-a）：普通受限（200108/200109）也改成可展开，点开看错误码与上游原话（原先只有 title hover）。
+    if (codeText === '' && reasonText === '') {
+      tags.push(tag)
+    } else {
+      const body = (codeText ? `<div>错误码：<span class="err-code">${escapeHtml(codeText)}</span></div>` : '')
+        + (reasonText ? `<div>描述：${escapeHtml(reasonText)}</div>` : '')
+      tags.push(`<details class="err-detail"><summary>${tag}</summary><div class="err-detail-body">${body}</div></details>`)
+    }
+  }
+  // 036：200114（账号级永久限制）已把该号停用，没有 restrictedUntil；
+  // 改成可展开标签：点开看错误码与上游原话（AI 自报 2 的恢复方式=管理台手动启用）。
+  if (!restricted && account.restrictedErrorCode
+      && (Number(account.restrictedErrorCode) === 200114 || (!account.enabled && account.restrictedReason))) {
+    const codeText = escapeHtml(String(account.restrictedErrorCode))
+    const reasonText = account.restrictedReason ? String(account.restrictedReason).slice(0, 300) : ''
+    const label = !account.enabled ? '已停用·账号级限制' : '账号级限制'
+    const body = `<div>错误码：<span class="err-code">${codeText}</span></div>`
+      + (reasonText ? `<div>描述：${escapeHtml(reasonText)}</div>` : '')
+    tags.push(`<details class="err-detail"><summary><span class="tag bad">${label}（${codeText}）</span></summary><div class="err-detail-body">${body}</div></details>`)
   }
 
   // 031：粘性槽位——当前被选中的号标出来，并显示本步进度。

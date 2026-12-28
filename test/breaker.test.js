@@ -184,3 +184,21 @@ test('015 熔断：until 到期的自动暂停会自动失效，永久熔断仍�
   const permanent = (await store.list(now + 999999_999))[0]
   assert.equal(permanent.until, 0, '缺省 until 保持永久熔断兼容')
 })
+
+test('036 F2：永久熔断（until=0）不会被后来的定时熔断（until>0）降级', async () => {
+  const dir = tempDir()
+  const store = new ChannelStore(dir)
+
+  await store.trip('raccoon', { reason: '账号级永久限制 200114', errorCode: 200114 })
+  const before = (await store.list())[0]
+  assert.equal(before.until, 0, '永久熔断 until=0')
+
+  // 模拟并发请求：先 read 到旧的「未熔断」，再 trip(until=now+30min)
+  await store.trip('raccoon', { reason: '风控受限自动暂停', errorCode: 200109, until: Date.now() + 30 * 60_000 })
+  const after = (await store.list())[0]
+  assert.equal(after.until, 0, '永久熔断不能被定时熔断覆写成定时')
+  assert.equal(after.errorCode, 200114, '保留永久熔断的错误码')
+  assert.equal(after.reason, '账号级永久限制 200114', '保留永久熔断的原因')
+  assert.equal(after.occurrences, before.occurrences + 1, '重复触发仍累加次数')
+  assert.equal(after.triggeredAt, before.triggeredAt, '首次触发时刻不变')
+})

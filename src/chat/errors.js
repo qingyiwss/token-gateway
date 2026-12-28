@@ -67,10 +67,15 @@ export function unavailableMessage(model, summary) {
   }[reason] ?? '暂无可用账号'
   const scopeText = summary?.provider ? `渠道 ${summary.provider} 的 ` : ''
   const countText = Number(summary?.count) > 0 ? `${summary.count} 个账号` : ''
+  // 036：200114 账号级永久限制 → 该号已停用、渠道永久熔断，人工到管理台启用账号并解除熔断后才恢复。
+  // 036：无 resetAt 的熔断/受限（channel_tripped 永久熔断或 account_restricted）都要人工到管理台处理，
+  // 不能写「恢复时间未知，请稍后重试」——那会让人以为等一会儿就好了。
+  const needsManual = resetAt === null && (reason === 'channel_tripped' || reason === 'account_restricted')
   const whenText = resetAt === null
-    ? '恢复时间未知，请稍后重试或到管理台检查'
+    ? (needsManual ? '需到管理台手动启用账号并解除渠道熔断后恢复' : '恢复时间未知，请稍后重试或到管理台检查')
     : `最早 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 恢复`
-  return `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}，${whenText}`
+  const codeText = summary?.errorCode ? `（错误码 ${summary.errorCode}）` : ''
+  return `模型 ${model} 当前无可用账号：${scopeText}${countText}${reasonText}${codeText}，${whenText}`
 }
 
 /** 统一 429 响应：一定带 reset_at，让调用方能决定何时重试。 */

@@ -18,7 +18,7 @@ import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
 import { checkModelAllowed } from '../tenant.js'
 import { capabilitiesOf } from '../settings/channel-capabilities.js'
 import { notifyWebhook } from '../breaker.js'
-import { openAiError, sleepAbortable } from '../shared/http.js'
+import { isClientAbort, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 import {
@@ -130,6 +130,15 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = chatCtx
   const { pool, comboStore, channelStore, config, log, models, store } = ctx
   const name = comboNameOf(model)
+  // 036：客户端主动断开（任何阶段）统一记 client_aborted：ok=1、status=499，不算上游失败。
+  const trackClientAborted = (fields = {}) => track({
+    ...fields,
+    ok: true,
+    status: 499,
+    errorKind: 'client_aborted',
+    errorCode: 'client_aborted',
+    errorMessage: String(fields.errorMessage ?? '客户端已断开').slice(0, 300),
+  })
   if (comboStore === null) {
     track({ ok: false, status: 500, errorKind: 'combo_unavailable', model })
     openAiError(res, 500, 'combo_unavailable', '组合路由未启用')
@@ -182,7 +191,10 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
 
   for (const step of plan) {
     if (restrictedStop) break
-    if (signal?.aborted) break
+    if (signal?.aborted) {
+      trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+      return
+    }
 
     // 该渠道是否已注册
     if (!hasProvider(step.provider)) {
@@ -208,9 +220,15 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     let comboQueuedExhausted = false
 
     for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
-      if (signal?.aborted) break
+      if (signal?.aborted) {
+        trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+        return
+      }
       if (comboWaitBeforeNext > 0) {
-        if (signal?.aborted) break
+        if (signal?.aborted) {
+          trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+          return
+        }
         await sleepAbortable(comboWaitBeforeNext, signal)
         comboWaitBeforeNext = 0
       }
@@ -218,6 +236,11 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       const pickOpts = { signal }
       const picked = await pool.pick(step.model, tried, step.provider, pickOpts)
       if (picked === null) {
+        // 036：等号期间客户端断开 → client_aborted，不是 502。
+        if (isClientAbort(signal, null)) {
+          trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+          return
+        }
         if (pickOpts.capacityTimedOut === true) {
           // 018：所有可用账号都满载，等待槽位超时 → 429 + Retry-After。
           capacityTimedOut = true
@@ -274,6 +297,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         }
         const outcome = await relay(response, res, wantsStream, step.model, {
           startedAt,
+          // 036：客户端断开时 relay 记 client_aborted，不再写 502 upstream_error。
+          signal,
           ...(step.provider === 'raccoon' ? {
             firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
             chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
@@ -284,9 +309,11 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
         pool.noteSpend(picked.account.id, outcome.credit ?? 0)
         log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
+        // 036：客户端主动断开记 client_aborted（ok=1、status 499），不算上游失败。
+        const clientAborted = outcome.clientAborted === true
         track({
           ok: outcome.ok === true,
-          status: 200,
+          status: clientAborted ? 499 : 200,
           account: picked.account.nickname,
           provider: step.provider,          // 记真实渠道
           model: step.model,                // 记真实模型，不是 combo 名
@@ -294,9 +321,9 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
           completionTokens: outcome.completionTokens ?? 0,
           cacheHitTokens: outcome.cacheHitTokens ?? 0,
           credit: outcome.credit ?? 0,
-          errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
-          errorCode: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
-          errorMessage: outcome.ok === true ? null : (outcome.errorMessage ?? null),
+          errorKind: clientAborted ? 'client_aborted' : (outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted')),
+          errorCode: clientAborted ? 'client_aborted' : (outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted')),
+          errorMessage: clientAborted ? (outcome.errorMessage ?? null) : (outcome.ok === true ? null : (outcome.errorMessage ?? null)),
           quotaModel: outcome.quotaModel ?? null,
           quotaPercent: outcome.quotaPercent ?? null,
           quotaResetAt: outcome.quotaResetAt ?? null,
@@ -307,6 +334,17 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         return
       } catch (error) {
         pool.release(picked.account.id)
+        // 036：客户端在上游返回响应头之前断开（provider.chat 的 fetch 被 abort，抛裸 AbortError）
+        // → client_aborted，不进 restricted / observeSuspect / classifyHighRisk。
+        if (isClientAbort(signal, error)) {
+          trackClientAborted({
+            provider: step.provider,
+            model: step.model,
+            account: picked.account.nickname,
+            errorMessage: error?.message ?? '客户端已断开',
+          })
+          return
+        }
         lastError = error
         attempted.push(`${step.provider}/${step.model}@${picked.account.nickname}(${error?.kind ?? 'error'})`)
         log(`[combo] ${name} ${step.provider}/${step.model} 账号 ${picked.account.nickname} 失败：${error?.kind ?? 'error'} ${String(error?.message ?? '').slice(0, 80)}`)
@@ -315,6 +353,45 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         // 陆续受限，才自动暂停该渠道 1 小时（到期自动恢复）。
         if (error?.kind === 'restricted') {
           const restrictedChannel = String(picked.account.provider ?? 'buddy')
+          // 036：200114 = 账号级永久限制 → 停用该号 + 整条渠道永久熔断（until=0），本次请求不再尝试
+          // 任何成员/账号；恢复需管理台手动「启用」该号并「解除熔断」。
+          if (Number(error?.code) === 200114) {
+            await pool.disableRestricted(picked.account.id, { errorCode: 200114, reason: error?.message ?? '' }).catch(() => null)
+            if (channelStore !== null) {
+              await channelStore.trip(restrictedChannel, {
+                reason: '账号级永久限制（200114：当前请求无权访问模型服务），该号已停用',
+                errorCode: 200114,
+                sample: String(error?.rawBody ?? error?.message ?? '').slice(0, 500),
+              }).catch(tripError => {
+                log(`[breaker] 写熔断状态失败：${tripError?.message ?? tripError}`)
+              })
+              await pool.refreshTripped().catch(() => null)
+              log(`[breaker] 渠道 ${restrictedChannel} 已永久熔断（200114，账号 ${picked.account.nickname} 已停用）`)
+              const settingsForNotify = await config.load().catch(() => ({}))
+              void notifyWebhook(settingsForNotify.wecomWebhookUrl, {
+                title: `渠道熔断：${restrictedChannel}`,
+                lines: [
+                  '**原因**：账号级永久限制（200114：当前请求无权访问模型服务）',
+                  '**错误码**：200114',
+                  `**影响**：账号 ${picked.account.nickname} 已停用，渠道 ${restrictedChannel} 全部账号停止使用`,
+                  '**处理**：确认上游状态后到管理台手动启用账号并解除熔断',
+                ],
+              })
+            }
+            const permanent = { reason: 'account_restricted', resetAt: null, count: 0, provider: restrictedChannel, errorCode: 200114 }
+            track({
+              ok: false,
+              status: 429,
+              errorKind: 'rate_limited',
+              model,
+              provider: restrictedChannel,
+              account: picked.account.nickname,
+              errorCode: 'account_restricted',
+              errorMessage: unavailableMessage(name, permanent),
+            })
+            unavailable(res, name, permanent)
+            return
+          }
           await pool.reportRestricted(picked.account.id, {
             errorCode: Number(error?.code ?? 200109),
             reason: error?.message ?? '',
@@ -403,7 +480,10 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     }
 
     if (restrictedStop) break
-    if (signal?.aborted) break
+    if (signal?.aborted) {
+      trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+      return
+    }
   }
 
   if (capacityTimedOut) {

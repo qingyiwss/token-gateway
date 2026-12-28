@@ -54,6 +54,20 @@ export function abortSignalOf(req, res) {
   return controller.signal
 }
 
+/**
+ * 036：这个错误是不是「客户端主动断开」造成的，而不是上游失败。
+ * 上游自己的错误都带 kind（restricted / rate_limited / transport …），只有
+ * abort 出来的裸 DOMException（name='AbortError'，code=20）没有 kind。
+ */
+export function isClientAbort(signal, error) {
+  if (error !== null && error !== undefined && error.kind !== undefined && error.kind !== 'client_aborted') return false
+  return signal?.aborted === true
+    || error?.name === 'AbortError'
+    || error?.cause?.name === 'AbortError'
+    || error?.code === 'client_aborted'
+    || error?.code === 'ABORT_ERR'
+}
+
 export function bearerOf(req) {
   const header = String(req.headers.authorization ?? '')
   if (header.startsWith('Bearer ')) return header.slice(7).trim()

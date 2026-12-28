@@ -4,7 +4,7 @@ import { isComboModel } from '../combo.js'
 import { getProvider, hasProvider } from '../providers/registry.js'
 import { classifyHighRisk, notifyWebhook } from '../breaker.js'
 import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
-import { abortSignalOf, json, openAiError, sleepAbortable } from '../shared/http.js'
+import { abortSignalOf, isClientAbort, json, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import {
   capacityLimited,
@@ -79,6 +79,17 @@ export async function handleChat(ctx, req, res, body, tenant) {
       log(`[usage] 记录失败：${error?.message ?? error}`)
     }
   }
+
+  // 036：客户端主动断开（任何阶段）统一记 client_aborted：ok=1、status=499，
+  // 不算上游失败、不动账号状态、不写 502 upstream_error。
+  const trackClientAborted = (fields = {}) => track({
+    ...fields,
+    ok: true,
+    status: 499,
+    errorKind: 'client_aborted',
+    errorCode: 'client_aborted',
+    errorMessage: String(fields.errorMessage ?? '客户端已断开').slice(0, 300),
+  })
 
   if (model === '') {
     track({ ok: false, status: 400, errorKind: 'invalid_request' })
@@ -205,7 +216,10 @@ export async function handleChat(ctx, req, res, body, tenant) {
   const capacityDelays = capacityRetryDelaysOf(settings)
   for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
     if (waitBeforeNextAttempt > 0) {
-      if (signal?.aborted) break
+      if (signal?.aborted) {
+        trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+        return
+      }
       await sleepAbortable(waitBeforeNextAttempt, signal)
       waitBeforeNextAttempt = 0
     }
@@ -222,6 +236,11 @@ export async function handleChat(ctx, req, res, body, tenant) {
       pickOpts,
     )
     if (picked === null) {
+      // 036：等号期间客户端断开（pickForModel 见 signal.aborted 直接返回 null）→ client_aborted，不是 502。
+      if (isClientAbort(signal, null)) {
+        trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+        return
+      }
       if (pickOpts.capacityTimedOut === true) capacityTimedOut = true
       break
     }
@@ -270,6 +289,8 @@ export async function handleChat(ctx, req, res, body, tenant) {
       // 既不消费也不取消，连接悬空。
       const outcome = await relay(response, res, wantsStream, model, {
         startedAt,
+        // 036：客户端断开（res close）要让 relay 知道，才能记 client_aborted 而不是 502。
+        signal,
         ...(accountProviderId === 'raccoon' ? {
           firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
           chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
@@ -281,18 +302,21 @@ export async function handleChat(ctx, req, res, body, tenant) {
       // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
       pool.noteSpend(picked.account.id, outcome.credit ?? 0)
       log(`[chat] model=${model} account=${picked.account.nickname} stream=${wantsStream}`)
+      // 036：客户端主动断开记 client_aborted：ok=1（不算失败）、status 499，
+      // 与「上游失败」区分开，避免 502 upstream_error 污染账本与排查。
+      const clientAborted = outcome.clientAborted === true
       track({
         ok: outcome.ok === true,
-        status: 200,
+        status: clientAborted ? 499 : 200,
         account: picked.account.nickname,
         provider: accountProviderId,
         promptTokens: outcome.promptTokens ?? 0,
         completionTokens: outcome.completionTokens ?? 0,
         cacheHitTokens: outcome.cacheHitTokens ?? 0,
         credit: outcome.credit ?? 0,
-        errorKind: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
-        errorCode: outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted'),
-        errorMessage: outcome.ok === true ? null : (outcome.errorMessage ?? null),
+        errorKind: clientAborted ? 'client_aborted' : (outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted')),
+        errorCode: clientAborted ? 'client_aborted' : (outcome.ok === true ? null : (outcome.errorKind ?? 'stream_interrupted')),
+        errorMessage: clientAborted ? (outcome.errorMessage ?? null) : (outcome.ok === true ? null : (outcome.errorMessage ?? null)),
         quotaModel: outcome.quotaModel ?? null,
         quotaPercent: outcome.quotaPercent ?? null,
         quotaResetAt: outcome.quotaResetAt ?? null,
@@ -301,6 +325,16 @@ export async function handleChat(ctx, req, res, body, tenant) {
       })
       return
     } catch (error) {
+      // 036：客户端在「上游返回响应头之前」断开（provider.chat 的 fetch 被 abort，
+      // 抛出裸 AbortError）——同样记 client_aborted，不进 classifyHighRisk、不写 502。
+      if (isClientAbort(signal, error)) {
+        trackClientAborted({
+          provider: String(picked.account.provider ?? 'buddy'),
+          account: picked.account.nickname,
+          errorMessage: error?.message ?? '客户端已断开',
+        })
+        return
+      }
       lastError = error
       // 各渠道的错误类型不同（buddy 的 UpstreamError / raccoon 的 RaccoonError），
       // ── 高危错误：先判断要不要熔断整条渠道 ──────────────
@@ -312,6 +346,45 @@ export async function handleChat(ctx, req, res, body, tenant) {
       // 暂停整条 raccoon 渠道 30 分钟，本次请求不再换号；其它渠道仍冷却该账号并换号重试。
       if (error?.kind === 'restricted') {
         const channelId = String(picked.account.provider ?? 'buddy')
+        // 036：200114 = 账号级永久限制（实测商汤 403「当前请求无权访问模型服务」）：
+        // 直接停用该号 + 整条渠道永久熔断（until=0），本次请求不再换号；恢复需管理台手动
+        // 「启用」该号并「解除熔断」。不走 reportRestricted、不进 034 守卫。
+        if (Number(error?.code) === 200114) {
+          await pool.disableRestricted(picked.account.id, { errorCode: 200114, reason: error?.message ?? '' }).catch(() => null)
+          if (channelStore !== null) {
+            await channelStore.trip(channelId, {
+              reason: '账号级永久限制（200114：当前请求无权访问模型服务），该号已停用',
+              errorCode: 200114,
+              sample: String(error?.rawBody ?? error?.message ?? '').slice(0, 500),
+            }).catch(tripError => {
+              log(`[breaker] 写熔断状态失败：${tripError?.message ?? tripError}`)
+            })
+            await pool.refreshTripped().catch(() => null)
+            log(`[breaker] 渠道 ${channelId} 已永久熔断（200114，账号 ${picked.account.nickname} 已停用）`)
+            const settingsForNotify = await config.load().catch(() => ({}))
+            void notifyWebhook(settingsForNotify.wecomWebhookUrl, {
+              title: `渠道熔断：${channelId}`,
+              lines: [
+                '**原因**：账号级永久限制（200114：当前请求无权访问模型服务）',
+                `**错误码**：200114`,
+                `**影响**：账号 ${picked.account.nickname} 已停用，渠道 ${channelId} 全部账号停止使用`,
+                '**处理**：确认上游状态后到管理台手动启用账号并解除熔断',
+              ],
+            })
+          }
+          const summary = { reason: 'account_restricted', resetAt: null, count: 0, provider: channelId, errorCode: 200114 }
+          track({
+            ok: false,
+            status: 429,
+            errorKind: 'rate_limited',
+            provider: channelId,
+            account: picked.account.nickname,
+            errorCode: 'account_restricted',
+            errorMessage: unavailableMessage(model, summary),
+          })
+          unavailable(res, model, summary)
+          return
+        }
         await pool.reportRestricted(picked.account.id, {
           errorCode: Number(error?.code ?? 200109),
           reason: error?.message ?? '',
@@ -454,6 +527,12 @@ export async function handleChat(ctx, req, res, body, tenant) {
     } finally {
       pool.release(picked.account.id)
     }
+  }
+
+  // 036：循环因客户端断开而退出（比如排队等待中 abort）→ 统一记 client_aborted，不落失败出口。
+  if (isClientAbort(signal, null)) {
+    trackClientAborted({ provider: lastProvider ?? undefined, account: lastAccount ?? undefined })
+    return
   }
 
   if (capacityExhausted) {

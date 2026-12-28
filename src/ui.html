@@ -263,6 +263,30 @@
   .tag.bad { color: var(--bad); border-color: #4a1d1d; background: #241012; }
   .tag.info { color: var(--accent); border-color: var(--accent-dim); background: #101a2e; }
 
+  /* 036：错误详情可展开（结果列标签 + 风控受限标签共用）。
+     标签本身保持原样，点开才看具体错误码与描述，不占界面。 */
+  details.err-detail { display: inline-block; }
+  details.err-detail > summary { list-style: none; cursor: pointer; }
+  details.err-detail > summary::-webkit-details-marker { display: none; }
+  details.err-detail > summary .tag::after { content: ' ▾'; font-size: 9px; opacity: .7; }
+  details.err-detail[open] > summary .tag::after { content: ' ▴'; }
+  .err-detail-body {
+    margin-top: 6px;
+    max-width: 360px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--bad);
+    border-radius: 0 6px 6px 0;
+    background: #12151b;
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: normal;
+    word-break: break-word;
+    text-align: left;
+    color: var(--text-dim);
+  }
+  .err-detail-body .err-code { font-family: ui-monospace, Consolas, monospace; color: var(--text); }
+
   a { color: var(--accent); }
   a.subtle-link { color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
   a.subtle-link:hover { color: var(--text); }
@@ -637,9 +661,9 @@
               <ul style="margin:0 0 10px;padding-left:18px">
                 <li>已停用的（<span class="tag off">停用</span>）</li>
                 <li>需重新登录的、处于重新登录冷却期（30 分钟）的</li>
-                <li>所属渠道被熔断的（人工熔断需手动恢复；商汤账号首个风控受限即自动暂停 30 分钟，到期自动恢复；其余渠道 <b>疑似渠道级错误</b>——403、上游 5xx、网络层失败、buddy 11140——同一请求里第 2 个账号同样命中即自动暂停渠道：10 分钟起步、连续触发翻倍、封顶 6 小时，到期自动恢复，并推送企业微信告警）</li>
+                <li>所属渠道被熔断的（人工熔断需手动恢复；商汤账号首个风控受限即自动暂停 30 分钟，到期自动恢复；商汤 200114 账号级永久限制则<b>停用该号 + 整条渠道永久熔断</b>，需管理台手动启用并解除熔断；其余渠道 <b>疑似渠道级错误</b>——403、上游 5xx、网络层失败、buddy 11140——同一请求里第 2 个账号同样命中即自动暂停渠道：10 分钟起步、连续触发翻倍、封顶 6 小时，到期自动恢复，并推送企业微信告警）</li>
                 <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
-                <li>处于<b>风控受限冷却</b>的（商汤 200108/200109：首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟恢复错峰；buddy 11140「request illegal」：先按 <code>buddyRestrictedPauseMs</code> 默认 2 小时冷却该号，同一请求再试 1 个号，第 2 个号同样受限则自动暂停整条渠道。到期前半开只放 1 个探测请求）</li>
+                <li>处于<b>风控受限冷却</b>的（商汤 200108/200109：首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟恢复错峰；商汤 200114：账号级永久限制，直接停用该号 + 整条渠道永久熔断，不再按时间恢复；buddy 11140「request illegal」：先按 <code>buddyRestrictedPauseMs</code> 默认 2 小时冷却该号，同一请求再试 1 个号，第 2 个号同样受限则自动暂停整条渠道。到期前半开只放 1 个探测请求）</li>
                 <li><b>积分耗尽</b>的（上游 402：账号级 <code>quotaExhaustedUntil</code> 内不参选，buddy 到次日 0 点、商汤到下一次台账采集后恢复）</li>
                 <li>同时在途达到并发上限的（buddy 5、商汤 3）——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
                 <li>两次请求间隔不足的（buddy 默认 500ms）——排队等到可以发，不直接失败</li>
@@ -739,6 +763,12 @@
                     <span class="muted" style="font-size:11.5px">200108 / 200109</span>
                   </td>
                   <td style="padding:4px 8px">商汤（200108/200109）：账号级冷却，<b>首个即暂停整条渠道 30 分钟</b>并推企业微信告警，<b>本次不换号</b>，返回 429 + <code>Retry-After</code>。buddy（11140 <code>request illegal</code>）：账号级冷却 <code>buddyRestrictedPauseMs</code>（默认 2 小时），<b>再试 1 个号</b>，第 2 个号同样受限 → <b>自动暂停整条渠道</b>（10 分钟起步翻倍、封顶 6 小时，推企业微信告警）。403 / 上游 5xx / 网络层失败同规则：第 1 个号换号，第 2 个号同类 → 自动暂停渠道。14003 容量紧张：<b>不锁号、不换号</b>，同一账号原地等 1.5s、3s 重试，用尽返回 429 <code>upstream_capacity</code> + <code>Retry-After: 10</code></td>
+                </tr>
+                <tr>
+                  <td style="padding:4px 8px 4px 0">账号级永久限制<br>
+                    <span class="muted" style="font-size:11.5px">200114（403）</span>
+                  </td>
+                  <td style="padding:4px 8px">该号 <code>enabled=false</code> 停用，<b>整条渠道永久熔断</b>（<code>until=0</code>），推企业微信告警，<b>本次不换号</b>；返回 429 <code>account_restricted</code>（无 <code>reset_at</code>）。恢复：管理台手动「启用」该号并「解除熔断」，两步都要做</td>
                 </tr>
                 <tr>
                   <td style="padding:4px 8px 4px 0">高危错误<br>
@@ -948,6 +978,8 @@
                 这样模型保持不变。两渠道都按「槽位 + 重评步长」轮换，没有定时交班。
                 遇到商汤 200108/200109 风控受限时冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时，
                 另加 0–30 分钟恢复错峰），<b>并立即暂停整条商汤渠道 30 分钟、本次不换号</b>，返回 429；
+                遇到商汤 200114（403「当前请求无权访问模型服务」）视为<b>账号级永久限制</b>：停用该号 +
+                整条商汤渠道永久熔断（需管理台手动启用并解除熔断），返回 429 account_restricted；
                 buddy 11140 同样只冷却账号、本次不换号。
                 上游排队（10605）则等待重试，不算失败。
               </p>
