@@ -1,3 +1,20 @@
+## [1.16.8] - 2026-12-28
+
+### Added / 新增
+
+- 统一签到执行器（037）：定时任务与管理台「立即签到」共用 `src/checkin/runner.js`——自动路径只在 08:00（北京时间）后执行，早于时间窗静默跳过且不消耗当日次数；手动触发不受时间窗限制；账号间随机 3–8 秒延迟并可打乱顺序；停用/渠道熔断/账号受限/当日已有结果的账号直接跳过（标注原因）；失败按每日 3 次、两次间隔至少 1 小时限流，手动与 `force=1` 不受限；结果写入账号条目 `checkin`（date/kind/points/at/attempts/lastAttemptAt，按北京时间日切换）。`CheckinScheduler.runNow` 透传触发来源。 · Unified check-in runner (037): the scheduler and the admin "check in now" share `src/checkin/runner.js` — the automatic path only runs at/after 08:00 Beijing and skips silently before the window without consuming the daily quota; manual runs ignore the window; accounts are spaced by a random 3–8 s delay with optional shuffling; disabled, channel-tripped, restricted accounts and accounts already finished today are skipped with a reason; failures are capped at 3 attempts per day with a ≥1 h gap (manual and `force=1` bypass); the outcome lands in the account entry's `checkin` field (date/kind/points/at/attempts/lastAttemptAt, rotating on the Beijing day). `CheckinScheduler.runNow` now forwards the trigger.
+- 商汤待领取闭环（037）：状态探测优先用 `setting_info.daily_point_claim`，但业务日 `business_date_timestamp` 必须是今天（缺失时只采信「已领」，可领交给 bills 兜底）；bills 兜底只认 `biz_type=daily_grant` 且 `points>0`、按 `created_at`（缺失回退 `grant_at`）归属北京时间今天。需要人机验证码的领取不自动化，`claimable` 记 `needs-manual` 交给管理台横幅、调度页与企微提醒。 · Raccoon pending-claim loop (037): status probing prefers `setting_info.daily_point_claim` but its business day must be today (when missing, only "claimed" is trusted and "claimable" falls back to bills); the bills fallback counts only `biz_type=daily_grant` with `points>0`, dated by `created_at` (falling back to `grant_at`) in Beijing time. Claims still requiring a human captcha are not automated — `claimable` becomes `needs-manual`, surfaced by the admin banner, the schedule page and WeCom alerts.
+- 管理台账号页显示今日签到状态（037）：今日已领 / 积分待领 / 今日无资格 / 签到失败；跨日后旧状态不再显示为今天。 · Admin accounts page shows today's check-in state (037): claimed / pending / ineligible / failed; stale states no longer appear as today.
+
+### Changed / 变更
+
+- 自动签到统一 08:00（037）：`POST /schedule` 与启动时把早于 08:00 的配置夹到 08:00 并落盘，避免存一个永不执行的时刻；调度历史对时间窗未到/并发重入记「跳过」行，不再记成功。`POST /claims/run` 新增 `?force=1` 绕过「每日 3 次 / 间隔 1 小时」，并发调用返回 409。 · Automatic check-in standardized to 08:00 (037): `POST /schedule` and startup clamp earlier times to 08:00 and persist it, so a never-executing hour can't be stored; scheduler history records a "skipped" row (not success) before the window or on re-entry. `POST /claims/run` accepts `?force=1` to bypass the daily/interval limits; concurrent calls return 409.
+
+### Fixed / 修复
+
+- 商汤「今天已领」误判（037）：原 `todayGrantOf` 只看 `grant_at` 且不校验积分，0 积分状态行或跨日残留会被当成今天已发放；现按 `created_at` + `points>0` + 北京时间日归属判定。 · Raccoon "claimed today" false positive (037): `todayGrantOf` only looked at `grant_at` and ignored points, so zero-point status rows or cross-day residue counted as today's grant; now judged by `created_at` + `points>0` + Beijing-day attribution.
+- 跳过类结果在调度页显示为红色失败（037）：新增中性「跳过」样式。 · Skipped results rendered as red failures on the schedule page (037): now neutral "skipped" styling.
+
 ## [1.16.7] - 2026-12-28
 
 ### Added / 新增
