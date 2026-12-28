@@ -29,8 +29,10 @@ function check(name, ok, detail) {
 
 // ── 假数据 ──────────────────────────────────────────────────────────────
 const now = Date.now()
+// 037：签到状态按北京时间日切换，桩数据不能写死日期（跨天会失效）。
+const todayKey = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10)
 const buddyAccounts = [
-  { id: 'buddy-a', nickname: '测试甲', provider: 'buddy', enabled: true, shift: 'holder', slotSpent: 37, slotStep: 100, todayCredit: 37, todayRequests: 20, balance: { total: 400, expiring: 400, permanent: 0, activePackageCount: 1, nextExpireAt: now + 2 * 86400000 } },
+  { id: 'buddy-a', nickname: '测试甲', provider: 'buddy', enabled: true, shift: 'holder', slotSpent: 37, slotStep: 100, todayCredit: 37, todayRequests: 20, checkin: { date: todayKey, kind: 'claimed', points: 100, at: now - 60000 }, balance: { total: 400, expiring: 400, permanent: 0, activePackageCount: 1, nextExpireAt: now + 2 * 86400000 } },
   { id: 'buddy-b', nickname: '测试乙', provider: 'buddy', enabled: true, shift: 'waiting', slotSpent: 0, slotStep: 100, todayCredit: 0, todayRequests: 0, balance: { total: 300, expiring: 0, permanent: 300, activePackageCount: 1 }, quotaExhaustedUntil: now + 3600 * 1000 },
 ]
 const raccoonAccounts = [
@@ -250,6 +252,10 @@ check('账号页显示额度耗尽恢复时间', exhausted.value === true)
 // buddy 的包到期：balance.nextExpireAt 应渲染出「最早 … 到期」标签（商汤那条来自 ledger，多一个）
 const buddyExpiry = await evaluate("document.querySelector('#accounts').textContent.includes('最早')")
 check('账号页显示 buddy 最早包到期', buddyExpiry.value === true)
+
+// 037：账号行要能看出今日签到结果（runner 写进账号池的 checkin 字段）。
+const checkinTag = await evaluate("document.querySelector('#accounts').textContent.includes('今日已领')")
+check('账号页显示今日签到状态', checkinTag.value === true)
 
 const buddyButtons = await evaluate("JSON.stringify({ daily: document.getElementById('btnDailyClaim').hidden, raccoon: document.getElementById('btnRaccoonClaim').hidden })")
 check('只有 buddy 号时签到按钮按渠道显示', buddyButtons.value === JSON.stringify({ daily: false, raccoon: true }), buddyButtons.value)

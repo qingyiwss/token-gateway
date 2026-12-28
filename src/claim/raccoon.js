@@ -67,8 +67,15 @@ export function todayGrantOf(items, now = new Date()) {
   const grants = (Array.isArray(items) ? items : []).filter(item => {
     if (item === null || typeof item !== 'object') return false
     if (item.biz_type !== 'daily_grant') return false
-    if (typeof item.grant_at !== 'string' || item.grant_at === '') return false
-    const at = Date.parse(item.grant_at)
+    // 037：判「今天发放」用 created_at（发放时刻），不是 grant_at（批次标记）；
+    // 0 积分的状态行不是发放记录，必须排除。这是 raccoon2api-hub README 的实测口径：
+    // 原实现只看 grant_at 会把「今天的状态行」误判成「今天已发放」。
+    if (!(Number(item.points ?? 0) > 0)) return false
+    const stamp = typeof item.created_at === 'string' && item.created_at !== ''
+      ? item.created_at
+      : item.grant_at
+    if (typeof stamp !== 'string' || stamp === '') return false
+    const at = Date.parse(stamp)
     if (!Number.isFinite(at)) return false
     return beijingDayKey(new Date(at)) === today
   })
@@ -125,21 +132,32 @@ export async function fetchRaccoonClaimStatus(credential) {
 
   const claim = setting.body?.data?.daily_point_claim
   if (setting.status === 200 && claim !== null && typeof claim === 'object') {
-    const status = String(claim.status ?? '')
-    const enabled = claim.enabled !== false
-    const points = Number(claim.points ?? 0) || 0
+    // 037：业务日必须是今天。跨日后 setting_info 可能还带着昨天的状态，
+    // 拿它判「今天已领/可领」会错一天——不是今日就退回 bills 兜底。
+    const businessMs = Number(claim.business_date_timestamp)
+    const businessKnown = Number.isFinite(businessMs) && businessMs > 0
+    // 037：业务日缺失时只采信「已领」（保守，不会多发）；claimable 走 bills 兜底，
+    // 避免把跨日残留的 claimable 当成今天可领。
+    const businessIsToday = businessKnown
+      ? beijingDayKey(new Date(businessMs)) === beijingDayKey()
+      : String(claim.status ?? '') === 'claimed'
+    if (businessIsToday) {
+      const status = String(claim.status ?? '')
+      const enabled = claim.enabled !== false
+      const points = Number(claim.points ?? 0) || 0
 
-    if (!enabled) {
-      return { claimable: false, enabled: false, points: 0, reason: '每日积分活动未开启' }
+      if (!enabled) {
+        return { claimable: false, enabled: false, points: 0, reason: '每日积分活动未开启' }
+      }
+      if (status === 'claimed') {
+        return { claimable: false, enabled: true, points: 0, claimedPoints: points }
+      }
+      if (status === 'claimable') {
+        return { claimable: true, enabled: true, points }
+      }
+      // 其它未知状态：不臆断
+      return { claimable: null, enabled, points, reason: `未知状态 ${status || '(空)'}` }
     }
-    if (status === 'claimed') {
-      return { claimable: false, enabled: true, points: 0, claimedPoints: points }
-    }
-    if (status === 'claimable') {
-      return { claimable: true, enabled: true, points }
-    }
-    // 其它未知状态：不臆断
-    return { claimable: null, enabled, points, reason: `未知状态 ${status || '(空)'}` }
   }
 
   // 兜底：读 bills 看今天有没有 daily_grant

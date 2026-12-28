@@ -526,6 +526,8 @@ export class Pool {
         restrictedErrorCode: account.restrictedErrorCode ?? null,
         restrictedAt: Number(account.restrictedAt ?? 0),
         restrictedReason: account.restrictedReason ?? null,
+        // 037：今日签到状态（runner 写进账号池，按北京时间日切换）。
+        checkin: account.checkin ?? null,
         authFailures: Number(account.authFailures ?? 0),
         lastError: account.lastError ?? null,
         // 031：账号级额度耗尽（402），到点自动恢复；不再写进 limits（模型级）。

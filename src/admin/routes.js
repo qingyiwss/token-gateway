@@ -19,8 +19,8 @@ import { normalizeCombo } from '../combo-store.js'
 import { getProvider, hasProvider, listProviders } from '../providers/registry.js'
 import { isRefreshable } from '../upstream.js'
 import { notifyWebhook } from '../breaker.js'
-import { claimBuddyCheckin } from '../claim/buddy.js'
-import { prepareRaccoonClaim, claimRaccoonPoints, fetchRaccoonClaimStatus } from '../claim/raccoon.js'
+import { prepareRaccoonClaim, claimRaccoonPoints } from '../claim/raccoon.js'
+import { runCheckin } from '../checkin/runner.js'
 import { corsHeaders, json, readJson } from '../shared/http.js'
 import { maskWebhook } from '../shared/webhook.js'
 import { identityOf } from '../shared/identity.js'
@@ -471,67 +471,22 @@ if (sub === '/claims/run' && method === 'POST') {
   }
   claimsRunInFlight = true
   try {
-  const state = await store.read()
-  const results = []
-
-  // 各渠道的签到语义不同，逐个分派。
-  // codebuddy 是"领新积分"，商汤是"续期已有的"——都归到 kind 里让前端统一展示。
-  for (const account of state.accounts) {
-    if (account.enabled === false) continue
-    const providerId = String(account.provider ?? 'buddy')
-    if (!hasProvider(providerId)) continue
-
-    try {
-      if (providerId === 'buddy') {
-        const outcome = await claimBuddyCheckin(account.credential, getProvider(providerId))
-        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-        if (outcome.kind === 'claimed') {
-          log(`[claim] ${account.nickname} 领到 ${outcome.credit} credit（连续 ${outcome.streakDays} 天）`)
-        }
-      } else if (providerId === 'raccoon') {
-        // 商汤不能自动领，只查状态。可领时把「待领取」记进结果，
-        // 让前端能提醒用户去浏览器点一下。
-        const status = await fetchRaccoonClaimStatus(account.credential)
-        const outcome = status.claimable === true
-          ? { kind: 'needs-manual', points: status.points, message: `今日 ${status.points || 300} 积分待手动领取` }
-          : status.claimable === false
-            ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
-            : { kind: 'failed', message: status.reason ?? '查询失败' }
-        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-        if (outcome.kind === 'needs-manual') {
-          log(`[claim] ${account.nickname} 商汤：${outcome.message}`)
-        }
-      } else if (providerId === 'codearts') {
-        // 码道的签到是 /v1/ops/* 三步（列表 → 领取 → 确认），由适配器一次跑完。
-        // 返回的 kind 已经是前端认得的那一套（claimed / already-claimed / inactive / failed）。
-        const adapter = getProvider(providerId)
-        const outcome = typeof adapter.runCheckin === 'function'
-          ? await adapter.runCheckin(account.credential)
-          : { kind: 'failed', message: '该渠道未提供签到实现' }
-        results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-        if (outcome.kind === 'claimed') {
-          log(`[claim] ${account.nickname} 码道：${outcome.message ?? '领取成功'}`)
-        }
-      }
-    } catch (error) {
-      results.push({
-        id: account.id,
-        nickname: account.nickname,
-        provider: providerId,
-        kind: 'failed',
-        message: String(error?.message ?? error).slice(0, 150),
-        error: String(error?.message ?? error).slice(0, 300),
-      })
+    // 037：执行逻辑收敛到 src/checkin/runner.js（与定时任务共用一份）。
+    // force=1 绕过「每日 3 次 / 两次间隔 1 小时」的限流，用于用户明确要求重试。
+    const force = url.searchParams.get('force') === '1'
+    const { skipped, reason, results } = await runCheckin(
+      { store, channelStore, log },
+      { trigger: 'manual', force },
+    )
+    if (skipped && reason === 'busy') {
+      json(res, 409, { error: '签到正在进行中，请稍后再试' })
+      return
     }
-    // 签到是写操作，账号之间留足够间隔
-    await new Promise(resolve => setTimeout(resolve, 800))
-  }
-
-  const claimed = results.filter(r => r.kind === 'claimed')
-  const totalCredit = claimed.reduce((sum, r) => sum + (r.credit ?? 0), 0)
-  log(`[claim] 签到完成：${claimed.length}/${results.length} 成功，共 ${totalCredit} credit`)
-  json(res, 200, { results, claimedCount: claimed.length, totalCredit })
-  return
+    const claimed = results.filter(r => r.kind === 'claimed')
+    const totalCredit = claimed.reduce((sum, r) => sum + (r.credit ?? 0), 0)
+    log(`[claim] 签到完成：${claimed.length}/${results.length} 成功，共 ${totalCredit} credit`)
+    json(res, 200, { results, claimedCount: claimed.length, totalCredit })
+    return
   } finally {
     claimsRunInFlight = false
   }
@@ -706,9 +661,12 @@ if (sub === '/schedule' && method === 'POST') {
     json(res, 400, { error: '请求体不是合法 JSON' })
     return
   }
+  // 037：自动签到早于 08:00 会被 runner 跳过（上游按北京 0 点重置），
+  // 这里把时刻夹到 08:00，避免存一个永远不会执行的配置。
+  const requestedHour = Number(body.hour)
   const schedule = await scheduler.configure({
     enabled: body.enabled,
-    hour: body.hour,
+    hour: Number.isInteger(requestedHour) ? Math.max(8, requestedHour) : body.hour,
     minute: body.minute,
   })
   log(`[scheduler] 配置更新：${schedule.enabled ? '启用' : '停用'}，每天 ${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}（北京时间）`)

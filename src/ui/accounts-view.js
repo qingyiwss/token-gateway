@@ -296,6 +296,27 @@ function accountRow(account) {
     tags.push(`<span class="tag bad">额度耗尽 · ${escapeHtml(at)} 恢复</span>`)
   }
 
+  // 037：今日签到状态（runner 写进账号池的 checkin 字段，按北京时间日切换）。
+  // 必须比对 date：跨日后旧状态还在池里，不能显示成「今天已领」。
+  const checkin = account.checkin !== null && typeof account.checkin === 'object' ? account.checkin : null
+  const todayKey = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  if (checkin !== null && checkin.date === todayKey) {
+    const kind = String(checkin.kind ?? '')
+    const label = kind === 'claimed' || kind === 'already' || kind === 'already-claimed'
+      ? '今日已领'
+      : kind === 'needs-manual'
+        ? '积分待领'
+        : kind === 'inactive'
+          ? '今日无资格'
+          : kind === 'failed'
+            ? '签到失败'
+            : ''
+    if (label !== '') {
+      const tone = kind === 'failed' ? 'bad' : kind === 'needs-manual' ? 'warn' : 'ok'
+      tags.push(`<span class="tag ${tone}">${label}</span>`)
+    }
+  }
+
   // 030：台账摘要——「这批积分什么时候作废」是选号的第一排序键，得让用户看得见。
   if (account.ledger && account.ledger.nextExpireAt) {
     const at = new Date(account.ledger.nextExpireAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })

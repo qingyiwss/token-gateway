@@ -20,9 +20,8 @@ import { ComboStore } from './combo-store.js'
 import { ChannelStore } from './breaker.js'
 import { CheckinScheduler } from './scheduler.js'
 import { notifyWebhook } from './breaker.js'
-import { claimBuddyCheckin } from './claim/buddy.js'
-import { fetchRaccoonClaimStatus } from './claim/raccoon.js'
-import { registerProvider, listProviders, getProvider } from './providers/registry.js'
+import { runCheckin } from './checkin/runner.js'
+import { registerProvider, listProviders } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
 import { codeartsProvider } from './providers/codearts/index.js'
@@ -133,49 +132,27 @@ async function main() {
     log('[tenant] 已用现有 accessKey 创建默认租户（旧 key 继续可用）')
   }
 
-  // 定时签到。执行体放在这里而不是 server.js，因为它要读写账号池。
+  // 定时签到。执行逻辑在 src/checkin/runner.js（与 admin「立即签到」共用一份），
+  // 这里只负责把自动触发交给它，并在商汤有待领取时推企微提醒。
   const scheduler = new CheckinScheduler({
     file: path.join(dataDir, 'schedule.json'),
     log,
-    run: async () => {
-      const state = await store.read()
-      const results = []
-
-      for (const account of state.accounts) {
-        if (account.enabled === false) continue
-        const providerId = String(account.provider ?? 'buddy')
-
-        try {
-          if (providerId === 'buddy') {
-            const outcome = await claimBuddyCheckin(account.credential, getProvider('buddy'))
-            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-          } else if (providerId === 'raccoon') {
-            const status = await fetchRaccoonClaimStatus(account.credential)
-            const outcome = status.claimable === true
-              ? { kind: 'needs-manual', points: status.points, message: `今日 ${status.points || 300} 积分待手动领取` }
-              : status.claimable === false
-                ? { kind: 'already', points: status.claimedPoints ?? 0, message: '今天已领取' }
-                : { kind: 'failed', message: status.reason ?? '查询失败' }
-            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-          } else if (providerId === 'codearts') {
-            const adapter = getProvider(providerId)
-            const outcome = typeof adapter.runCheckin === 'function'
-              ? await adapter.runCheckin(account.credential)
-              : { kind: 'failed', message: '该渠道未提供签到实现' }
-            results.push({ id: account.id, nickname: account.nickname, provider: providerId, ...outcome })
-          }
-        } catch (error) {
-          results.push({
-            id: account.id,
-            nickname: account.nickname,
-            provider: providerId,
-            kind: 'failed',
-            message: String(error?.message ?? error).slice(0, 150),
-          })
-        }
-        // 账号之间留间隔，避免瞬时并发触发风控
-        await new Promise(resolve => setTimeout(resolve, 800))
+    run: async (trigger = 'scheduled') => {
+      const result = await runCheckin({ store, channelStore, log }, { trigger })
+      if (result.skipped) {
+        // 跳过也要在历史里留一行：否则「调度时间早于 08:00」会静默不跑、还记成成功。
+        return [{
+          id: '__schedule__',
+          nickname: '定时任务',
+          provider: '',
+          kind: 'skipped',
+          skip: result.reason,
+          message: result.reason === 'before-window'
+            ? '未到 08:00，自动签到跳过'
+            : '已有签到任务在跑，本次跳过',
+        }]
       }
+      const results = result.results
 
       // 商汤只能手动领，有待领取时推一条企微提醒。
       // 推送失败不影响签到本身——它只是通知。
@@ -272,7 +249,19 @@ async function main() {
 
   // 启动后立刻预热余额缓存，让首次选号就能用上「优先烧快过期积分」的判据。
   // 失败不影响启动——余额只是辅助判据。
-  void scheduler.start().catch(error => log(`[scheduler] 启动失败：${error?.message ?? error}`))
+  // 037：存量配置可能早于 08:00（runner 会跳过自动签到），启动时夹到 08:00 并落盘。
+  void (async () => {
+    try {
+      const state = await scheduler.read()
+      if (state.schedule.hour < 8) {
+        await scheduler.configure({ hour: 8 })
+        log('[scheduler] 签到时间早于 08:00，已调整为 08:00')
+      }
+    } catch (error) {
+      log(`[scheduler] 调整定时配置失败：${error?.message ?? error}`)
+    }
+    await scheduler.start()
+  })().catch(error => log(`[scheduler] 启动失败：${error?.message ?? error}`))
   void ledgerScheduler.start()
     .then(catchUpLedger)
     .catch(error => log(`[ledger] 定时任务启动失败：${error?.message ?? error}`))

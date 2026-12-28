@@ -144,5 +144,7 @@ function describeClaimResult(r) {
   if (r.kind === 'not-yet') return { tone: 'warn', text: '明细延迟' }
   if (r.kind === 'needs-login') return { tone: 'bad', text: '需重新登录' }
   if (r.kind === 'inactive') return { tone: 'off', text: '无资格' }
+  // 037：跳过的账号（熔断/受限/当日已出结果/次数用尽）不是失败，用中性色。
+  if (r.kind === 'skipped') return { tone: 'off', text: r.message ? String(r.message).slice(0, 24) : '跳过' }
   return { tone: 'bad', text: r.message ? String(r.message).slice(0, 24) : '失败' }
 }

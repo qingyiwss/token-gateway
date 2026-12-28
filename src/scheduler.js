@@ -166,7 +166,8 @@ export class CheckinScheduler {
       let results = []
       let error = null
       try {
-        results = await this.#run()
+        // 037：把触发来源透传下去——自动路径要遵守 08:00 时间窗，手动不受限。
+        results = await this.#run(trigger)
       } catch (e) {
         error = String(e?.message ?? e)
       }

@@ -156,6 +156,8 @@ export function toAccountEntry(credential, { nickname, enabled = true, provider 
     restrictedErrorCode: null,
     restrictedAt: 0,
     restrictedReason: null,
+    // 037：每日签到状态（按北京时间日切换）。旧池没有这个字段时按 null 处理。
+    checkin: null,
     authFailures: 0,
     lastError: null,
     lastUsedAt: 0,
