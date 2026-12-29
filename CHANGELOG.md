@@ -1,3 +1,15 @@
+## [1.16.9] - 2026-12-29
+
+### Added / 新增
+
+- 新增 SenseNova（日日新 Token Plan）渠道（038）：`src/providers/sensenova.js` 走 `https://token.sensenova.cn/v1` 的 OpenAI 兼容接口（Bearer API Key、请求体直传）；`/models` 不可用时退回内置白名单；429 按文案分 rps（账号级 1s）/ tpm·rpm（账号+模型 5s 起）/ 额度墙（按结算时刻恢复）/ 未识别（30s），401/403 只罚当前 key。· New SenseNova (Token Plan) channel (038): OpenAI-compatible endpoint at `https://token.sensenova.cn/v1` with Bearer API keys and passthrough request bodies; falls back to a built-in model list when `/models` is unavailable; 429s are classified into rps (account-wide 1s), tpm/rpm (account+model, 5s+), quota wall (until settlement) and unknown (30s); 401/403 only penalizes the key itself.
+- 账号 × key 多 key 轮换（038）：管理台导入支持 `{ provider: "sensenova", group, keys: [...] }`，同一账号的 key 共用 `groupId`；RPS/额度类 429 写到整组，模型级 429 只锁该模型。· Account × key rotation (038): the admin import accepts `{ provider: "sensenova", group, keys: [...] }` and shares a `groupId` across keys of one upstream account; RPS/quota 429s cool the whole group while model-level 429s only lock that model.
+- 管理台「添加账号」页支持 SenseNova（039）：渠道卡片改为按已注册渠道渲染，选中 SenseNova 后显示「账号名 + 每行一把 key」表单，提交后调用导入接口（自动去空行、去重）。· The admin "add account" page now supports SenseNova (039): channel cards follow the registered channels, selecting SenseNova shows an "account name + one key per line" form that posts to the import endpoint (blank lines dropped, duplicates removed).
+
+### Fixed / 修复
+
+- 商汤签到状态探测的「今天」改由调用方传入的时间决定（`fetchRaccoonClaimStatus(credential, now)`，`runCheckin` 传入本轮 `now`）：原先内部取系统当天，跨日后测试误判、零点附近也可能算错业务日。· Raccoon claim-status probes now derive "today" from a caller-supplied time (`fetchRaccoonClaimStatus(credential, now)`, with `runCheckin` passing its `now`): the probe previously read the system date internally, which misjudged the business day after midnight and in cross-day tests.
+
 ## [1.16.8] - 2026-12-28
 
 ### Added / 新增
