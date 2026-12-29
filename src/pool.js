@@ -513,6 +513,8 @@ export class Pool {
         nickname: account.nickname,
         enabled: account.enabled !== false,
         provider: account.provider,
+        // 038：同账号下多把 key 的组标识（管理台/接口用来区分同一账号的 key）。
+        groupId: account.groupId ?? null,
         createdAt: account.createdAt,
         lastUsedAt: account.lastUsedAt ?? 0,
         expiresAt: expiresAt ?? account.expiresAt ?? null,
@@ -532,6 +534,8 @@ export class Pool {
         lastError: account.lastError ?? null,
         // 031：账号级额度耗尽（402），到点自动恢复；不再写进 limits（模型级）。
         quotaExhaustedUntil: Number(account.quotaExhaustedUntil ?? 0),
+        // 038：账号级 RPS 冷却（同组共享）。
+        rateLimitedUntil: Number(account.rateLimitedUntil ?? 0),
         // 031：槽位状态（两渠道统一）：holder / waiting / off，以及本步已消耗 / 步长。
         shift: slot === null ? 'off' : (slot.holderId === account.id ? 'holder' : 'waiting'),
         slotSpent: slot !== null && slot.holderId === account.id ? slot.spent : null,
@@ -1005,6 +1009,8 @@ export class Pool {
         if (this.#trippedEntry(String(account.provider ?? 'buddy'), now) !== null) return false
         const resetAt = account.limits?.[model]
         if (resetAt !== undefined && Number(resetAt) > now) return false
+        // 038：账号级 RPS 冷却（同组 key 共享）——整号（所有模型）一起停。
+        if (Number(account.rateLimitedUntil ?? 0) > now) return false
         return true
       })
 
@@ -1467,6 +1473,59 @@ export class Pool {
     }
   }
 
+  /**
+   * 038：组级限流——同一上游账号下的多把 key 共享 RPS/额度时，冷却写到整组。
+   *
+   * provider 的 429 分类会标 `scope:'group'`；RPS 是账号级（model=''），
+   * TPM/RPM 只锁该模型（model 非空）。没有 groupId 的账号退化为只写自己。
+   */
+  async reportGroupLimited(accountId, model, resetAtMs, status = null, quotaHint = false) {
+    const quota = Number(status) === 402 || quotaHint === true
+    let resetAt = Number.isFinite(resetAtMs) ? resetAtMs : Date.now() + 60_000
+    if (quota) {
+      // 与 reportLimited 一致：额度耗尽按**结算时刻**恢复，不用上游给的粗粒度时刻。
+      const before = await this.#store.read()
+      const targetProvider = String(before.accounts.find(entry => entry.id === accountId)?.provider ?? 'buddy')
+      resetAt = await this.#quotaRecoveryAt(targetProvider)
+    }
+    let provider = 'buddy'
+    await this.#store.mutate(state => {
+      const target = state.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return state
+      provider = String(target.provider ?? 'buddy')
+      const groupId = target.groupId ?? null
+      const members = groupId === null
+        ? [target]
+        : state.accounts.filter(entry =>
+          String(entry.provider ?? 'buddy') === provider
+          && String(entry.groupId ?? '') === String(groupId))
+      const at = Date.now()
+      const label = quota ? '额度用尽' : (model === '' ? 'RPS 限流' : `模型 ${model} 限流`)
+      for (const member of members) {
+        if (quota) {
+          const current = Number(member.quotaExhaustedUntil ?? 0)
+          if (resetAt > current) member.quotaExhaustedUntil = resetAt
+          member.quotaReportedAt = at
+        } else if (model === '') {
+          const current = Number(member.rateLimitedUntil ?? 0)
+          if (resetAt > current) member.rateLimitedUntil = resetAt
+        } else {
+          if (member.limits === undefined) member.limits = {}
+          const current = Number(member.limits[model] ?? 0)
+          if (resetAt > current) member.limits[model] = resetAt
+        }
+        member.lastError = `${label}，将于 ${new Date(resetAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 解禁`
+      }
+      return state
+    })
+    this.#shiftReasons.set(String(provider), {
+      reason: quota ? 'quota' : 'rate_limited',
+      at: Date.now(),
+      holderId: null,
+      previous: accountId,
+    })
+  }
+
   /** 031：额度耗尽的恢复时刻——商汤取下一次台账采集点，其它渠道取次日北京时间 0 点。 */
   async #quotaRecoveryAt(providerId) {
     const now = Date.now()
@@ -1763,6 +1822,19 @@ export class Pool {
       if (typeof credential?.nickname === 'string' && credential.nickname !== '') {
         target.nickname = credential.nickname
       }
+      return pool
+    })
+    return state.accounts.find(entry => entry.id === accountId) ?? null
+  }
+
+  /** 039：补写 groupId（旧数据/重复导入时修正组归属）。 */
+  async setGroupId(accountId, groupId) {
+    const clean = String(groupId ?? '').trim()
+    if (clean === '') return null
+    const state = await this.#store.mutate(pool => {
+      const target = pool.accounts.find(entry => entry.id === accountId)
+      if (target === undefined) return undefined
+      target.groupId = clean
       return pool
     })
     return state.accounts.find(entry => entry.id === accountId) ?? null

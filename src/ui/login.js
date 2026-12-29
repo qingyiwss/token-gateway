@@ -31,6 +31,13 @@ const PROVIDERS = {
     paste: true,
     pendingHint: '在打开的页面里完成授权，然后把它跳转后的地址栏整段粘贴到下面，再点「提交授权结果」。',
   },
+  sensenova: {
+    name: 'SenseNova（日日新）',
+    summary: '日日新 Token Plan，粘贴 API Key（支持一个账号多把）',
+    explanation: '这个渠道没有网页登录，也不支持扫码。把 Token Plan 的 API Key 粘进下面的框里即可；同一个上游账号的多把 key 填同一个「账号名」，它们会共享 RPS/额度冷却。',
+    // 不打开任何上游页面：直接显示 Key 表单。
+    apiKey: true,
+  },
 }
 
 state.loginProvider = null
@@ -72,7 +79,13 @@ function paintQr(host, url) {
 
 function renderProviderCards() {
   const host = $('providerGrid')
-  host.innerHTML = Object.entries(PROVIDERS).map(([id, info]) => `
+  // 以 /channels 返回的已注册渠道为准：新增渠道不会因为忘记改这张表而在 UI 上消失，
+  // 没有登录流程的渠道（PROVIDERS 里没登记）不渲染卡片，免得选了以后不知道做什么。
+  const registered = Array.isArray(state.providers) && state.providers.length > 0
+    ? state.providers.map(p => p.id)
+    : Object.keys(PROVIDERS)
+  const entries = registered.filter(id => PROVIDERS[id] !== undefined).map(id => [id, PROVIDERS[id]])
+  host.innerHTML = entries.map(([id, info]) => `
     <button class="provider-card" role="radio" aria-checked="false" data-provider="${escapeHtml(id)}">
       <b>${escapeHtml(info.name)}</b>
       <span>${escapeHtml(info.summary)}</span>
@@ -96,6 +109,10 @@ function selectProvider(id) {
   $('loginStepTitle').textContent = '登录 ' + info.name
   $('loginExplanation').textContent = info.explanation
   $('btnStartLogin').textContent = '登录 ' + info.name
+  // API Key 渠道：不显示「开始登录」，改用 Key 表单。
+  $('btnStartLogin').hidden = info.apiKey === true
+  $('loginApiKeyBox').hidden = info.apiKey !== true
+  if (info.apiKey === true) $('apiKeyStatus').textContent = ''
   paintLoginStage('idle')
 }
 
@@ -111,6 +128,10 @@ async function beginLogin() {
   const info = PROVIDERS[id]
   if (info === undefined) {
     toast('请先选择渠道', 'bad')
+    return
+  }
+  if (info.apiKey === true) {
+    toast('请把 API Key 填进上面的框里', 'bad')
     return
   }
   try {
@@ -249,5 +270,58 @@ function stopPolling() {
   if (state.pollTimer) {
     clearInterval(state.pollTimer)
     state.pollTimer = null
+  }
+}
+
+/**
+ * 提交 SenseNova 的 API Key 表单（039）。
+ *
+ * 每行一把 key：去空行、去首尾空白、去重；全部交给现有的导入接口，
+ * 同一「账号名」展开成多条同 groupId 的账号（后端按 key 哈希去重，重复提交幂等）。
+ */
+async function submitApiKeys() {
+  if (state.apiKeySubmitting === true) return
+  const keys = String($('apiKeyInput')?.value ?? '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line !== '')
+  const unique = [...new Set(keys)]
+  const statusEl = $('apiKeyStatus')
+  if (unique.length === 0) {
+    statusEl.textContent = '请至少粘贴一把 API Key（每行一把）'
+    statusEl.className = 'tag bad'
+    return
+  }
+  const group = String($('apiKeyGroup')?.value ?? '').trim() || 'sensenova'
+  state.apiKeySubmitting = true
+  const button = $('btnSubmitApiKeys')
+  if (button !== null) button.disabled = true
+  if (statusEl !== null) {
+    statusEl.textContent = `正在导入 ${unique.length} 把 key…`
+    statusEl.className = 'tag info'
+  }
+  try {
+    const result = await api('/accounts/import', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'sensenova', group, keys: unique }),
+    })
+    const count = Number(result?.imported ?? 0) + Number(result?.updated ?? 0)
+    if (statusEl !== null) {
+      statusEl.textContent = `已添加 ${Number(result?.imported ?? 0)} 把 key` +
+        (Number(result?.updated ?? 0) > 0 ? `，更新 ${result.updated} 把` : '')
+      statusEl.className = 'tag ok'
+    }
+    toast(`账号已添加：${count} 把 key（${group}）`, 'ok')
+    $('apiKeyInput').value = ''
+    $('apiKeyGroup').value = ''
+    void refreshAccountsAndModels()
+  } catch (error) {
+    if (statusEl !== null) {
+      statusEl.textContent = '导入失败：' + error.message
+      statusEl.className = 'tag bad'
+    }
+  } finally {
+    state.apiKeySubmitting = false
+    if (button !== null) button.disabled = false
   }
 }

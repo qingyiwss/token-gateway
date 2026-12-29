@@ -50,7 +50,10 @@ const usageRows = [
 const channels = [
   { id: 'buddy', displayName: 'Buddy', accountCount: 2, disabled: false, shift: { provider: 'buddy', holderId: 'buddy-a', since: now, spent: 37, step: 100 } },
   { id: 'raccoon', displayName: 'Raccoon (商汤)', accountCount: 1, disabled: false, shift: { provider: 'raccoon', holderId: 'raccoon-a', since: now, spent: 120, step: 300 } },
+  { id: 'sensenova', displayName: 'SenseNova (日日新)', accountCount: 0, disabled: false, shift: null },
 ]
+// 039：记录 /accounts/import 请求体，验证 API Key 表单把 keys 正确拼好。
+let importBody = null
 // 桩不能手写形状：直接走服务端同一个 readChannelSettings()，否则真实响应加了字段
 // （note/unit/条数）而桩没跟上，页面崩了冒烟也看不出来。
 const channelSettings = await readChannelSettings({
@@ -88,6 +91,15 @@ const server = http.createServer((req, res) => {
   if (sub === '/tenants') return json({ tenants: [] })
   if (sub === '/combos') return json({ combos: [] })
   if (sub === '/schedule') return json({ schedule: { enabled: false }, history: [] })
+  if (sub === '/accounts/import' && req.method === 'POST') {
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', () => {
+      try { importBody = JSON.parse(raw) } catch { importBody = null }
+      json({ imported: Array.isArray(importBody?.keys) ? importBody.keys.length : 0, updated: 0, accounts: [] })
+    })
+    return
+  }
   if (sub === '/service/state') return json({ enabled: true })
   if (sub.startsWith('/claims/status')) return json({ results: [] })
   if (sub.startsWith('/flow/events')) return json({ rows: [], latestId: 0 })
@@ -275,6 +287,17 @@ const notifyOk = await waitFor("!!document.querySelector('#view-notify #wecomUrl
 check('通知是独立视图', notifyOk)
 const notifyDetached = await evaluate("!!document.querySelector('#view-accounts #wecomUrl')")
 check('账号页不再包含通知表单', notifyDetached.value === false)
+
+// 039：添加账号页出现 SenseNova 卡片（来自已注册渠道），点击后显示 API Key 表单，提交把 keys 正确拼好。
+await evaluate("document.querySelector('#nav button[data-view=\"login\"]').click(); 1")
+const providerCards = await evaluate("Array.from(document.querySelectorAll('#providerGrid [data-provider]')).map(c => c.dataset.provider)")
+check('添加账号页出现 SenseNova 卡片', providerCards.value.includes('sensenova'), JSON.stringify(providerCards.value))
+await evaluate("document.querySelector('#providerGrid [data-provider=\"sensenova\"]').click(); 1")
+const apiKeyForm = await evaluate("(() => { const box = document.getElementById('loginApiKeyBox'); const btn = document.getElementById('btnStartLogin'); return { box: box ? !box.hidden : false, btnHidden: btn ? btn.hidden : null } })()")
+check('选中 SenseNova 后显示 Key 表单并隐藏开始登录', apiKeyForm.value.box === true && apiKeyForm.value.btnHidden === true, JSON.stringify(apiKeyForm.value))
+await evaluate("document.getElementById('apiKeyGroup').value = 'acct-A'; document.getElementById('apiKeyInput').value = ' sk-1 \\n\\nsk-2\\n sk-1 '; document.getElementById('btnSubmitApiKeys').click(); 1")
+const imported = await waitFor("document.getElementById('apiKeyStatus').textContent.includes('已添加')", 3000)
+check('导入 Key：去空行去重后提交给导入接口', imported && importBody?.provider === 'sensenova' && importBody?.group === 'acct-A' && JSON.stringify(importBody?.keys) === JSON.stringify(['sk-1', 'sk-2']), JSON.stringify(importBody))
 
 check('没有未捕获的页面错误', pageErrors.length === 0, pageErrors.join(' / '))
 

@@ -340,7 +340,7 @@ function accountRow(account) {
     : '<span class="muted">未知</span>'
 
   return `<tr>
-    <td><b>${escapeHtml(account.nickname)}</b><div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
+    <td><b>${escapeHtml(account.nickname)}</b>${account.groupId && account.groupId !== account.nickname ? ` <span class="tag" title="同一账号下的多把 key 共用账号名（组），一起冷却">账号 ${escapeHtml(account.groupId)}</span>` : ''}<div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
     <td>${balanceCell(account)}</td>
     <td>${spendCell(account)}</td>
     <td>${tags.join(' ')}</td>

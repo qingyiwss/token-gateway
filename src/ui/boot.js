@@ -20,6 +20,7 @@ $('btnClearWecom').onclick = clearWecom
 
 // 添加账号流程的按钮
 $('btnStartLogin').onclick = beginLogin
+$('btnSubmitApiKeys').onclick = () => void submitApiKeys()
 $('btnCancelLogin').onclick = () => {
   stopPolling()
   $('loginQr').innerHTML = ''
@@ -29,10 +30,24 @@ $('btnCancelLogin').onclick = () => {
   if (pasteInput !== null) pasteInput.value = ''
   const pasteBox = $('loginPasteBox')
   if (pasteBox !== null) pasteBox.hidden = true
+  // 039：取消也要清掉 API Key 表单，免得下次选中渠道时还留着上次的明文。
+  const apiKeyBox = $('loginApiKeyBox')
+  if (apiKeyBox !== null) apiKeyBox.hidden = true
+  const apiKeyInput = $('apiKeyInput')
+  if (apiKeyInput !== null) apiKeyInput.value = ''
+  const apiKeyGroup = $('apiKeyGroup')
+  if (apiKeyGroup !== null) apiKeyGroup.value = ''
+  const apiKeyStatus = $('apiKeyStatus')
+  if (apiKeyStatus !== null) apiKeyStatus.textContent = ''
   paintLoginStage('idle')
 }
 $('btnLoginAgain').onclick = () => {
   paintLoginStage('idle')
+  // 039：API Key 表单在 idle 里，重置阶段后按当前渠道重新显隐。
+  const info = PROVIDERS[state.loginProvider]
+  const isApiKey = info?.apiKey === true
+  $('btnStartLogin').hidden = isApiKey
+  $('loginApiKeyBox').hidden = !isApiKey
 }
 $('btnGoAccounts').onclick = () => showView('accounts')
 $('btnRefreshTenants').onclick = () => loadTenants()

@@ -876,6 +876,17 @@
           <div id="loginIdle">
             <p class="muted" style="margin:0 0 14px;font-size:13px" id="loginExplanation"></p>
             <button class="primary" id="btnStartLogin">开始登录</button>
+            <div id="loginApiKeyBox" hidden style="margin-top:12px">
+              <label class="muted" for="apiKeyGroup" style="margin:0 0 6px;font-size:12px;display:block">账号名（可选；同一个上游账号的多把 key 填同一个名字，它们共享 RPS/额度冷却）：</label>
+              <input type="text" id="apiKeyGroup" placeholder="例如：acct-A" style="width:100%;box-sizing:border-box;font-size:12px">
+              <label class="muted" for="apiKeyInput" style="margin:10px 0 6px;font-size:12px;display:block">API Key（每行一把，sk- 开头）：</label>
+              <textarea id="apiKeyInput" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;font-family:ui-monospace,Consolas,monospace"
+                        placeholder="sk-xxxxxxxxxxxxxxxx&#10;sk-yyyyyyyyyyyyyyyy"></textarea>
+              <div class="row" style="margin-top:8px">
+                <button class="primary" id="btnSubmitApiKeys">导入 Key</button>
+                <span id="apiKeyStatus" class="tag info" role="status" aria-live="polite"></span>
+              </div>
+            </div>
           </div>
 
           <div id="loginPending" hidden>

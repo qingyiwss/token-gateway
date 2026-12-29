@@ -499,6 +499,16 @@ export async function handleChat(ctx, req, res, body, tenant) {
           if (Number.isFinite(configured) && configured > 0) resetAtMs = Date.now() + configured
         }
         await pool.reportLimited(picked.account.id, model, resetAtMs, error.status ?? null, error.quota === true)
+        // 038：组级限流（同账号多 key 共享 RPS/额度）——冷却写到同组所有 key。
+        if (error?.scope === 'group') {
+          await pool.reportGroupLimited(
+            picked.account.id,
+            error?.accountRateLimited === true ? '' : model,
+            resetAtMs,
+            error.status ?? null,
+            error.quota === true,
+          ).catch(() => null)
+        }
         log(`[chat] 账号 ${picked.account.nickname} 对 ${model} 限流，换号重试`)
         continue
       }

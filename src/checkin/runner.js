@@ -117,7 +117,7 @@ function normalizeBuddyOutcome(outcome) {
 }
 
 /** 按渠道执行一次签到，返回统一结果。 */
-async function runProvider(providerId, account, log) {
+async function runProvider(providerId, account, log, now) {
   if (providerId === 'buddy') {
     const product = getProvider('buddy')
     if (product === null) return { kind: 'failed', message: '渠道未注册' }
@@ -125,7 +125,7 @@ async function runProvider(providerId, account, log) {
   }
   if (providerId === 'raccoon') {
     // 商汤不能自动领（上游有 TRACELESS 验证码），只查状态并给出人工入口。
-    const status = await fetchRaccoonClaimStatus(account.credential)
+    const status = await fetchRaccoonClaimStatus(account.credential, new Date(now))
     if (status.claimable === true) {
       return {
         kind: 'needs-manual',
@@ -299,7 +299,7 @@ export async function runCheckin(ctx, options = {}) {
 
       let outcome
       try {
-        outcome = await runProvider(providerId, account, log)
+        outcome = await runProvider(providerId, account, log, now)
       } catch (error) {
         outcome = { kind: 'failed', message: String(error?.message ?? error).slice(0, 200) }
       }

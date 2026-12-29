@@ -25,6 +25,7 @@ import { registerProvider, listProviders } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
 import { raccoonProvider } from './providers/raccoon.js'
 import { codeartsProvider } from './providers/codearts/index.js'
+import { sensenovaProvider } from './providers/sensenova.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -119,6 +120,7 @@ async function main() {
   registerProvider(buddyProvider)
   registerProvider(raccoonProvider)
   registerProvider(codeartsProvider)
+  registerProvider(sensenovaProvider)
 
   // 用量库。与账号池同目录，便于一起备份。
   const usageDb = openUsageDb(path.join(dataDir, 'usage.db'))

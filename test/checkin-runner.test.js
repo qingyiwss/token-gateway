@@ -368,16 +368,18 @@ test('商汤 setting_info 业务日不是今天：退回 bills 兜底判据', as
 test('bills 判据：created_at 今日且 points>0 才算今天发放', () => {
   const today = beijingDayKey(new Date(NOW))
   const base = { biz_type: 'daily_grant', points: 300 }
+  // 传入固定 now：todayGrantOf 默认取真实当前时间，跨日跑会错一天。
+  const at = item => todayGrantOf([item], new Date(NOW)).granted
 
-  assert.equal(todayGrantOf([{ ...base, created_at: `${today}T00:00:05+08:00` }]).granted, true)
+  assert.equal(at({ ...base, created_at: `${today}T00:00:05+08:00` }), true)
   // 0 积分的状态行不是发放记录
-  assert.equal(todayGrantOf([{ ...base, points: 0, created_at: `${today}T00:00:05+08:00` }]).granted, false)
+  assert.equal(at({ ...base, points: 0, created_at: `${today}T00:00:05+08:00` }), false)
   // created_at 优先于 grant_at：批次标记是昨天的，不算今天
-  assert.equal(todayGrantOf([{
+  assert.equal(at({
     ...base,
     created_at: '2026-12-27T23:59:00+08:00',
     grant_at: `${today}T00:00:05+08:00`,
-  }]).granted, false)
+  }), false)
   // 没有 created_at 时回退 grant_at（旧响应兼容）
-  assert.equal(todayGrantOf([{ ...base, grant_at: `${today}T00:00:05+08:00` }]).granted, true)
+  assert.equal(at({ ...base, grant_at: `${today}T00:00:05+08:00` }), true)
 })

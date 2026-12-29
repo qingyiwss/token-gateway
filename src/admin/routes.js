@@ -64,15 +64,40 @@ if (sub === '/accounts/import' && method === 'POST') {
   const items = Array.isArray(body) ? body : Array.isArray(body?.accounts) ? body.accounts : [body]
   const added = []
   const updated = []
+  // 038：一个账号多把 key——{ provider:'sensenova', group:'账号名', keys:['sk1','sk2'] }
+  // 会被展开成多条同 groupId 的账号；单条 { api_key } 保持原样。
+  const expanded = []
   for (const item of items) {
+    if (Array.isArray(item?.keys) && item.keys.length > 0) {
+      const providerId = String(item?.provider ?? body?.provider ?? 'sensenova')
+      const groupId = String(item?.group ?? item?.groupId ?? item?.nickname ?? providerId)
+      for (const key of item.keys) {
+        if (typeof key !== 'string' || key.trim() === '') continue
+        expanded.push({
+          provider: providerId,
+          // 039：表单里填的「账号名」就是 group；没单独给 nickname 时用它当展示名，
+          // 否则导入出来全是「未命名账号」，看不出属于哪个账号。
+          nickname: item?.nickname ?? groupId,
+          groupId,
+          credential: { api_key: key.trim() },
+        })
+      }
+      continue
+    }
+    expanded.push(item)
+  }
+  for (const item of expanded) {
     const credential = item?.credential ?? item
-    const providerId = String(item?.provider ?? body?.provider ?? 'buddy')
+    // 只给 api_key、没写 provider 的条目按 sensenova 处理（其它渠道不用 api_key）。
+    const providerId = String(item?.provider ?? body?.provider
+      ?? (typeof credential?.api_key === 'string' && credential.api_key !== '' ? 'sensenova' : 'buddy'))
     // 渠道不同，凭据形态不同：Buddy/Raccoon 是 access_token，CodeArts 是 AK/SK。
     // 认不出任何可用凭据的条目跳过，不静默导入一条永远调不通的账号。
     const hasToken = typeof credential?.access_token === 'string' && credential.access_token !== ''
     const hasAkSk = typeof credential?.ak === 'string' && credential.ak !== ''
       && typeof credential?.sk === 'string' && credential.sk !== ''
-    if (!hasToken && !hasAkSk) {
+    const hasApiKey = typeof credential?.api_key === 'string' && credential.api_key !== ''
+    if (!hasToken && !hasAkSk && !hasApiKey) {
       continue
     }
     if (!hasProvider(providerId)) continue
@@ -87,10 +112,26 @@ if (sub === '/accounts/import' && method === 'POST') {
     const existing = await pool.findByIdentity(identity)
     if (existing !== null) {
       await pool.replaceCredential(existing.id, credential)
-      updated.push({ id: existing.id, nickname: existing.nickname })
+      // 039：重复导入时如果之前没有展示名（或仍是占位名），用本次的账号名补上。
+      const groupName = item?.groupId ?? item?.group
+      let displayName = existing.nickname
+      if (typeof groupName === 'string' && groupName !== ''
+          && (existing.nickname === '未命名账号' || existing.nickname === '' || existing.nickname === undefined)) {
+        await pool.renameAccount(existing.id, groupName)
+        displayName = groupName
+      }
+      // 039：组的归属以本次导入为准（旧条目可能没有 groupId）。
+      if (typeof groupName === 'string' && groupName !== '') {
+        await pool.setGroupId(existing.id, groupName)
+      }
+      updated.push({ id: existing.id, nickname: displayName })
       continue
     }
-    const entry = toAccountEntry(credential, { nickname: item?.nickname, provider: providerId })
+    const entry = toAccountEntry(credential, {
+      nickname: item?.nickname ?? item?.groupId ?? item?.group,
+      provider: providerId,
+      groupId: item?.groupId ?? null,
+    })
     await pool.add(entry)
     added.push({ id: entry.id, nickname: entry.nickname })
   }

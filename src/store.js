@@ -138,12 +138,14 @@ export function newAccountId(provider = 'buddy') {
  * 拆成「凭据文件 + 索引文件」只增加不一致的机会，不带来隔离收益
  * （两者都会落同一块磁盘、同一个 root）。
  */
-export function toAccountEntry(credential, { nickname, enabled = true, provider = 'buddy' } = {}) {
+export function toAccountEntry(credential, { nickname, enabled = true, provider = 'buddy', groupId = null } = {}) {
   const now = Date.now()
   return {
     id: newAccountId(provider),
     // 渠道归属决定这个账号走哪个适配器。默认 buddy 保持旧调用方无需改动。
     provider: String(provider),
+    // 账号 × key：同一个上游账号下的多把 key 共用 groupId；单 key 渠道为 null。
+    groupId: groupId === null || groupId === undefined || String(groupId) === '' ? null : String(groupId),
     nickname: String(nickname ?? credential?.nickname ?? '') || '未命名账号',
     enabled,
     createdAt: now,
@@ -156,6 +158,8 @@ export function toAccountEntry(credential, { nickname, enabled = true, provider 
     restrictedErrorCode: null,
     restrictedAt: 0,
     restrictedReason: null,
+    // 038：RPS 类限流是账号级（同组所有 key 一起停），与只锁模型的 limits 分开存。
+    rateLimitedUntil: 0,
     // 037：每日签到状态（按北京时间日切换）。旧池没有这个字段时按 null 处理。
     checkin: null,
     authFailures: 0,

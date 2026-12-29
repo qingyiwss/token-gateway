@@ -122,7 +122,7 @@ async function raccoonGet(path, credential, timeoutMs = 25_000) {
  *
  * 这是**只读**操作，可以放心地按任意频率调用。
  */
-export async function fetchRaccoonClaimStatus(credential) {
+export async function fetchRaccoonClaimStatus(credential, now = new Date()) {
   // 主判据：setting_info
   const setting = await raccoonGet('/api/web/office/v3/setting_info', credential)
 
@@ -139,7 +139,7 @@ export async function fetchRaccoonClaimStatus(credential) {
     // 037：业务日缺失时只采信「已领」（保守，不会多发）；claimable 走 bills 兜底，
     // 避免把跨日残留的 claimable 当成今天可领。
     const businessIsToday = businessKnown
-      ? beijingDayKey(new Date(businessMs)) === beijingDayKey()
+      ? beijingDayKey(new Date(businessMs)) === beijingDayKey(now)
       : String(claim.status ?? '') === 'claimed'
     if (businessIsToday) {
       const status = String(claim.status ?? '')
@@ -165,7 +165,7 @@ export async function fetchRaccoonClaimStatus(credential) {
   if (bills.status !== 200) {
     return { claimable: null, reason: `查询失败 HTTP ${bills.status}` }
   }
-  const grant = todayGrantOf(billItems(bills.body))
+  const grant = todayGrantOf(billItems(bills.body), now)
   return grant.granted
     ? { claimable: false, enabled: true, points: 0, claimedPoints: grant.points, via: 'bills' }
     : { claimable: true, enabled: true, points: 0, via: 'bills', reason: '未在账单中找到今日发放' }

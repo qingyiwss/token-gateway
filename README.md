@@ -101,6 +101,17 @@ const r = await client.chat.completions.create({
 | `buddy` | CodeBuddy（企鹅） | 浏览器 OAuth，网关轮询收号 | 自动 |
 | `raccoon` | Raccoon（商汤） | 微信扫码 | 需人工（有滑块） |
 | `codearts` | CodeArts（华为云码道） | 浏览器授权后**粘贴回调链接** | 自动 |
+| `sensenova` | SenseNova（日日新 Token Plan） | **API Key 导入**（支持一账号多 key） | 无需签到 |
+
+SenseNova 的特殊之处：
+
+- **文档化接口，不是逆向**——`https://token.sensenova.cn/v1`，`Authorization: Bearer <API Key>`，
+  请求体按 OpenAI 格式直传；`/v1/models` 不可用时退回内置白名单，不会让模型目录变空。
+- **账号 × key**——同一个上游账号可以导入多把 key：`POST /admin/api/accounts/import`
+  传 `{ "provider": "sensenova", "group": "账号名", "keys": ["sk-1", "sk-2"] }`，
+  同组 key 共享 RPS/额度冷却（429 按文案分 rps / tpm / 额度墙）。单条
+  `{ "api_key": "sk-..." }` 也可直接导入（未写 provider 时按 sensenova 处理）。
+  管理台里也有入口：**添加账号 → SenseNova → 填账号名（可选）+ 每行一把 key**。
 
 CodeArts 的两点特殊之处：
 
