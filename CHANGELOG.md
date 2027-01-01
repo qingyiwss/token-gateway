@@ -1,3 +1,9 @@
+## [1.16.10] - 2027-01-01
+
+### Fixed / 修复
+
+- 账号余额查询失败不再只有笼统的「查询失败」：上游的失败原因经 `fetchCreditBalance` 的 `onError` 回调 → `Pool` 缓存 → `/admin/api/accounts` 的 `balanceError` 字段透传到账号页，显示状态码 + 上游描述（401 HTML 响应从 `WWW-Authenticate` 取 `error_description`，JSON 错误取 `message`/`msg`，网络异常给出原因），并区分「未注册渠道」「响应缺少 Accounts」等情况。只是诊断信息：余额或模型列表接口 401 不代表账号失效，不触发重登、不标受限（实测有 4 个 Buddy 账号对余额接口 401，同期对话照常消耗 token）。 · Balance-query failures are no longer shown as a bare "query failed": the upstream reason now flows from `fetchCreditBalance`'s `onError` callback through `Pool`'s balance cache to the `balanceError` field of `/admin/api/accounts` and onto the accounts page as status code + upstream description (401 HTML responses take `error_description` from `WWW-Authenticate`; JSON errors take `message`/`msg`; network errors report their cause), distinguishing unregistered providers and responses missing `Accounts`. Diagnostic only: a 401 from the balance or model-list endpoint does not mean the account is dead — it neither triggers re-login nor marks the account restricted (four Buddy accounts returned 401 on balance while chat kept consuming tokens normally).
+
 ## [1.16.9] - 2026-12-29
 
 ### Added / 新增
