@@ -128,7 +128,18 @@ const LOW_BALANCE_THRESHOLD = 1000
  */
 function balanceCell(account) {
   const b = account.balance
-  if (!b) return '<span class="muted">查询失败</span>'
+  if (!b) {
+    const failure = account.balanceError
+    const reason = typeof failure?.message === 'string' ? failure.message : ''
+    if (reason === '') return '<span class="muted">查询失败</span>'
+    const parts = []
+    if (failure.status !== undefined && failure.status !== null) parts.push(`HTTP ${failure.status}`)
+    if (failure.code !== undefined && failure.code !== null) parts.push(`code ${failure.code}`)
+    parts.push(reason)
+    const detail = parts.join(' · ')
+    return `<span class="muted" title="${escapeHtml(detail)}">查询失败</span>`
+      + `<div class="muted" style="font-size:11px;line-height:1.4;max-width:260px;word-break:break-word">${escapeHtml(detail)}</div>`
+  }
   const total = Number(b.total ?? 0)
 
   // 0 也走红色档，但额外标出「0」更醒目

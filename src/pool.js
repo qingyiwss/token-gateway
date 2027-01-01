@@ -285,7 +285,7 @@ export class Pool {
   #slotFlushAt = new Map()
   #slotTimers = new Map()
 
-  /** 余额缓存：accountId → { at, value }。value 为 null 表示查询失败。 */
+  /** 余额缓存：accountId → { at, value, error? }。value 为 null 表示查询失败，error 是失败原因（仅展示用）。 */
   #balances = new Map()
 
   /**
@@ -303,22 +303,33 @@ export class Pool {
     }
 
     let value = null
+    let error = null
+    const gotError = detail => {
+      error = {
+        ...(Number.isInteger(detail?.status) ? { status: detail.status } : {}),
+        ...(detail?.code !== undefined && detail?.code !== null ? { code: detail.code } : {}),
+        message: String(detail?.message ?? '').slice(0, 200) || '未知原因',
+      }
+    }
     try {
       if (this.#balanceLookup !== null) {
-        value = await this.#balanceLookup(account)
-        this.#balances.set(account.id, { at: now, value })
-        return value
+        value = await this.#balanceLookup(account, { onError: gotError })
+      } else {
+        // 按账号归属的渠道查余额。未注册的渠道（降级插件后残留的账号）直接当查询失败，
+        // 不让它阻断选号。
+        const providerId = String(account.provider ?? 'buddy')
+        if (hasProvider(providerId)) {
+          value = await getProvider(providerId).fetchBalance(account.credential, { onError: gotError })
+        } else {
+          gotError({ message: `渠道 ${providerId} 未注册` })
+        }
       }
-      // 按账号归属的渠道查余额。未注册的渠道（降级插件后残留的账号）直接当查询失败，
-      // 不让它阻断选号。
-      const providerId = String(account.provider ?? 'buddy')
-      if (hasProvider(providerId)) {
-        value = await getProvider(providerId).fetchBalance(account.credential)
-      }
-    } catch {
+    } catch (caught) {
       value = null
+      gotError({ message: `余额查询异常：${caught?.message ?? caught}` })
     }
-    this.#balances.set(account.id, { at: now, value })
+    if (value !== null) error = null
+    this.#balances.set(account.id, { at: now, value, error })
     return value
   }
 
@@ -472,6 +483,16 @@ export class Pool {
       accounts.map(async account => [account.id, await this.#balanceOf(account)]),
     )
     return new Map(entries)
+  }
+
+  /**
+   * 余额查询失败的原因（给管理台解释「查询失败」用）。
+   *
+   * 只读缓存，不发起请求；查询成功、尚未查询、或渠道没报告原因时返回 null。
+   * 这是展示信息：不要把它当成账号失效的依据（有的渠道余额 401 但聊天照常）。
+   */
+  balanceError(accountId) {
+    return this.#balances.get(String(accountId))?.error ?? null
   }
 
   /** 账号此刻是否「因需重新登录而被冷却」。冷却到期即恢复参选。 */

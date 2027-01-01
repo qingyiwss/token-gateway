@@ -71,8 +71,8 @@ export const buddyProvider = {
     return fetchModels(credential)
   },
 
-  async fetchBalance(credential) {
-    return fetchCreditBalance(credential)
+  async fetchBalance(credential, opts) {
+    return fetchCreditBalance(credential, opts)
   },
 
   /**

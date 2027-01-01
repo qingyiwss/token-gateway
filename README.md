@@ -321,7 +321,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `GET /v1/models` | accessKey | 可对话模型（已滤掉内部别名）|
 | `POST /v1/chat/completions` | accessKey | 对话，流式/非流式 |
 | `GET /admin` | — | 管理台页面 |
-| `GET /admin/api/accounts` | adminKey | 账号列表（脱敏，不含凭据；含余额/今日消耗/槽位/受限状态）|
+| `GET /admin/api/accounts` | adminKey | 账号列表（脱敏，不含凭据；含余额/今日消耗/槽位/受限状态）；余额查不到时 `balanceError` 给出上游原因（`{ status?, code?, message }`，仅作展示，不代表账号失效）|
 | `POST /admin/api/accounts/import` | adminKey | 批量导入凭据 |
 | `POST /admin/api/accounts/:id/enabled` | adminKey | 启停单账号 |
 | `POST /admin/api/accounts/:id/refresh` | adminKey | 立即续期 |

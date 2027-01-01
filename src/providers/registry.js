@@ -23,7 +23,8 @@
  * @property {(credential) => Promise<object[]>} fetchModels
  *   拉模型目录，返回归一化后的模型数组。
  * @property {(credential, opts) => Promise<object|null>} fetchBalance
- *   查余额。失败返回 null，不抛。
+ *   查余额。失败返回 null，不抛。可选读 `opts.onError(detail)` 报告失败原因
+ *   `{ status?, code?, message }`（仅供管理台展示）；不调用它也不会出错。
  * @property {() => Promise<{state: string, authUrl: string}>} beginLogin
  *   发起登录，返回可展示给用户的 URL/二维码内容与轮询用的 state。
  * @property {(state) => Promise<object|null>} pollLogin

@@ -61,6 +61,9 @@ export async function accounts(ctx, req, res) {
   const enriched = accounts.map(account => {
     const spend = today.byAccount.get(todayAccountKey(account.provider, account.nickname)) ?? null
     const balance = balances.get(account.id) ?? null
+    // 余额失败时把上游给的原因一并带上，管理台不再只显示笼统的「查询失败」。
+    // 只是展示信息：查余额 401 不代表账号不能聊天，别据此标 needsRelogin。
+    const balanceError = balance === null && account.enabled !== false ? (pool.balanceError(account.id) ?? null) : null
     const credit = spend?.credit || 0
     // 本地已上报 credit 时不覆盖；只给 0 的商汤账号用账单扣分兜底。
     const billSpend = billSpendById.get(account.id)
@@ -83,6 +86,7 @@ export async function accounts(ctx, req, res) {
         // buddy 的逐包到期时刻（商汤没有 packages，走下面的 ledger）
         nextExpireAt: nextPackageExpireAt(balance),
       },
+      balanceError,
       // 030：商汤账号附上台账摘要（最近到期 / 在期积分 / 批次数），前端据此解释交班。
       ledger: account.provider === 'raccoon' ? pool.ledgerSummary(account.id) : null,
     }

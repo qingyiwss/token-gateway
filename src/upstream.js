@@ -699,6 +699,38 @@ function round2(value) {
 }
 
 /**
+ * 从上游错误响应体里提炼一句可展示的原因（不翻 HTML）。
+ *
+ * 上游的 JSON 错误字段不统一：有 message / msg / error / error_description，
+ * 还有的包在 error.message 里。取第一个非空字符串，限制长度避免撑爆管理台。
+ */
+function upstreamFailureMessage(body) {
+  if (body === null || typeof body !== 'object') return ''
+  const candidates = [
+    body.message,
+    body.msg,
+    body.error_description,
+    typeof body.error === 'string' ? body.error : body.error?.message,
+    body?.data?.message,
+  ]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim().slice(0, 200)
+  }
+  return ''
+}
+
+/**
+ * 401 的原因藏在 WWW-Authenticate 头里（APISIX：Bearer realm="copilot",
+ * error="invalid_token", error_description="Session has been revoked, ..."）。
+ * 响应体是 HTML，不能原样搬到界面上，所以优先取这里。
+ */
+function headerAuthMessage(header) {
+  if (typeof header !== 'string' || header === '') return ''
+  const matched = /error_description="([^"]+)"/i.exec(header) ?? /error="([^"]+)"/i.exec(header)
+  return matched ? matched[1].trim().slice(0, 200) : ''
+}
+
+/**
  * 查一个账号的积分余额。
  *
  * 返回 `{ total, expiring, permanent, packages, expiredTotal }`：
@@ -707,8 +739,18 @@ function round2(value) {
  * - `permanent` 不会很快过期的部分
  *
  * 失败返回 `null`（不抛）——余额查询失败不该阻断选号，只是少一个判据。
+ * 传入 `onError(detail)` 可拿到失败原因 `{ status?, code?, message }`，供管理台解释
+ * 「为什么查询失败」；它只用于展示，不代表账号失效（实测有账号余额 401 但聊天正常）。
  */
-export async function fetchCreditBalance(credential, { timeoutMs = 30_000 } = {}) {
+export async function fetchCreditBalance(credential, { timeoutMs = 30_000, onError = null } = {}) {
+  const notify = detail => {
+    if (typeof onError !== 'function') return
+    try {
+      onError(detail)
+    } catch {
+      // 诊断信息是附加产物：回调自身出错也不能影响余额查询的 null 约定。
+    }
+  }
   const controller = AbortSignal.timeout(timeoutMs)
   let response
   try {
@@ -733,16 +775,47 @@ export async function fetchCreditBalance(credential, { timeoutMs = 30_000 } = {}
       body: '{}',
       signal: controller,
     })
-  } catch {
+  } catch (error) {
+    notify({ message: error?.name === 'TimeoutError' ? '请求超时' : (String(error?.message ?? '') || '网络请求失败') })
     return null
   }
 
-  if (!response.ok) return null
+  if (!response.ok) {
+    // 自己读文本再解析：APISIX 的 401 正文是 HTML，原因是响应头；JSON 错误则取 message。
+    const text = await response.text().catch(() => '')
+    let body = null
+    if (text !== '') {
+      try {
+        body = JSON.parse(text)
+      } catch {
+        // 非 JSON 正文（HTML / 纯文本）不原样展示。
+      }
+    }
+    const message = upstreamFailureMessage(body)
+      || String(headerAuthMessage(response.headers?.get?.('www-authenticate')))
+      || String(response.statusText ?? '')
+      || `HTTP ${response.status}`
+    notify({
+      status: response.status,
+      ...(body !== null && body.code !== undefined && body.code !== null ? { code: body.code } : {}),
+      message,
+    })
+    return null
+  }
   const body = await response.json().catch(() => null)
-  if (body === null || Number(body.code) !== 0) return null
+  if (body === null || Number(body.code) !== 0) {
+    notify({
+      ...(body !== null && body.code !== undefined && body.code !== null ? { code: body.code } : {}),
+      message: upstreamFailureMessage(body) || (body === null ? '响应不是合法 JSON' : '上游返回非 0 code'),
+    })
+    return null
+  }
 
   const accounts = body?.data?.Response?.Data?.Accounts
-  if (!Array.isArray(accounts)) return null
+  if (!Array.isArray(accounts)) {
+    notify({ message: '响应缺少 Accounts 字段' })
+    return null
+  }
 
   const packages = accounts.map(parseCreditPackage)
   const now = Date.now()

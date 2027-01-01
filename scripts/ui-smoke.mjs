@@ -34,6 +34,8 @@ const todayKey = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10)
 const buddyAccounts = [
   { id: 'buddy-a', nickname: '测试甲', provider: 'buddy', enabled: true, shift: 'holder', slotSpent: 37, slotStep: 100, todayCredit: 37, todayRequests: 20, checkin: { date: todayKey, kind: 'claimed', points: 100, at: now - 60000 }, balance: { total: 400, expiring: 400, permanent: 0, activePackageCount: 1, nextExpireAt: now + 2 * 86400000 } },
   { id: 'buddy-b', nickname: '测试乙', provider: 'buddy', enabled: true, shift: 'waiting', slotSpent: 0, slotStep: 100, todayCredit: 0, todayRequests: 0, balance: { total: 300, expiring: 0, permanent: 300, activePackageCount: 1 }, quotaExhaustedUntil: now + 3600 * 1000 },
+  // 余额查询失败：管理台要显示上游原因，而不是只有笼统的「查询失败」。
+  { id: 'buddy-c', nickname: '测试丙', provider: 'buddy', enabled: true, shift: 'waiting', slotSpent: 0, slotStep: 100, todayCredit: 0, todayRequests: 0, balance: null, balanceError: { status: 401, message: 'Session has been revoked, please login again' } },
 ]
 const raccoonAccounts = [
   { id: 'raccoon-a', nickname: '商汤甲', provider: 'raccoon', enabled: true, shift: 'holder', slotSpent: 120, slotStep: 300, todayCredit: 120, todayRequests: 3, balance: { total: 900, expiring: 900, permanent: 0, activePackageCount: 1 }, ledger: { nextExpireAt: now + 86400000, expiringPoints: 900, lots: 2 } },
@@ -264,6 +266,8 @@ check('账号页显示额度耗尽恢复时间', exhausted.value === true)
 // buddy 的包到期：balance.nextExpireAt 应渲染出「最早 … 到期」标签（商汤那条来自 ledger，多一个）
 const buddyExpiry = await evaluate("document.querySelector('#accounts').textContent.includes('最早')")
 check('账号页显示 buddy 最早包到期', buddyExpiry.value === true)
+const balanceFailure = await evaluate("(() => { const text = document.querySelector('#accounts').textContent; return text.includes('查询失败') && text.includes('HTTP 401') && text.includes('Session has been revoked, please login again') })()")
+check('余额查询失败显示上游原因（状态码 + 描述）', balanceFailure.value === true, String(balanceFailure.value))
 
 // 037：账号行要能看出今日签到结果（runner 写进账号池的 checkin 字段）。
 const checkinTag = await evaluate("document.querySelector('#accounts').textContent.includes('今日已领')")
