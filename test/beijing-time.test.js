@@ -51,7 +51,9 @@ test('032：reportLimited 写进账号 lastError 的时刻按北京时间显示'
     const now = Date.now()
     const beijingNow = new Date(now + 8 * 3600_000)
     const nextDay = new Date(Date.UTC(beijingNow.getUTCFullYear(), beijingNow.getUTCMonth(), beijingNow.getUTCDate() + 1))
-    const expected = `${nextDay.getUTCFullYear()}/${String(nextDay.getUTCMonth() + 1).padStart(2, '0')}/${String(nextDay.getUTCDate()).padStart(2, '0')} 00:00:00`
+    // zh-CN 的 toLocaleString 月/日不补零（2027/1/2 00:00:00），跨月跨年后个位数日期会
+    // 让写死补零格式的断言误报；这里按实际格式校验日期与时刻。
+    const expected = `${nextDay.getUTCFullYear()}/${nextDay.getUTCMonth() + 1}/${nextDay.getUTCDate()} 00:00:00`
     assert.ok(quotaAccount.lastError.includes(expected), '额度 lastError 应为北京时间次日 0 点（' + expected + '）：' + quotaAccount.lastError)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
