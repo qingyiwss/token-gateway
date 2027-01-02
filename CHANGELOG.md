@@ -1,3 +1,16 @@
+## [1.20.0] - 2027-01-02
+
+### Added / 新增
+
+- 管理台全新浅色极简界面与总览首页（047）：样式独立拆分、侧边栏重组为「监控 / 资源 / 系统」三组 8 项（兼容旧 hash）；新增默认总览页展示 KPI 指标条、渠道健康状态与活跃会话粘性表，支持一键解绑指定会话（`GET /admin/api/sessions`、`DELETE /admin/api/sessions/:key`）；「添加账号」与「选号规则」收入右侧抽屉。 · Redesigned light admin console and Overview dashboard (047): extracted external stylesheet, reorganized sidebar into Monitoring / Resources / System (preserving legacy hash routes); added default Overview with KPI bar, channel health strip, and live sticky-session table with one-click unbind (`GET /admin/api/sessions`, `DELETE /admin/api/sessions/:key`); moved account onboarding and routing guide into slide-over drawers.
+- Windows 本机托盘守护与开机自启脚本（046）：新增零依赖 WinForms 系统托盘与无窗口启动脚本，支持健康探测与异常自动拉起。 · Zero-dependency Windows tray launcher and auto-start scripts (046): added WinForms system tray monitor with health probing and automatic restart.
+
+### Fixed / 修复
+
+- Windows 原子写入加固（046）：统一封装带退避重试与残留 `.tmp` 清理的原子写入，消除 Windows 杀软/索引锁文件导致的 `EPERM`/`EBUSY` 写入失败。 · Hardened atomic file writes on Windows (046): unified atomic write helper with exponential backoff retries and `.tmp` cleanup to prevent `EPERM`/`EBUSY` failures under file locks.
+- 流式完结误记 `499 client_aborted`（046）：上游已输出 `[DONE]` 后客户端提前关闭连接不再被记为异常中断。 · False `499 client_aborted` after stream completion (046): client disconnect after receiving `[DONE]` is now recorded as a normal completion.
+- Combo 兜底通道按最快过期优先排序（046）：兜底成员按可用账号的最早积分到期时间排序，优先消耗临期额度。 · Combo fallback ordering by earliest expiry (046): fallback members now prefer channels with the soonest-expiring quota.
+
 ## [1.19.0] - 2027-01-02
 
 ### Added / 新增
