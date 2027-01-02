@@ -259,6 +259,53 @@ test('044 活跃窗：单会话并发只排队不跳号', async () => {
   } finally { await ctx.close() }
 })
 
+test('044 商汤粘性首选最小间隔边界：分类与取 nowMs 之间跨过 resetAt 仍能等到原账号', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-session-race-'))
+  const store = new Store(path.join(dir, 'accounts.json'))
+  const entries = [0, 1, 2].map(i => toAccountEntry(
+    { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 6 * 3600_000), nickname: String.fromCharCode(65 + i), user_id: `uid-${i}` },
+    { nickname: String.fromCharCode(65 + i), provider: 'raccoon' },
+  ))
+  await store.mutate(state => ({ ...state, accounts: entries }))
+  const settings = { raccoonMaxConcurrency: 3, raccoonMinIntervalMs: 150, raccoonQueueTimeoutMs: 300 }
+  const pool = new Pool({ store, config: { load: async () => settings } })
+  const affinityOpts = {
+    get preferredAccountId() { return entries[0].id },
+    get avoidAccountId() { return null },
+    activeAccountCounts: () => new Map(),
+    onReserve: () => 'lease',
+    onCancel: () => {},
+  }
+  const realNow = Date.now
+  try {
+    const first = await pool.pick('flash', new Set(), 'raccoon', { sessionAffinity: affinityOpts })
+    pool.release(first.account.id)
+    // 复现 CI 慢机时钟抖动：判定「被节流」的 now 在 resetAt 之前一毫秒，
+    // 随后计算 wakeAt 的 nowMs 已越过 resetAt。旧实现按 wakeAt > nowMs 过滤，
+    // 会丢掉有限唤醒退化成睡满 remaining 并误报超时。
+    const pickAt = Math.floor(realNow())
+    let hash = 0
+    for (const ch of String(first.account.id)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0
+    const jitter = ((hash % 1000) / 1000) * 0.25
+    const resetCeil = Math.ceil(pickAt + 150 * (1 + jitter))
+    // 第一次读时钟（分类节流）落在 resetAt 前一毫秒，之后立即越过 resetAt。
+    let firstRead = true
+    Date.now = () => {
+      if (firstRead) { firstRead = false; return resetCeil - 1 }
+      return resetCeil + 1
+    }
+    const second = await pool.pick('flash', new Set(), 'raccoon', { sessionAffinity: affinityOpts })
+    Date.now = realNow
+    assert.ok(second !== null, '跨过 resetAt 的那一毫秒不应睡满预算后误报超时')
+    assert.equal(second.account.id, entries[0].id, '等到最小间隔后仍打原账号')
+    pool.release(second.account.id)
+  } finally {
+    Date.now = realNow
+    await pool.flushSlots?.()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('044 商汤粘性首选遇最小间隔：等待原账号，超时 429 不跳号', async () => {
   const ctx = await setup({
     accounts: 3,

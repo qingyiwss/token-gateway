@@ -1251,7 +1251,10 @@ export class Pool {
         }
         // 若等待的主要原因是「间隔未到」而不是「在途满」，到点就重试，不当作超时。
         const nowMs = Date.now()
-        const wakeAt = busy.reduce((min, entry) => (entry.wakeAt > nowMs ? Math.min(min, entry.wakeAt) : min), Infinity)
+        // 只按「有没有有限唤醒时刻」区分节流与在途满；不能再用 wakeAt > nowMs 过滤——
+        // 判定节流与这里取 nowMs 之间时钟可能已越过 resetAt，过滤掉会让有限唤醒退化成
+        // Infinity，把「已到点可重试」拖成睡满整个 remaining 后误报 429。
+        const wakeAt = busy.reduce((min, entry) => (entry.wakeAt > 0 ? Math.min(min, entry.wakeAt) : min), Infinity)
         const waitMs = Number.isFinite(wakeAt) ? Math.max(1, Math.min(remaining, wakeAt - nowMs)) : remaining
         const outcome = await this.#waitForSlot(signal, waitMs)
         if (outcome === 'timeout' && waitMs < remaining) continue
