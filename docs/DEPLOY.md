@@ -182,7 +182,7 @@ systemctl reload caddy
 
 ```nginx
 # ⚠️ SSE 必须关缓冲，且 read timeout 要长
-location /v1/chat/completions {
+location ~ ^/v1/(chat/completions|responses)$ {
     proxy_pass http://127.0.0.1:8327;
     proxy_buffering off;
     proxy_cache off;
@@ -204,7 +204,7 @@ location / {
 ### 其它代理
 
 任何支持「流式透传 + 不缓冲」的反向代理都行。
-判断标准：请求 `/v1/chat/completions` 且 `stream: true` 时，
+判断标准：请求 `/v1/chat/completions` 或 `/v1/responses` 且 `stream: true` 时，
 内容应该**逐块到达**而不是最后一次性到。
 
 ---

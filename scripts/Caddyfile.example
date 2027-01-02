@@ -16,7 +16,7 @@ gateway.example.com {
 	# 不加 flush_interval -1，Caddy 会把流式 chunk 攒起来再一次性发出，
 	# 调用方看到的是「等很久 → 全部内容突然出现」而不是逐字流式。
 	# 对 agent 场景这是致命的：超时判定、增量渲染全都会失效。
-	@sse path /v1/chat/completions
+	@sse path /v1/chat/completions /v1/responses
 	handle @sse {
 		reverse_proxy 127.0.0.1:8327 {
 			flush_interval -1

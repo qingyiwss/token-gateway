@@ -127,7 +127,7 @@ export async function pauseChannelOnRestricted(ctx, channelId, error) {
 }
 
 export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
-  const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings } = chatCtx
+  const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn = relay } = chatCtx
   const { pool, comboStore, channelStore, config, log, models, store } = ctx
   const name = comboNameOf(model)
   // 036：客户端主动断开（任何阶段）统一记 client_aborted：ok=1、status=499，不算上游失败。
@@ -295,7 +295,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             if (delay > 0) await sleepAbortable(delay, signal)
           }
         }
-        const outcome = await relay(response, res, wantsStream, step.model, {
+        const outcome = await relayFn(response, res, wantsStream, step.model, {
           startedAt,
           // 036：客户端断开时 relay 记 client_aborted，不再写 502 upstream_error。
           signal,

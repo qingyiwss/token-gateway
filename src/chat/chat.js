@@ -32,9 +32,10 @@ import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 /**
  * 处理一次对话：找模型归属渠道 → 选号 → 调上游 → 出错换号重试 → relay 透传。
  */
-export async function handleChat(ctx, req, res, body, tenant) {
+export async function handleChat(ctx, req, res, body, tenant, options = {}) {
   const { config, pool, usageDb, store, channelStore, log } = ctx
   const { listModels } = ctx.models
+  const relayFn = typeof options?.relay === 'function' ? options.relay : relay
   const model = typeof body.model === 'string' ? body.model.trim() : ''
   const clientName = String(req.headers['x-client-name'] ?? '').slice(0, 64) || 'unknown'
   const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -164,7 +165,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
   // 选了 combo 就等于声明「同意在这组成员里选一个」，因此这里的跨模型
   // 切换是被允许的——它与「直接指定模型时绝不偷换」并不冲突。
   if (isComboModel(model)) {
-    await handleComboChat(ctx, req, res, body, tenant, { model, clientName, requestId, startedAt, track, wantsStream, signal, settings })
+    await handleComboChat(ctx, req, res, body, tenant, { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn })
     return
   }
   // ── 普通请求：选号 → 换号重试 ────────────────────────────
@@ -287,7 +288,7 @@ export async function handleChat(ctx, req, res, body, tenant) {
       // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
       // 502，下游据此重试 → 再烧一次额度；而且 relay 从未执行，上游响应体
       // 既不消费也不取消，连接悬空。
-      const outcome = await relay(response, res, wantsStream, model, {
+      const outcome = await relayFn(response, res, wantsStream, model, {
         startedAt,
         // 036：客户端断开（res close）要让 relay 知道，才能记 client_aborted 而不是 502。
         signal,

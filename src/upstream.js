@@ -15,6 +15,7 @@
  */
 import { jwtPayload, maskPhone, phoneFromCredential } from './shared/identity.js'
 export { jwtPayload, maskPhone, phoneFromCredential } from './shared/identity.js'
+import { PRESERVE_INSTRUCTIONS } from './shared/message-marks.js'
 
 export const ENDPOINT = (() => {
   const override = String(process.env.CBG_UPSTREAM_BASE ?? '').trim()
@@ -311,7 +312,7 @@ const MAX_TOKENS_CAP = 64_000
  */
 export async function chat(credential, body, { signal, timeoutMs } = {}) {
   const wire = { ...body, stream: true }
-  wire.messages = Array.isArray(wire.messages) ? wire.messages.map(neutralizeSystem) : []
+  wire.messages = prepareCodebuddyMessages(wire.messages)
   if (wire.prompt_cache_key === undefined) {
     wire.prompt_cache_key = randomKey()
   }
@@ -393,6 +394,56 @@ export function neutralizeSystem(message) {
     }
   }
   return { ...normalized, content: NEUTRAL_SYSTEM }
+}
+
+/** 提取消息 content 里的纯文本（字符串或 content parts 数组）。 */
+function messageText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(part => {
+      if (typeof part === 'string') return part
+      if (part !== null && typeof part === 'object' && typeof part.text === 'string') return part.text
+      return ''
+    })
+    .join('')
+}
+
+/**
+ * CodeBuddy 渠道的消息规范化：所有 system 槽位照旧换成中性文案过检测，
+ * 但 Responses 转换层标记过的 instructions/developer 原文要前插到首条 user 消息里，
+ * 避免 Codex 的工作区规则、AGENTS.md 和工具说明被覆盖丢失。
+ */
+export function prepareCodebuddyMessages(messages) {
+  if (!Array.isArray(messages)) return []
+  const originals = []
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue
+    if (message[PRESERVE_INSTRUCTIONS] !== true) continue
+    const text = messageText(message.content)
+    if (text.trim() !== '') originals.push(text)
+  }
+  const normalized = messages.map(neutralizeSystem)
+  if (originals.length === 0) return normalized
+
+  const preamble = originals.join('\n\n')
+  const index = normalized.findIndex(message =>
+    message !== null && typeof message === 'object' && message.role === 'user')
+  if (index === -1) {
+    normalized.push({ role: 'user', content: preamble })
+    return normalized
+  }
+  const user = normalized[index]
+  let content
+  if (Array.isArray(user.content)) {
+    content = [{ type: 'text', text: preamble }, ...user.content]
+  } else if (typeof user.content === 'string') {
+    content = user.content === '' ? preamble : `${preamble}\n\n${user.content}`
+  } else {
+    content = preamble
+  }
+  normalized[index] = { ...user, content }
+  return normalized
 }
 
 function randomKey() {

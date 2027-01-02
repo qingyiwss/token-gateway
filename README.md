@@ -2,7 +2,7 @@
 
 把多个账号的池子，包装成一个 **OpenAI 兼容的反向代理**。
 
-一个进程，多个账号，对外只暴露标准 `/v1/chat/completions`。任何支持 OpenAI 协议的
+一个进程，多个账号，对外只暴露标准 `/v1/chat/completions` 与 `/v1/responses`。任何支持 OpenAI 协议的
 客户端、agent 框架、SDK 都能直接接进来，不需要知道背后有几个账号、哪个被限流了。
 
 ```
@@ -83,11 +83,16 @@ const r = await client.chat.completions.create({
 |---|---|
 | `GET /v1/models` | 列出可对话模型，含上下文窗口、计费倍率、促销价 |
 | `POST /v1/chat/completions` | 流式 / 非流式 |
+| `POST /v1/responses` | 流式 / 非流式；面向 Codex CLI（`wire_api = "responses"`）等 Responses 客户端，文本与函数工具可用 |
 | `reasoning_content` | 思考内容透传，不丢 |
 | 推理档位 | 请求未指定 `reasoning_effort` 时默认按中档 `medium` 下发（显式指定以调用方为准）；`/v1/models` 声明各模型可用档位 |
 | `tool_calls` | 工具调用透传，含增量分片聚合 |
 | 多账号负载均衡 | 见下文 |
 | Web 管理台 | 流转总览、账号管理、添加账号、租户、组合路由、用量、模型清单、接入方式、通道参数、通知 |
+
+Responses API 通过把请求转成 Chat Completions 复用现有账号池、组合路由、重试与用量记录；
+目前不做服务端状态存储，`previous_response_id`、`store` 不生效，网络搜索、namespace 等内置工具忽略，只转换顶层 `function` 工具。
+Codex 的 `instructions` / `developer` 原文会在 CodeBuddy 渠道前插到首条用户消息（系统槽位仍保持中性化），其他渠道按普通 system 消息下发。
 
 ---
 
@@ -327,6 +332,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `GET /health` | 无 | 服务状态 + 账号健康摘要 |
 | `GET /v1/models` | accessKey | 可对话模型（已滤掉内部别名）|
 | `POST /v1/chat/completions` | accessKey | 对话，流式/非流式 |
+| `POST /v1/responses` | accessKey | Responses 协议（文本 / `function` 工具，流式/非流式）|
 | `GET /admin` | — | 管理台页面 |
 | `GET /admin/api/accounts` | adminKey | 账号列表（脱敏，不含凭据；含余额/今日消耗/槽位/受限状态）；余额查不到时 `balanceError` 给出上游原因（`{ status?, code?, message }`，仅作展示，不代表账号失效）|
 | `POST /admin/api/accounts/import` | adminKey | 批量导入凭据 |

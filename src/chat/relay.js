@@ -12,7 +12,7 @@ import { absorbUsage } from './usage-sink.js'
 export { absorbUsage }
 
 /** 019：把 in-band/JSON 错误体里的排队信息转成可重试的 queued 错误。 */
-function queuedErrorFrom(value, status) {
+export function queuedErrorFrom(value, status) {
   const parsed = parseQueuedError(value)
   if (parsed === null) return null
   const error = new UpstreamError('上游排队中', {
@@ -51,7 +51,7 @@ function detectInbandError(text) {
  * `{error: {message, code}}`（通用错误）。正常帧一定带 `choices`，所以
  * 只要没有 choices 又有 code/error，就按错误处理。
  */
-function inbandOfObject(chunk) {
+export function inbandOfObject(chunk) {
   if (chunk === null || typeof chunk !== 'object') return null
   if (Array.isArray(chunk.choices) && chunk.choices.length > 0) return null
   const hasError = chunk.error !== undefined && chunk.error !== null

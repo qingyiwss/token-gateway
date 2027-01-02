@@ -16,6 +16,7 @@ import { createBillingContext } from './billing.js'
 import { bearerOf, corsHeaders, json, openAiError, readJson } from './shared/http.js'
 import { createModelCatalog } from './chat/models.js'
 import { handleChat } from './chat/chat.js'
+import { handleResponses } from './chat/responses.js'
 import { handleAdmin } from './admin/routes.js'
 import { serveAdminPage, serveVendorAsset, serveAdminAsset } from './admin/static.js'
 
@@ -88,7 +89,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
       return
     }
 
-    if (routePath === '/v1/chat/completions') {
+    if (routePath === '/v1/chat/completions' || routePath === '/v1/responses') {
       const tenant = requireTenant(req, res)
       if (tenant === null) return
       if (!runtime.enabled) {
@@ -100,7 +101,11 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         openAiError(res, 400, 'invalid_request_error', '请求体不是合法 JSON')
         return
       }
-      await handleChat(ctx, req, res, body, tenant)
+      if (routePath === '/v1/responses') {
+        await handleResponses(ctx, req, res, body, tenant)
+      } else {
+        await handleChat(ctx, req, res, body, tenant)
+      }
       return
     }
 
