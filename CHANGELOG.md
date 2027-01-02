@@ -1,3 +1,14 @@
+## [1.22.0] - 2027-01-02
+
+### Changed / 变更
+
+- 账号池「主号进度 + 活跃会话」重构（049）：渠道头部的旧大绿标签改为紧凑「默认主号 + 迷你进度条 + 步长数字」；账号行状态列移除过时的「排队」标签，主号改用简洁 `主号` 徽章 + 48px 迷你进度条，并复用 `/admin/api/sessions` 为承载活跃会话的账号展示可点击的 `N 活跃会话` 徽章（一键直达总览页会话表）。 · Modernized Accounts slot progress and live session badges (049): replaced legacy slot tags with a compact default-holder chip and 48px progress bar in channel headers; removed the obsolete "waiting" tag in account rows, switched active holders to a concise holder badge with inline progress bar, and surfaced clickable `N active sessions` badges jumping straight to the Overview sessions table.
+- 精简并对齐站内规则说明（049）：规则抽屉从 ~180 行压缩为 4 块一屏速查（选号 4 步主链路、组合路由 3 条规则、6 行异常风控速查表、3 条关键提醒），全面对齐 4 渠道、044 会话粘性与错峰占槽、045 推理档位归一及 046 兜底排序现状；同步精简组合路由页与系统设置页的重复说明。 · Streamlined and updated in-app routing rules (049): condensed the rules drawer from ~180 lines into four scannable sections aligned with all 4 providers, 044 session stickiness/staggering, 045 effort normalization, and 046 fallback expiry ordering; trimmed duplicated copy on the Combos and Settings pages.
+
+### Fixed / 修复
+
+- 左侧导航栏按钮靠左对齐（049）：为 `.nav button` 显式补充 `justify-content: flex-start`，修复无计数角标的菜单项被全局按钮居中样式覆盖的问题，统一品牌标题、分组标签与导航项的左对齐基线。 · Left-aligned sidebar navigation items (049): added `justify-content: flex-start` to `.nav button` so items without count badges no longer inherit global button centering, aligning brand, group labels, and nav buttons on the same left axis.
+
 ## [1.21.0] - 2027-01-02
 
 ### Added / 新增
