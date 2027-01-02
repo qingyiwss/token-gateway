@@ -11,7 +11,7 @@ const VIEW_REFRESH = {
   combos: () => void loadCombos(),
   usage: () => void loadUsage(),
   access: () => void loadChannels(),
-  settings: () => void loadChannelSettings(),
+  settings: () => { void loadChannelSettings(); void loadSessionSettings() },
   notify: () => void loadNotifySettings(),
 }
 
@@ -63,7 +63,7 @@ function paintNavCounts() {
 }
 
 const state = {
-  adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [],
+  adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [], sessionSettings: null,
   pollTimer: null, billsTimer: null, billsRetries: 0, serviceEnabled: true, flowWall: null,
   flow: {
     summary: null, groupsByModel: [],
@@ -173,5 +173,4 @@ function leave() {
   $('adminKey').value = ''
   $('adminKey').focus()
 }
-
 

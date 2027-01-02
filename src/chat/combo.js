@@ -12,7 +12,7 @@
  *   否则用量页看不出钱花在哪
  * - 全部失败才报错，且错误里说明试过哪些
  */
-import { comboNameOf, planComboAttempts } from '../combo.js'
+import { comboNameOf, planComboAttempts, pickWeighted } from '../combo.js'
 import { getProvider, hasProvider } from '../providers/registry.js'
 import { QUEUE_MAX_DELAY_MS } from '../providers/raccoon.js'
 import { checkModelAllowed } from '../tenant.js'
@@ -25,6 +25,57 @@ import {
   capacityRetryDelaysOf,
   observeSuspect,
 } from './channel-guard.js'
+
+function memberKeyOf(provider, model) {
+  return `${provider}\u0000${model}`
+}
+
+/**
+ * 044：新会话的主通道排序（同步读缓存，不发网络请求）。
+ * 免费且渠道内有可用账号 → 最快过期渠道 → 活跃会话占用少 → 同档按权重。
+ * 老会话不走这里（它们由绑定直接排前）。
+ */
+export function orderPrimaryMembers(combo, catalog, pool, options = {}) {
+  const { activeCounts = null, now = Date.now(), random = Math.random } = options
+  const members = (Array.isArray(combo?.members) ? combo.members : []).filter(m =>
+    m !== null && typeof m === 'object' && m.enabled !== false
+    && m.fallbackOnly !== true
+    && typeof m.provider === 'string' && m.provider !== ''
+    && typeof m.model === 'string' && m.model !== '')
+  const catalogEntries = Array.isArray(catalog) ? catalog : []
+  const rows = members.map(member => {
+    const entry = catalogEntries.find(item =>
+      String(item?.id ?? '') === member.model && String(item?.provider ?? '') === member.provider)
+    const free = entry?.free === true
+    const usable = pool?.hasUsableAccount?.(member.provider, member.model, now) === true
+    const expireAt = typeof pool?.earliestExpireAt === 'function'
+      ? pool.earliestExpireAt(member.provider, member.model, now)
+      : Infinity
+    return {
+      member,
+      freeRank: free && usable ? 0 : (free ? 2 : 1),
+      expireAt: Number.isFinite(expireAt) ? expireAt : Infinity,
+      active: Number(activeCounts?.get?.(memberKeyOf(member.provider, member.model)) ?? 0),
+    }
+  })
+  rows.sort((a, b) => a.freeRank - b.freeRank || a.expireAt - b.expireAt || a.active - b.active)
+  const ordered = []
+  for (let i = 0; i < rows.length;) {
+    let j = i + 1
+    while (j < rows.length
+      && rows[j].freeRank === rows[i].freeRank
+      && rows[j].expireAt === rows[i].expireAt
+      && rows[j].active === rows[i].active) j += 1
+    const group = rows.slice(i, j).map(row => row.member)
+    while (group.length > 0) {
+      const chosen = pickWeighted(group, random)
+      ordered.push({ provider: chosen.provider, model: chosen.model })
+      group.splice(group.indexOf(chosen), 1)
+    }
+    i = j
+  }
+  return ordered
+}
 import {
   capacityLimited,
   capacityTight,
@@ -127,7 +178,7 @@ export async function pauseChannelOnRestricted(ctx, channelId, error) {
 }
 
 export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
-  const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn = relay } = chatCtx
+  const { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn = relay, affinity = null, sessionKey = null } = chatCtx
   const { pool, comboStore, channelStore, config, log, models, store } = ctx
   const name = comboNameOf(model)
   // 036：客户端主动断开（任何阶段）统一记 client_aborted：ok=1、status=499，不算上游失败。
@@ -162,7 +213,39 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     return
   }
 
-  const plan = planComboAttempts(combo)
+  const catalog = await models?.listModels?.().catch(() => []) ?? []
+  // 044：频控之外的会话粘性。老会话把绑定成员排最前；新会话按
+  // 免费可用 → 最快过期 → 活跃占用少 → 权重排序主通道。
+  let binding = affinity !== null && sessionKey !== null ? affinity.get(sessionKey) : null
+  let overLimitAvoidId = null
+  if (binding !== null && affinity.isOverLimit(binding)) {
+    overLimitAvoidId = binding.accountId
+    affinity.unbind(sessionKey)
+    binding = null
+  }
+  let planOptions = {}
+  if (binding === null) {
+    // 044：Combo 新会话排序只读缓存；先异步预热渠道设置/账号快照，排序本身仍同步。
+    const providers = [...new Set((combo.members ?? []).map(m => String(m.provider ?? '')))]
+    await pool.prepareExpiryCache?.(providers).catch(() => null)
+    const activeCounts = affinity !== null
+      ? affinity.activeMemberCounts(name, Date.now(), sessionKey)
+      : null
+    planOptions = {
+      primaryOrder: orderPrimaryMembers(combo, catalog, pool, {
+        activeCounts,
+        now: Date.now(),
+      }),
+    }
+  }
+  const plan = planComboAttempts(combo, Math.random, planOptions)
+  if (binding !== null) {
+    const boundIndex = plan.findIndex(step => step.provider === binding.provider && step.model === binding.model)
+    if (boundIndex > 0) {
+      const [boundStep] = plan.splice(boundIndex, 1)
+      plan.unshift(boundStep)
+    }
+  }
   if (plan.length === 0) {
     track({ ok: false, status: 503, errorKind: 'combo_empty', model })
     openAiError(res, 503, 'combo_empty_from_upstream',
@@ -175,7 +258,6 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   let capacityTimedOut = false
   // 推理档位默认值：成员模型若不接受档位，withDefaultReasoning 会按目录条目的
   // supportsReasoning === false 跳过注入。目录取不到时退回不跳过（与无档位渠道兼容）。
-  const catalog = await models?.listModels?.().catch(() => []) ?? []
   // 024：最后一次尝试的真实渠道/账号，供失败出口 track 使用（不再默认 buddy / -）。
   let lastProvider = null
   let lastAccount = null
@@ -212,6 +294,9 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     // 所以先在本渠道内把号试完：b1 限流时应该试 b2、b3，而不是换渠道。
     const provider = getProvider(step.provider)
     const tried = new Set()
+    const boundHere = binding !== null
+      && binding.provider === step.provider && binding.model === step.model
+      ? binding : null
     // 031：排队预算按成员渠道取（此前写死读 raccoonQueueTimeoutMs，buddy 成员会用商汤的预算）。
     const comboQueueTimeoutMs = (await pool.queueTimeoutMsFor?.(step.provider)) || 30_000
     let comboQueuedRetries = 0
@@ -234,6 +319,13 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       }
 
       const pickOpts = { signal }
+      if (affinity !== null && sessionKey !== null) {
+        pickOpts.sessionAffinity = {
+          preferredAccountId: boundHere !== null && !tried.has(boundHere.accountId) ? boundHere.accountId : null,
+          avoidAccountId: boundHere === null ? overLimitAvoidId : null,
+          activeAccountCounts: affinity.activeAccountCounts(step.provider, Date.now(), sessionKey),
+        }
+      }
       const picked = await pool.pick(step.model, tried, step.provider, pickOpts)
       if (picked === null) {
         // 036：等号期间客户端断开 → client_aborted，不是 502。
@@ -260,6 +352,15 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       tried.add(picked.account.id)
       lastProvider = step.provider
       lastAccount = picked.account.nickname
+      if (affinity !== null && sessionKey !== null) {
+        affinity.reserve(sessionKey, {
+          tenantId: tenant.id,
+          routeTarget: model,
+          provider: step.provider,
+          model: step.model,
+          accountId: picked.account.id,
+        })
+      }
 
       try {
         // ⚠️ 必须把 body.model 换成成员的真实模型 ID。
@@ -295,19 +396,41 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             if (delay > 0) await sleepAbortable(delay, signal)
           }
         }
-        const outcome = await relayFn(response, res, wantsStream, step.model, {
-          startedAt,
-          // 036：客户端断开时 relay 记 client_aborted，不再写 502 upstream_error。
-          signal,
-          ...(step.provider === 'raccoon' ? {
-            firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
-            chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
-          } : {}),
-        })
+        // 上游已接受请求：在向下游输出前先落粘性绑定，避免客户端收到响应后
+        // 立刻发下一轮时早于 bind。真实消耗结束后补记。
+        if (affinity !== null && sessionKey !== null) {
+          affinity.bind(sessionKey, {
+            provider: step.provider,
+            model: step.model,
+            accountId: picked.account.id,
+            creditDelta: 0,
+            tenantId: tenant.id,
+            routeTarget: model,
+          })
+        }
+        let outcome
+        try {
+          outcome = await relayFn(response, res, wantsStream, step.model, {
+            startedAt,
+            // 036：客户端断开时 relay 记 client_aborted，不再写 502 upstream_error。
+            signal,
+            ...(step.provider === 'raccoon' ? {
+              firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
+              chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
+            } : {}),
+          })
+        } catch (error) {
+          if (affinity !== null && sessionKey !== null) affinity.unbind(sessionKey)
+          throw error
+        }
         await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
 
         // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
         pool.noteSpend(picked.account.id, outcome.credit ?? 0)
+        if (affinity !== null && sessionKey !== null) {
+          if (outcome.ok === true) affinity.addSpend(sessionKey, outcome.credit ?? 0)
+          else if (outcome.clientAborted !== true) affinity.unbind(sessionKey)
+        }
         log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
         // 036：客户端主动断开记 client_aborted（ok=1、status 499），不算上游失败。
         const clientAborted = outcome.clientAborted === true
@@ -331,9 +454,11 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
           reasoning: effectiveReasoning(provider, memberBody),
         })
         pool.release(picked.account.id)
+        if (affinity !== null && sessionKey !== null) affinity.release(sessionKey)
         return
       } catch (error) {
         pool.release(picked.account.id)
+        if (affinity !== null && sessionKey !== null) affinity.release(sessionKey)
         // 036：客户端在上游返回响应头之前断开（provider.chat 的 fetch 被 abort，抛裸 AbortError）
         // → client_aborted，不进 restricted / observeSuspect / classifyHighRisk。
         if (isClientAbort(signal, error)) {

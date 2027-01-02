@@ -137,3 +137,103 @@ async function resetChannelSettings(channelId, button) {
     button.disabled = false
   }
 }
+
+// ── 044：会话粘性参数 ───────────────────────────────────────
+const SESSION_SOURCE_LABEL = { env: '环境变量', config: '配置文件', default: '默认值' }
+
+function sessionSettingsSection(snapshot) {
+  const rows = snapshot.items.map(item => {
+    const unit = item.unit === '毫秒（ms）' ? '<span class="muted">毫秒（ms）</span>' : `<span class="muted">${escapeHtml(item.unit)}</span>`
+    return `<tr>
+      <th scope="row">${escapeHtml(item.label)}
+        ${item.note ? `<div class="muted" style="font-size:11.5px;font-weight:400">${escapeHtml(item.note)}</div>` : ''}
+      </th>
+      <td><input type="text" inputmode="numeric" data-session-key="${escapeHtml(item.key)}"
+        value="${escapeHtml(item.value)}" aria-label="${escapeHtml(item.label)}"
+        style="width:120px"> ${unit}</td>
+      <td>${escapeHtml(SESSION_SOURCE_LABEL[item.source] || item.source)} <span class="muted" style="font-size:11.5px">默认 ${escapeHtml(item.default)}</span></td>
+    </tr>`
+  }).join('')
+  return `<div class="channel-group" data-session-group="session">
+    <div class="channel-head">
+      <b>${escapeHtml(snapshot.label)}</b>
+      <span class="spacer"></span>
+      <button data-reset-session>恢复默认</button>
+      <button data-save-session>保存</button>
+    </div>
+    <p class="muted" style="margin:0 0 8px;font-size:12.5px">${escapeHtml(snapshot.note)}</p>
+    <table><tr><th>参数</th><th>值</th><th>来源</th></tr>${rows}</table>
+  </div>`
+}
+
+function collectSessionDrafts() {
+  const values = {}
+  document.querySelectorAll('#sessionSettings input[data-session-key]').forEach(input => {
+    values[input.dataset.sessionKey] = input.value
+  })
+  return values
+}
+
+function renderSessionSettings(payload, { keepDraftsFrom = null } = {}) {
+  const host = $('sessionSettings')
+  if (host === null) return
+  state.sessionSettings = payload || null
+  if (!payload || !Array.isArray(payload.items)) {
+    host.innerHTML = '<div class="empty">没有可配置的会话粘性参数</div>'
+    return
+  }
+  host.innerHTML = sessionSettingsSection(payload)
+  if (keepDraftsFrom !== null) {
+    host.querySelectorAll('input[data-session-key]').forEach(input => {
+      if (Object.hasOwn(keepDraftsFrom, input.dataset.sessionKey)) input.value = keepDraftsFrom[input.dataset.sessionKey]
+    })
+  }
+  const saveButton = host.querySelector('button[data-save-session]')
+  if (saveButton) saveButton.onclick = () => saveSessionSettings(saveButton)
+  const resetButton = host.querySelector('button[data-reset-session]')
+  if (resetButton) resetButton.onclick = () => resetSessionSettings(resetButton)
+}
+
+async function loadSessionSettings() {
+  const host = $('sessionSettings')
+  if (host === null || !state.adminKey) return
+  try {
+    renderSessionSettings(await api('/settings/session'))
+  } catch (error) {
+    host.innerHTML = `<div class="empty">拉取失败：${escapeHtml(error.message)}</div>`
+  }
+}
+
+async function saveSessionSettings(button) {
+  const values = collectSessionDrafts()
+  button.disabled = true
+  button.textContent = '保存中…'
+  try {
+    renderSessionSettings(await api('/settings/session', { method: 'POST', body: JSON.stringify({ values }) }))
+    toast('会话粘性参数已保存，下一次选号生效', 'ok')
+  } catch (error) {
+    const detail = Array.isArray(error.details) ? '：' + error.details.join('；') : ''
+    toast(error.message + detail, 'bad')
+  } finally {
+    button.disabled = false
+    button.textContent = '保存'
+  }
+}
+
+async function resetSessionSettings(button) {
+  const snapshot = state.sessionSettings
+  if (!snapshot || !Array.isArray(snapshot.items)) return
+  if (!confirm('把会话粘性参数全部恢复默认值？')) return
+  const values = {}
+  for (const item of snapshot.items) values[item.key] = item.default
+  button.disabled = true
+  try {
+    renderSessionSettings(await api('/settings/session', { method: 'POST', body: JSON.stringify({ values }) }))
+    toast('已恢复默认值', 'ok')
+  } catch (error) {
+    const detail = Array.isArray(error.details) ? '：' + error.details.join('；') : ''
+    toast(error.message + detail, 'bad')
+  } finally {
+    button.disabled = false
+  }
+}

@@ -17,6 +17,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { CHANNEL_SETTINGS, readChannelSettings } from '../src/settings/channel-schema.js'
+import { SESSION_SETTINGS, readSessionSettings } from '../src/settings/session-schema.js'
 
 const SRC = path.resolve(fileURLToPath(new URL('../src', import.meta.url)))
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -63,6 +64,9 @@ const channelSettings = await readChannelSettings({
   stored: async () => ({}),
 })
 const channelItemCount = CHANNEL_SETTINGS.reduce((sum, channel) => sum + channel.items.length, 0)
+// 044：会话粘性参数桩同样走真实读取函数，避免手写形状漂移。
+const sessionSettings = await readSessionSettings({ load: async () => ({}), stored: async () => ({}) })
+const sessionItemCount = SESSION_SETTINGS.items.length
 
 // ── 打桩服务 ────────────────────────────────────────────────────────────
 const server = http.createServer((req, res) => {
@@ -88,6 +92,7 @@ const server = http.createServer((req, res) => {
   if (sub === '/accounts') return json({ accounts: accountSet, today: '2026-12-23', shiftReasons: { buddy: { reason: 'quota', at: now }, raccoon: null } })
   if (sub === '/channels') return json({ channels })
   if (sub === '/settings/channels') return json(channelSettings)
+  if (sub === '/settings/session') return json(sessionSettings)
   if (sub === '/settings/notify') return json({ wecomConfigured: true, wecomHint: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****abcd' })
   if (sub === '/models') return json({ models: [] })
   if (sub === '/tenants') return json({ tenants: [] })
@@ -253,6 +258,10 @@ const saveButtons = await evaluate("document.querySelectorAll('[data-save-channe
 check('参数页每个渠道都有保存按钮', saveButtons.value === 2, '实际 ' + saveButtons.value)
 const resetButtons = await evaluate("document.querySelectorAll('[data-reset-channel]').length")
 check('参数页每个渠道都有恢复默认按钮', resetButtons.value === 2, '实际 ' + resetButtons.value)
+const sessionInputs = await waitFor(`document.querySelectorAll('#sessionSettings input[data-session-key]').length === ${sessionItemCount}`)
+check('参数页渲染出会话粘性输入框', sessionInputs, '期望 ' + sessionItemCount + ' 个')
+const sessionActions = await evaluate("Array.from(document.querySelectorAll('#sessionSettings button')).map(b => b.hasAttribute('data-save-session') ? 'save' : b.hasAttribute('data-reset-session') ? 'reset' : '?').join(',')")
+check('会话粘性分组有保存与恢复默认按钮', sessionActions.value === 'reset,save', String(sessionActions.value))
 
 accountSet = buddyAccounts
 await evaluate("document.querySelector('#nav button[data-view=\"accounts\"]').click(); 1")

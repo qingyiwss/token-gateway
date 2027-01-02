@@ -260,6 +260,10 @@ export class Pool {
   #lastPickAt = new Map()
   #recentPicks = new Map()
   #rampUntil = new Map()
+  /** 044：最近一次成功/失败读取的渠道设置缓存（同步只读，供到期排序复用）。 */
+  #settingsCache = new Map()
+  /** 044：账号列表同步快照（由 read()/prepareExpiryCache 刷新）。 */
+  #accountsSnapshot = null
 
   constructor({ store, channelStore = null, log = () => {}, config = null, shiftStore = null, ledger = null, spend = null, balanceOf = null }) {
     this.#store = store
@@ -396,6 +400,7 @@ export class Pool {
    */
   async pickForModel(model, exclude = new Set(), candidateChannels = null, opts = {}) {
     const state = await this.#store.read()
+    this.#accountsSnapshot = state.accounts
     const now = Date.now()
 
     // 该模型在哪些渠道上有账号可用
@@ -434,6 +439,62 @@ export class Pool {
       // 这个渠道没号可用（限流/冷却），试下一个渠道
     }
     return null
+  }
+
+  /**
+   * 044：同步只读——该渠道对目标模型当前可用的账号（复用 pick 的基础可用性判定）。
+   * 只读内存快照，不发网络请求；快照未加载时返回空数组。
+   */
+  #usableAccountsFor(providerId, model, now = Date.now()) {
+    const id = String(providerId)
+    const accounts = this.#accountsSnapshot ?? this.#store.peek?.()?.accounts ?? []
+    return accounts.filter(account => {
+      if (String(account.provider ?? 'buddy') !== id) return false
+      if (account.enabled === false) return false
+      if (this.#inReloginCooldown(account, now)) return false
+      if (this.#trippedEntry(id, now) !== null) return false
+      const resetAt = account.limits?.[model]
+      if (resetAt !== undefined && Number(resetAt) > now) return false
+      if (Number(account.rateLimitedUntil ?? 0) > now) return false
+      if (Number(account.restrictedUntil ?? 0) > now) return false
+      if (this.#quotaExhausted(account, now)) return false
+      const settings = this.#settingsCache.get(id)
+      if (settings !== undefined && settings !== null && this.#hourlyExhausted(account.id, now, settings)) return false
+      return true
+    })
+  }
+
+  /** 044：该渠道是否存在当前可用账号（同步读缓存）。 */
+  hasUsableAccount(providerId, model, now = Date.now()) {
+    return this.#usableAccountsFor(providerId, model, now).length > 0
+  }
+
+  /**
+   * 044：该渠道当前可用账号里最早的有效到期时间戳；未知 / 无可用账号 → Infinity。
+   * 只用已缓存设置与 #expireKey 缓存，不发网络请求；未预热（无设置缓存）同样 Infinity。
+   */
+  earliestExpireAt(providerId, model, now = Date.now()) {
+    const id = String(providerId)
+    const settings = this.#settingsCache.get(id)
+    if (settings === undefined || settings === null) return Number.POSITIVE_INFINITY
+    let earliest = Number.POSITIVE_INFINITY
+    for (const account of this.#usableAccountsFor(id, model, now)) {
+      const at = this.#expireKey(settings, account.id, now)
+      if (Number.isFinite(at) && at < earliest) earliest = at
+    }
+    return earliest
+  }
+
+  /** 044：预热渠道设置与账号快照，供 Combo 新会话排序同步读缓存（不查上游）。 */
+  async prepareExpiryCache(providerIds = []) {
+    const ids = [...new Set((Array.isArray(providerIds) ? providerIds : []).map(id => String(id)))]
+    await Promise.all(ids.map(id => this.#channelSettings(id).catch(() => null)))
+    try {
+      const state = await this.#store.read()
+      this.#accountsSnapshot = state.accounts
+    } catch {
+      // 读不到就继续用旧快照 / peek；到期排序未知一律 Infinity。
+    }
   }
 
   /**
@@ -620,10 +681,11 @@ export class Pool {
     }
     // 031 只覆盖 buddy / raccoon：其它渠道（codearts）在 031 前是「无节流、无并发上限」，
     // 这里显式还原，避免它们静默继承商汤或 buddy 的参数。
-    if (!caps.slot) {
-      return { ...settings, maxConcurrency: 0, minIntervalMs: 0, hourlyLimit: 0, rampUpMs: 0 }
-    }
-    return settings
+    const result = !caps.slot
+      ? { ...settings, maxConcurrency: 0, minIntervalMs: 0, hourlyLimit: 0, rampUpMs: 0 }
+      : settings
+    this.#settingsCache.set(id, result)
+    return result
   }
 
   /** 031：该渠道是否启用槽位（显式配置步长；步长 0 等价于每个请求都重评）。 */
@@ -770,12 +832,19 @@ export class Pool {
     return earliest
   }
 
-  /** 031：重评排序 = 402 软排后 → 到期升 → 余额档升 → 在途升 → 最久未用升。 */
-  #orderForSlot(settings, accounts, now) {
+  /** 031/044：重评排序 = 402 软排后 → 规避号 → 活跃会话占用升 → 到期升 → 余额档升 → 在途升 → 最久未用升。 */
+  #orderForSlot(settings, accounts, now, affinity = null) {
+    const activeOf = account => Number(affinity?.activeAccountCounts?.get(account.id) ?? 0)
     return [...accounts].sort((a, b) => {
       const quotaA = this.#quotaExhausted(a, now) ? 1 : 0
       const quotaB = this.#quotaExhausted(b, now) ? 1 : 0
       if (quotaA !== quotaB) return quotaA - quotaB
+      const avoidA = affinity?.avoidAccountId !== undefined && affinity?.avoidAccountId !== null && a.id === affinity.avoidAccountId ? 1 : 0
+      const avoidB = affinity?.avoidAccountId !== undefined && affinity?.avoidAccountId !== null && b.id === affinity.avoidAccountId ? 1 : 0
+      if (avoidA !== avoidB) return avoidA - avoidB
+      const activeA = activeOf(a)
+      const activeB = activeOf(b)
+      if (activeA !== activeB) return activeA - activeB
       const expireA = this.#expireKey(settings, a.id, now)
       const expireB = this.#expireKey(settings, b.id, now)
       if (expireA !== expireB) return expireA - expireB
@@ -823,18 +892,44 @@ export class Pool {
    * - 否则重评：候选 = 该渠道全部可用号（不按额度剔除），按 #orderForSlot 取第一个
    * - 选出来的可能就是原槽位号 → 只把 spent 归零，不记交班
    */
-  #resolveSlot(settings, accounts, now, model, allAccounts, exclude = new Set()) {
+  #resolveSlot(settings, accounts, now, model, allAccounts, exclude = new Set(), affinity = null) {
     const providerId = settings.providerId
     const usable = accounts.filter(account =>
       !exclude.has(account.id) && this.#shiftAccountUsable(account, now, settings, model))
     if (usable.length === 0) return null
+    const preferredId = affinity?.preferredAccountId ?? null
+    const preferred = preferredId === null ? null : usable.find(account => account.id === preferredId) ?? null
+    if (preferred !== null && !this.#quotaExhausted(preferred, now)) {
+      const current = this.#slotOf(providerId)
+      if (current?.holderId !== preferred.id) {
+        this.#writeSlot(providerId, {
+          holderId: preferred.id,
+          since: now,
+          spent: 0,
+          spendBase: settings.counter === 'billDelta' ? (this.#todaySpend(preferred, now) ?? 0) : 0,
+          spendDay: beijingDayKey(new Date(now)),
+          lastHolderId: current?.holderId ?? current?.lastHolderId ?? null,
+        })
+      }
+      return preferred.id
+    }
     const entry = this.#slotOf(providerId)
     const holder = entry?.holderId ? usable.find(account => account.id === entry.holderId) ?? null : null
     // persist=true：选号路径观察到的账单消耗要推进基线（否则 spent 永远停在旧值）。
     if (holder !== null && this.#slotSpent(settings, entry, holder, now, true) < settings.spendStep) {
-      return holder.id
+      const activeCounts = affinity?.activeAccountCounts ?? null
+      const holderActive = activeCounts === null ? 0 : Number(activeCounts.get(holder.id) ?? 0)
+      const minActive = activeCounts === null
+        ? 0
+        : Math.min(...usable.map(account => Number(activeCounts.get(account.id) ?? 0)))
+      // 当前槽位号没被别的活跃会话占着（或所有号占用一样多）→ 保持单槽位原行为；
+      // 被别的活跃会话占着且还有空闲号 → 让新会话错峰到占用更少的账号。
+      const avoidId = affinity?.avoidAccountId ?? null
+      // 所有会话都过了活跃窗（占用全为 0）时不沿用历史槽位，重新按到期优先收敛。
+      const allIdle = activeCounts !== null && holderActive === 0 && minActive === 0
+      if (avoidId !== holder.id && !allIdle && (holderActive === 0 || holderActive <= minActive)) return holder.id
     }
-    const next = this.#orderForSlot(settings, usable, now)[0]
+    const next = this.#orderForSlot(settings, usable, now, affinity)[0]
     // 402 会先把 holderId 清空再留 lastHolderId：原因判定要认得出「刚刚是谁被额度踢掉」，
     // 否则一次 402 换号在管理台上会显示成「首次选定」。
     const previous = entry?.holderId ?? entry?.lastHolderId ?? null
@@ -1004,6 +1099,7 @@ export class Pool {
 
   async pick(model, exclude = new Set(), providerFilter = null, opts = {}) {
     const signal = opts?.signal
+    const affinityOpts = opts?.sessionAffinity ?? null
     // 内部调用（如模型目录拉取）不占用户请求的节流预算，避免拉一次 /v1/models
     // 就把真实对话请求挡在 10s 最小间隔之外。
     const internal = opts?.internal === true
@@ -1030,6 +1126,7 @@ export class Pool {
     for (;;) {
       if (signal?.aborted) return null
       const state = await this.#store.read()
+      this.#accountsSnapshot = state.accounts
       const now = Date.now()
 
       const base = state.accounts.filter(account => {
@@ -1056,11 +1153,27 @@ export class Pool {
       // buddy 的到期键只读 #balances 缓存（60s TTL）：刷新由 index.js 的启动预热与
       // 10 分钟巡检负责，不在选号路径发上游请求（见 warmBalances 注释与 AGENTS.md）。
       const holderId = slotActive
-        ? this.#resolveSlot(slotSettings, base, now, model, state.accounts, exclude)
+        ? this.#resolveSlot(slotSettings, base, now, model, state.accounts, exclude, affinityOpts)
         : null
+      // 非槽位渠道（如 CodeArts）的粘性首选：账号可用就只考虑它；满载/节流走下方排队。
+      let preferredUsable = null
+      if (!slotActive && affinityOpts?.preferredAccountId !== undefined && affinityOpts?.preferredAccountId !== null) {
+        const preferredId = String(affinityOpts.preferredAccountId)
+        const account = base.find(entry => entry.id === preferredId && !exclude.has(entry.id))
+        if (account !== undefined) {
+          const provider = String(account.provider ?? 'buddy')
+          const restrictUntil = Number(account.restrictedUntil ?? 0)
+          if (!(restrictUntil > now)
+            && !this.#quotaExhausted(account, now)
+            && !this.#hourlyExhausted(account.id, now, settingsOf(provider))) {
+            preferredUsable = account
+          }
+        }
+      }
       for (const account of base) {
         if (exclude.has(account.id)) continue
         if (slotActive && account.id !== holderId) continue
+        if (preferredUsable !== null && account.id !== preferredUsable.id) continue
         const restrictedCount = Number(account.restrictedCount ?? 0)
         const restrictedUntil = Number(account.restrictedUntil ?? 0)
         // 账号级风控受限期间不参选（到期自动恢复）
@@ -1073,7 +1186,9 @@ export class Pool {
         if (throttledAt !== null) {
           // 只有「间隔是节奏」的渠道（buddy）排队等；商汤沿用 027 的语义：被节流即让位。
           // 混合选号（未指定渠道）时 slotSettings 为 null，按商汤语义处理。
-          if (slotSettings !== null && slotSettings.throttle === 'queue') busy.push({ account, wakeAt: throttledAt.resetAt })
+          if (preferredUsable !== null || (slotSettings !== null && slotSettings.throttle === 'queue')) {
+            busy.push({ account, wakeAt: throttledAt.resetAt })
+          }
           continue
         }
         const inflight = this.#inflight.get(account.id) ?? 0
@@ -1137,6 +1252,22 @@ export class Pool {
       // 控制权之前算出同一个顺序——占位就白做了。所以这里同步选出目标并立即记账。
       // 余额分级：只用**已缓存**的余额，不在这里查上游。
       const ordered = [...pool].sort((a, b) => {
+        if (affinityOpts !== null) {
+          const quotaA = this.#quotaExhausted(a, now) ? 1 : 0
+          const quotaB = this.#quotaExhausted(b, now) ? 1 : 0
+          if (quotaA !== quotaB) return quotaA - quotaB
+          const avoidA = affinityOpts.avoidAccountId !== undefined && affinityOpts.avoidAccountId !== null && a.id === affinityOpts.avoidAccountId ? 1 : 0
+          const avoidB = affinityOpts.avoidAccountId !== undefined && affinityOpts.avoidAccountId !== null && b.id === affinityOpts.avoidAccountId ? 1 : 0
+          if (avoidA !== avoidB) return avoidA - avoidB
+          const activeA = Number(affinityOpts.activeAccountCounts?.get(a.id) ?? 0)
+          const activeB = Number(affinityOpts.activeAccountCounts?.get(b.id) ?? 0)
+          if (activeA !== activeB) return activeA - activeB
+          const settingsA = settingsOf(a.provider)
+          const settingsB = settingsOf(b.provider)
+          const expireA = settingsA === null ? Number.POSITIVE_INFINITY : this.#expireKey(settingsA, a.id, now)
+          const expireB = settingsB === null ? Number.POSITIVE_INFINITY : this.#expireKey(settingsB, b.id, now)
+          if (expireA !== expireB) return expireA < expireB ? -1 : 1
+        }
         const tierA = this.#cachedBalanceTier(a.id)
         const tierB = this.#cachedBalanceTier(b.id)
         if (tierA !== tierB) return tierA - tierB

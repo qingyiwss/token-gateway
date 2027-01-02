@@ -78,9 +78,10 @@ function normalizeWeight(weight) {
  *
  * @param {object} combo 组合定义
  * @param {() => number} random 随机源
+ * @param {{primaryOrder?: Array}} options 044：调用方已算好的主通道顺序（仍会过滤 disabled/备用）
  * @returns {Array<{provider: string, model: string}>}
  */
-export function planComboAttempts(combo, random = Math.random) {
+export function planComboAttempts(combo, random = Math.random, options = {}) {
   const members = Array.isArray(combo?.members) ? combo.members : []
   const usable = members.filter(m =>
     m !== null
@@ -97,10 +98,25 @@ export function planComboAttempts(combo, random = Math.random) {
 
   // 主通道：加权随机选第一个，其余打乱后跟在后面
   if (primary.length > 0) {
-    const first = pickWeighted(primary, random)
-    ordered.push(first)
-    const rest = shuffle(primary.filter(m => m !== first), random)
-    ordered.push(...rest)
+    if (Array.isArray(options?.primaryOrder) && options.primaryOrder.length > 0) {
+      const byKey = new Map(primary.map(m => [`${m.provider}\u0000${m.model}`, m]))
+      const seen = new Set()
+      for (const candidate of options.primaryOrder) {
+        const key = `${candidate?.provider}\u0000${candidate?.model}`
+        const member = byKey.get(key)
+        if (member !== undefined && !seen.has(key)) {
+          seen.add(key)
+          ordered.push(member)
+        }
+      }
+      const rest = primary.filter(m => !seen.has(`${m.provider}\u0000${m.model}`))
+      if (rest.length > 0) ordered.push(...shuffle(rest, random))
+    } else {
+      const first = pickWeighted(primary, random)
+      ordered.push(first)
+      const rest = shuffle(primary.filter(m => m !== first), random)
+      ordered.push(...rest)
+    }
   }
 
   // 备用通道：全部失败后才轮到。备用之间也随机，避免总压最后一个。

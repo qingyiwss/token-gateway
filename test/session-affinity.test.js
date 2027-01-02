@@ -1,0 +1,461 @@
+/**
+ * 044：会话级粘性路由 + 活跃会话错峰占槽。
+ *
+ * 离线覆盖：会话键派生、TTL/计数、直连与 combo 的错峰与粘性、
+ * 超限解绑、失败改绑、并发排队、免费/最快过期主通道排序，以及配置接口。
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { Store, toAccountEntry } from '../src/store.js'
+import { Pool } from '../src/pool.js'
+import { ChannelStore } from '../src/breaker.js'
+import { ComboStore } from '../src/combo-store.js'
+import { openUsageDb, closeUsageDb } from '../src/usage.js'
+import { createTenant } from '../src/tenant.js'
+import { registerProvider, __clearProviders } from '../src/providers/registry.js'
+import { createServer } from '../src/server.js'
+import { SessionAffinity, deriveSessionKey, memberKeyOf } from '../src/session-affinity.js'
+import { orderPrimaryMembers } from '../src/chat/combo.js'
+import { planComboAttempts } from '../src/combo.js'
+
+function sseResponse(model, text = 'ok', credit = 0) {
+  const chunks = [
+    `data: ${JSON.stringify({ id: 'chatcmpl-test', model, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}`,
+    `data: ${JSON.stringify({ id: 'chatcmpl-test', model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, credit } })}`,
+    'data: [DONE]',
+  ]
+  return new Response(chunks.join('\n\n') + '\n\n', {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function fakeProvider(providerChat, getModels) {
+  return {
+    id: 'raccoon', displayName: 'fake-raccoon', modelPrefixes: [],
+    chat: providerChat,
+    fetchModels: async () => getModels().map(m => ({ ...m })),
+    fetchBalance: async () => null,
+    beginLogin: async () => ({ state: 's', authUrl: '' }),
+    pollLogin: async () => null,
+    refreshCredential: async credential => credential,
+    classifyError: (status, bodyText) => new Error(`${status}:${bodyText}`),
+  }
+}
+
+const DEFAULT_MODELS = [
+  { id: 'flash', name: 'flash', object: 'model', free: true, supportsReasoning: false },
+  { id: 'pro', name: 'pro', object: 'model', free: false, supportsReasoning: false },
+]
+
+async function setup({ accounts = 3, extraSettings = {}, combos = null, models = DEFAULT_MODELS, providerChat = null } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-session-'))
+  const store = new Store(path.join(dir, 'accounts.json'))
+  const letters = 'ABCDEFGH'
+  const entries = []
+  for (let i = 0; i < accounts; i += 1) {
+    entries.push(toAccountEntry(
+      { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 6 * 3600_000), nickname: letters[i], user_id: `uid-${i}` },
+      { nickname: letters[i], provider: 'raccoon' },
+    ))
+  }
+  await store.mutate(state => ({ ...state, accounts: entries }))
+  const channelStore = new ChannelStore(dir)
+  const settings = {
+    port: 0, host: '127.0.0.1', adminKey: 'test-admin-key', modelsTtlMs: 300000,
+    upstreamTimeoutMs: 5000, maxRetries: 2, wecomWebhookUrl: '', raccoonSpendStep: 300,
+    raccoonRestrictedPauseMs: 30 * 60_000, ...extraSettings,
+  }
+  const config = {
+    load: async () => settings,
+    stored: async () => settings,
+    async patch(patch) { Object.assign(settings, patch) },
+  }
+  const pool = new Pool({ store, channelStore, config })
+  const usageDb = openUsageDb(path.join(dir, 'usage.db'))
+  const { key } = createTenant(usageDb, { id: 't044', name: 't044' })
+  let comboStore = null
+  if (combos !== null) {
+    const comboFile = path.join(dir, 'combos.json')
+    fs.writeFileSync(comboFile, JSON.stringify({ combos, version: 1 }))
+    comboStore = new ComboStore(comboFile)
+  }
+  const calls = []
+  const chat = providerChat ?? (async (credential, body) => {
+    calls.push({ token: credential.access_token, model: body.model })
+    return sseResponse(body.model, 'ok')
+  })
+  __clearProviders()
+  registerProvider(fakeProvider(async (credential, body, opts) => chat(credential, body, opts), () => models))
+  const srv = createServer({ config, pool, store, usageDb, comboStore, channelStore, log: () => {} })
+  srv.primeKeys(settings)
+  await srv.listen()
+  const base = `http://127.0.0.1:${srv.server.address().port}`
+  const tokenToName = new Map(entries.map(e => [e.credential.access_token, e.nickname]))
+  return {
+    base, srv, key, calls, entries, tokenToName, channelStore,
+    async close() {
+      await srv.close()
+      closeUsageDb(usageDb)
+      __clearProviders()
+      fs.rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
+async function chat(ctx, { model = 'flash', session = null, text = 'hi' } = {}) {
+  const headers = { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' }
+  if (session !== null) headers['x-session-id'] = session
+  return fetch(`${ctx.base}/v1/chat/completions`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: text }] }),
+  })
+}
+
+function keyOf(session, model = 'flash') {
+  return deriveSessionKey({ headers: { 'x-session-id': session }, body: null, tenantId: 't044', routeTarget: model })
+}
+
+test('044 会话键：x-session-id > prompt_cache_key > 首条 user 文本哈希，并带租户与路由', () => {
+  assert.equal(deriveSessionKey({
+    headers: { 'x-session-id': ' h ' }, body: { prompt_cache_key: 'p', messages: [{ role: 'user', content: 'x' }] },
+    tenantId: 't', routeTarget: 'm',
+  }), 't|m|h')
+  assert.equal(deriveSessionKey({
+    headers: {}, body: { prompt_cache_key: ' p ' }, tenantId: 't', routeTarget: 'combo/c',
+  }), 't|combo/c|p')
+  const a = deriveSessionKey({ body: { messages: [{ role: 'system', content: 's' }, { role: 'user', content: ' hello ' }] }, tenantId: 't', routeTarget: 'm' })
+  const b = deriveSessionKey({ body: { messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] }, tenantId: 't', routeTarget: 'm' })
+  assert.equal(a, b)
+  assert.equal(deriveSessionKey({ body: { messages: [{ role: 'system', content: 's' }] }, tenantId: 't', routeTarget: 'm' }), null)
+  const longKey = deriveSessionKey({ headers: { 'x-session-id': 'x'.repeat(300) }, tenantId: 't', routeTarget: 'm' })
+  assert.equal(longKey.length, 't|m|'.length + 64, '超长会话标识改为定长哈希')
+})
+
+test('044 Responses：转换前读取 prompt_cache_key，原文相同的两个会话错峰到不同账号', async () => {
+  const ctx = await setup({ accounts: 3 })
+  try {
+    const post = cacheKey => fetch(`${ctx.base}/v1/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'flash', input: '同一段用户文本', stream: false, prompt_cache_key: cacheKey }),
+    })
+    const first = await post('cache-a')
+    assert.equal(first.status, 200)
+    assert.equal((await first.json()).output_text, 'ok')
+    const second = await post('cache-b')
+    assert.equal(second.status, 200)
+    assert.equal((await second.json()).output_text, 'ok')
+    assert.equal(ctx.calls.length, 2)
+    assert.notEqual(ctx.calls[0].token, ctx.calls[1].token, '不同 prompt_cache_key 必须被当成不同会话')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('044 粘性表：TTL、累计计数、超限、成员占用与解绑', () => {
+  const affinity = new SessionAffinity({ activeWindowMs: 100, stickyTtlMs: 300, maxRequests: 2, maxSpend: 10 })
+  const k = 't|m|s1'
+  affinity.bind(k, { provider: 'p', model: 'm', accountId: 'A', creditDelta: 5, tenantId: 't', routeTarget: 'm' }, 1000)
+  assert.equal(affinity.get(k, 1299).requests, 1)
+  assert.equal(affinity.isOverLimit(affinity.get(k, 1100)), false)
+  affinity.bind(k, { provider: 'p', model: 'm', accountId: 'A', creditDelta: 5, tenantId: 't', routeTarget: 'm' }, 1100)
+  assert.equal(affinity.get(k, 1100).requests, 2)
+  assert.equal(affinity.isOverLimit(affinity.get(k, 1100)), true)
+  assert.equal(affinity.get(k, 1401), null, '超过 stickyTtlMs 自动清理')
+  affinity.unbind(k)
+  affinity.bind('t|combo/c|s2', { provider: 'p', model: 'm', accountId: 'B', tenantId: 't', routeTarget: 'combo/c' }, 2000)
+  assert.equal(affinity.activeAccountCounts('p', 2050, null).get('B'), 1)
+  assert.equal(affinity.activeMemberCounts('c', 2050, null).get(memberKeyOf('p', 'm')), 1)
+  assert.equal(affinity.activeAccountCounts('p', 2050, 't|combo/c|s2').get('B'), undefined)
+  assert.equal(affinity.activeAccountCounts('p', 2200, null).get('B'), undefined, '超过活跃窗不再占槽')
+})
+
+test('044 直连并发：3 个新会话错峰占 A/B/C，多轮锁定 且旧会话过活跃窗后新会话收敛回最快到期 A', async () => {
+  const ctx = await setup({
+    accounts: 6,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const responses = await Promise.all([chat(ctx, { session: 's1' }), chat(ctx, { session: 's2' }), chat(ctx, { session: 's3' })])
+    for (const response of responses) assert.equal(response.status, 200)
+    const firstRound = ctx.calls.slice(0, 3).map(c => c.token)
+    assert.equal(new Set(firstRound).size, 3, '3 个会话应分到 3 个不同账号')
+    const bindings = ['s1', 's2', 's3'].map(s => ctx.srv.affinity.get(keyOf(s)))
+    assert.equal(new Set(bindings.map(b => b.accountId)).size, 3)
+    ctx.calls.length = 0
+    for (const session of ['s1', 's2', 's3']) assert.equal((await chat(ctx, { session })).status, 200)
+    assert.deepEqual(ctx.calls.map(c => c.token), bindings.map(b => entriesToken(ctx, b.accountId)), '各自后续轮次锁定原账号')
+    const health = await (await fetch(`${ctx.base}/health`)).json()
+    assert.equal(health.sessions.activeSessions, 3)
+    assert.equal(health.sessions.stickySessions, 3)
+  } finally { await ctx.close() }
+})
+
+function entriesToken(ctx, accountId) {
+  const entry = ctx.entries.find(e => e.id === accountId)
+  return entry.credential.access_token
+}
+
+test('044 活跃窗：单会话并发只排队不跳号', async () => {
+  const ctx = await setup({
+    accounts: 3,
+    extraSettings: { raccoonMaxConcurrency: 1 },
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    const bound = ctx.srv.affinity.get(keyOf('s1'))
+    ctx.calls.length = 0
+    const responses = await Promise.all([chat(ctx, { session: 's1' }), chat(ctx, { session: 's1' })])
+    for (const response of responses) assert.equal(response.status, 200)
+    assert.equal(ctx.calls.length, 2)
+    assert.ok(ctx.calls.every(c => c.token === entriesToken(ctx, bound.accountId)), '同会话并发应等待原账号而不是跳号')
+  } finally { await ctx.close() }
+})
+
+test('044 超限解绑：同一会话达到最大轮数后换新号并清零计数', async () => {
+  const ctx = await setup({ accounts: 3, extraSettings: { sessionMaxRequests: 2 } })
+  try {
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.equal(ctx.calls[0].token, ctx.calls[1].token)
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.notEqual(ctx.calls[2].token, ctx.calls[0].token, '超限后应换到其它账号')
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.equal(entry.requests, 1)
+    assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[2].token).id)
+  } finally { await ctx.close() }
+})
+
+test('044 失败改绑：绑定账号 429 后立刻换号并把新账号写回绑定', async () => {
+  const ctx = await setup({
+    accounts: 3,
+    providerChat: async (credential, body) => {
+      const n = ctx.calls.length
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (n === 1) {
+        const error = new Error('rate limited, please retry in 1 minute')
+        error.kind = 'rate_limited'
+        error.retryable = true
+        error.resetAtMs = Date.now() + 3600_000
+        error.status = 429
+        throw error
+      }
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.equal(ctx.calls.length, 3)
+    assert.equal(ctx.calls[0].token, ctx.calls[1].token, '第二次先尝试原绑定账号')
+    assert.notEqual(ctx.calls[0].token, ctx.calls[2].token, '失败后换号')
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[2].token).id)
+  } finally { await ctx.close() }
+})
+
+test('044 模型切换：同一会话切到另一模型立即启用新绑定，不被旧模型锁死', async () => {
+  const ctx = await setup({ accounts: 3 })
+  try {
+    assert.equal((await chat(ctx, { session: 's1', model: 'flash' })).status, 200)
+    const flashBinding = ctx.srv.affinity.get(keyOf('s1', 'flash'))
+    assert.equal(flashBinding.model, 'flash')
+    assert.equal((await chat(ctx, { session: 's1', model: 'pro' })).status, 200)
+    assert.equal(ctx.calls[1].model, 'pro')
+    const proBinding = ctx.srv.affinity.get(keyOf('s1', 'pro'))
+    assert.ok(proBinding, '新模型立刻建立独立绑定')
+    assert.equal(proBinding.model, 'pro')
+    assert.equal(ctx.srv.affinity.get(keyOf('s1', 'flash')).accountId, flashBinding.accountId, '旧模型绑定不被覆盖')
+  } finally { await ctx.close() }
+})
+
+test('044 Combo：3 个新会话都留在免费主通道并分落 A/B/C；老会话留在原成员', async () => {
+  const combos = [{
+    name: 'mix', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: true, enabled: true },
+    ],
+  }]
+  const ctx = await setup({
+    accounts: 6, combos,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const responses = await Promise.all(['s1', 's2', 's3'].map(session => chat(ctx, { session, model: 'combo/mix' })))
+    for (const response of responses) assert.equal(response.status, 200)
+    assert.ok(ctx.calls.slice(0, 3).every(c => c.model === 'flash'), '3 个新会话都留在免费主成员')
+    const tokens = ctx.calls.slice(0, 3).map(c => c.token)
+    assert.equal(new Set(tokens).size, 3, '主成员内 3 个会话分落不同账号')
+    ctx.calls.length = 0
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls[0].model, 'flash', '老会话不横跳到备用')
+    assert.equal(ctx.calls[0].token, tokens[0])
+  } finally { await ctx.close() }
+})
+
+test('044 Combo 主成员：免费优先 → 最快过期优先 → 兜底计划仍把备用排最后', () => {
+  const now = 1_800_000_000_000
+  const combo = {
+    name: 'c', enabled: true,
+    members: [
+      { provider: 'p7', model: 'm7', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'pfree', model: 'mf', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'p2', model: 'm2', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'pback', model: 'mb', weight: 100, fallbackOnly: true, enabled: true },
+    ],
+  }
+  const catalog = [
+    { id: 'mf', provider: 'pfree', free: true },
+    { id: 'm7', provider: 'p7', free: false },
+    { id: 'm2', provider: 'p2', free: false },
+    { id: 'mb', provider: 'pback', free: true },
+  ]
+  let freeUsable = true
+  const pool = {
+    hasUsableAccount: provider => provider !== 'pfree' || freeUsable,
+    earliestExpireAt: provider => provider === 'p7' ? now + 7 * 86400_000 : provider === 'p2' ? now + 2 * 86400_000 : now + 30 * 86400_000,
+  }
+  const order = orderPrimaryMembers(combo, catalog, pool, { now, activeCounts: new Map(), random: () => 0 })
+  assert.deepEqual(order.map(m => m.provider), ['pfree', 'p2', 'p7'], '免费可用时最优先，其余最快过期优先；不包含备用')
+  const plan = planComboAttempts(combo, () => 0, { primaryOrder: order })
+  assert.equal(plan[0].provider, 'pfree')
+  assert.equal(plan.at(-1).provider, 'pback', '备用仍排在所有主成员之后')
+  freeUsable = false
+  const noFree = orderPrimaryMembers(combo, catalog, pool, { now, activeCounts: new Map(), random: () => 0 })
+  assert.equal(noFree[0].provider, 'p2', '免费无可用账号时先选 2 天后过期的渠道')
+  assert.deepEqual(noFree.map(m => m.provider), ['p2', 'p7', 'pfree'])
+})
+
+test('044 Combo 降级：免费主成员失败后落到备用并改绑，之后老会话不再横跳', async () => {
+  const combos = [{
+    name: 'mix', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: true, enabled: true },
+    ],
+  }]
+  let freeDown = false
+  const ctx = await setup({
+    accounts: 3, combos,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (freeDown && body.model === 'flash') {
+        const error = new Error('free rate limited, please retry in 1 minute')
+        error.kind = 'rate_limited'
+        error.retryable = true
+        error.resetAtMs = Date.now() + 3600_000
+        error.status = 429
+        throw error
+      }
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls.at(-1).model, 'flash')
+    freeDown = true
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls.at(-1).model, 'pro', '免费主通道全不可用时降级到备用')
+    assert.equal(ctx.srv.affinity.get(keyOf('s1', 'combo/mix')).model, 'pro', '成功降级后改绑成员')
+    freeDown = false
+    const before = ctx.calls.length
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls[before].model, 'pro', '已绑定备用成员的老会话留在原成员，不因免费恢复而横跳')
+  } finally { await ctx.close() }
+})
+
+test('044 会话参数：管理接口读写、校验、环境变量只读与恢复默认', async () => {
+  const ctx = await setup({ accounts: 1 })
+  try {
+    const headers = { 'x-admin-key': 'test-admin-key', 'content-type': 'application/json' }
+    const read = await (await fetch(`${ctx.base}/admin/api/settings/session`, { headers })).json()
+    assert.equal(read.id, 'session')
+    assert.deepEqual(read.items.map(i => i.key), ['sessionActiveMs', 'sessionTtlMs', 'sessionMaxSpend', 'sessionMaxRequests'])
+    assert.equal(read.items[0].value, 300000)
+    const saved = await fetch(`${ctx.base}/admin/api/settings/session`, {
+      method: 'POST', headers, body: JSON.stringify({ values: { sessionActiveMs: '600000', sessionMaxRequests: '5' } }),
+    })
+    assert.equal(saved.status, 200)
+    const snapshot = await saved.json()
+    assert.equal(snapshot.items.find(i => i.key === 'sessionActiveMs').value, 600000)
+    assert.equal(snapshot.items.find(i => i.key === 'sessionMaxRequests').value, 5)
+    const invalid = await fetch(`${ctx.base}/admin/api/settings/session`, {
+      method: 'POST', headers, body: JSON.stringify({ values: { sessionActiveMs: 'abc' } }),
+    })
+    assert.equal(invalid.status, 400)
+    assert.ok((await invalid.json()).errors.length > 0)
+  } finally { await ctx.close() }
+})
+
+test('044 单槽位回归：单会话优先最快到期；全部会话过活跃窗后新会话回到最快到期账号', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-affinity-pool-'))
+  const store = new Store(path.join(dir, 'accounts.json'))
+  const entries = []
+  for (let i = 0; i < 2; i += 1) {
+    entries.push(toAccountEntry(
+      { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 6 * 3600_000), nickname: i === 0 ? 'A' : 'B', user_id: `uid-${i}` },
+      { nickname: i === 0 ? 'A' : 'B', provider: 'buddy' },
+    ))
+  }
+  await store.mutate(state => ({ ...state, accounts: entries }))
+  const early = Date.now() + 2 * 86400_000
+  const late = Date.now() + 9 * 86400_000
+  const balanceWith = expireAt => ({
+    total: 500, expiring: 500, permanent: 0, expiredTotal: 0, packageCount: 1, activePackageCount: 1,
+    packages: [{ remaining: 500, active: true, deductionEndTime: expireAt }],
+  })
+  const pool = new Pool({
+    store, config: { load: async () => ({ buddySpendStep: 100, sessionActiveMs: 25, sessionTtlMs: 120000 }) },
+    balanceOf: account => balanceWith(account.nickname === 'A' ? early : late),
+  })
+  await pool.warmBalances()
+  await pool.prepareExpiryCache(['buddy'])
+  try {
+    const idA = entries[0].id
+    const idB = entries[1].id
+    assert.equal(pool.earliestExpireAt('buddy', 'flash', Date.now()), early)
+    const affinity = new SessionAffinity({ activeWindowMs: 25, stickyTtlMs: 120000 })
+    const pick = async (session, preferred = null) => {
+      const picked = await pool.pick('flash', new Set(), 'buddy', {
+        sessionAffinity: { preferredAccountId: preferred, avoidAccountId: null, activeAccountCounts: affinity.activeAccountCounts(null, Date.now(), session) },
+      })
+      return picked
+    }
+    const p1 = await pick('s1')
+    assert.equal(p1.account.id, idA, '单会话新请求优先最快到期 A')
+    pool.release(idA)
+    affinity.bind('s1', { provider: 'buddy', model: 'flash', accountId: idA, routeTarget: 'flash' })
+    const p2 = await pick('s2')
+    assert.equal(p2.account.id, idB, '第二活跃会话避开 A 去 B')
+    pool.release(idB)
+    affinity.bind('s2', { provider: 'buddy', model: 'flash', accountId: idB, routeTarget: 'flash' })
+    await new Promise(resolve => setTimeout(resolve, 35))
+    const p3 = await pick('s3')
+    assert.equal(p3.account.id, idA, '旧会话都过活跃窗后新会话收敛回最快到期 A')
+    pool.release(idA)
+    assert.equal(affinity.activeAccountCounts(null, Date.now(), null).size, 0)
+  } finally {
+    await pool.flushSlots?.()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

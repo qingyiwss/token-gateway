@@ -27,6 +27,7 @@ import { identityOf } from '../shared/identity.js'
 import { accounts } from './accounts.js'
 import { collectClaimStatus } from './claims.js'
 import { applyChannelSettings, readChannelSettings } from '../settings/channel-schema.js'
+import { applySessionSettings, readSessionSettings } from '../settings/session-schema.js'
 
 /** 登录会话多久后过期（毫秒）。上游没给有效期时也用这个值。 */
 export const LOGIN_TTL_MS = 5 * 60 * 1000
@@ -674,6 +675,33 @@ if (sub === '/settings/channels' && method === 'POST') {
       log(`[settings] 台账定时器重配失败：${error?.message ?? error}`)
     }
   }
+  json(res, 200, outcome.snapshot)
+  return
+}
+
+  // ── 会话粘性参数（044）─────────────────────────────────
+if (sub === '/settings/session' && method === 'GET') {
+  json(res, 200, await readSessionSettings(config))
+  return
+}
+
+if (sub === '/settings/session' && method === 'POST') {
+  const body = await readJson(req)
+  if (body === null) {
+    json(res, 400, { error: '请求体不是合法 JSON' })
+    return
+  }
+  const outcome = await applySessionSettings(config, body.values ?? body)
+  if (outcome.ok !== true) {
+    json(res, 400, { error: '参数不合法，未保存', errors: outcome.errors })
+    return
+  }
+  try {
+    ctx.affinity?.configureFromSettings(await config.load())
+  } catch (error) {
+    log(`[settings] 会话粘性热更新失败：${error?.message ?? error}`)
+  }
+  log(`[settings] 会话粘性参数已更新：${Object.keys(body.values ?? body).join(', ')}`)
   json(res, 200, outcome.snapshot)
   return
 }

@@ -17,13 +17,14 @@ import { bearerOf, corsHeaders, json, openAiError, readJson } from './shared/htt
 import { createModelCatalog } from './chat/models.js'
 import { handleChat } from './chat/chat.js'
 import { handleResponses } from './chat/responses.js'
+import { SessionAffinity } from './session-affinity.js'
 import { handleAdmin } from './admin/routes.js'
 import { serveAdminPage, serveVendorAsset, serveAdminAsset } from './admin/static.js'
 
 /** 推理强度档位：上游接受 reasoning_effort，档位越高思考 token 越多。 */
 const REASONING_EFFORTS = ['low', 'medium', 'high']
 
-export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, ledgerScheduler = null, billing = null, log = () => {} }) {
+export function createServer({ config, pool, store, usageDb, comboStore = null, channelStore = null, scheduler = null, ledgerScheduler = null, billing = null, affinity = null, log = () => {} }) {
   const loginSessions = new Map()
   const modelsCache = { at: 0, value: null }
   const runtime = { enabled: true }
@@ -34,11 +35,13 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
   // 030：入口会把自己的 billing 注入进来（台账与选号共用同一份缓存），
   // 测试/嵌入式直接调 createServer 时仍自建一份，行为不变。
   const billingCtx = billing ?? createBillingContext()
+  const sessionAffinity = affinity ?? new SessionAffinity()
 
   // 各域模块共用的上下文。显式传 ctx 而不是靠闭包捕获，模块才可单独测试。
   const ctx = {
     config, pool, store, usageDb, comboStore, channelStore, scheduler, ledgerScheduler, log,
     modelsCache, runtime, loginSessions, claimStatusCache, models, billing: billingCtx,
+    affinity: sessionAffinity,
   }
 
   const server = http.createServer((req, res) => {
@@ -69,6 +72,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
         ok: runtime.enabled,
         service: runtime.enabled ? 'running' : 'stopped',
         accounts: health,
+        sessions: sessionAffinity.stats(),
         uptimeSec: Math.floor(process.uptime()),
       })
       return
@@ -217,6 +221,7 @@ export function createServer({ config, pool, store, usageDb, comboStore = null, 
 
   return {
     server,
+    affinity: sessionAffinity,
     /**
      * 启动前注入管理密钥。
      *

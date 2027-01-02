@@ -204,19 +204,34 @@ GET /admin/api/usage/export
 ① 过滤  排除：已停用 / 需重新登录或重登冷却 / 被熔断的渠道 / 本请求已试过 /
          对该模型已限流 / 正在风控受限冷却（受限号不在候选里）
    ↓
-② 槽位  该渠道启用槽位时，先看当前槽位账号是否可用且没攒满重评步长
-         （CodeBuddy 默认 100 分、商汤 300 分）→ 没满就直接用它，不排序
+② 粘性  命中会话且未超上限、首选账号未硬不可用 → 优先用原账号（满载/节流就排队）
    ↓
-③ 重评  攒满或槽位失效 → 该渠道全部可用号一起比，五判据字典序：
-         额度耗尽（402 软排后） → 积分包最快到期 → 余额档 → 在途数 → 最久未用
+③ 槽位  该渠道启用槽位时，先看当前槽位账号是否可用且没攒满重评步长
+         （CodeBuddy 默认 100 分、商汤 300 分）→ 没满且未被其它活跃会话占用就直接用它
+   ↓
+④ 重评  攒满、槽位失效或无粘性可用 → 该渠道全部可用号一起比，字典序：
+         额度耗尽（402 软排后） → 超限规避号排后 → 活跃会话占用数升序
+         → 积分包最快到期 → 余额档 → 在途数 → 最久未用
          （候选集永不因额度剔除，重评出来的可能还是原号、计数归零）
    ↓
-④ 占位  立即 inflight +1（必须在任何 await 之前，否则并发会选出同一个）
+⑤ 占位  立即 inflight +1（必须在任何 await 之前，否则并发会选出同一个）
    ↓
-⑤ 失败  还回占位，试同渠道下一个账号；同渠道试完才换渠道（组合路由）
+⑥ 失败  还回占位，试同渠道下一个账号；同渠道试完才换渠道（组合路由）
 ```
 
 槽位是「粘住当前号直到消耗攒满步长」，不是定时轮班；额度是排序规则，不是资格过滤。
+
+### 会话粘性（044）
+
+同一个会话（`x-session-id` 请求头 → 请求体 `prompt_cache_key` → 首条 `user` 文本的 sha256 前 16 位，按此优先级；键还包含租户与原始模型/组合名）会记住上次成功用的 `(provider, model, accountId)`，多轮优先粘回原账号以保住 Prompt Cache 与商汤会话连续性。
+
+- **活跃错峰**：最近 `CBG_SESSION_ACTIVE_MS`（默认 5 分钟）内有请求的会话算活跃占槽；新会话优先选活跃会话占用数最少的账号（例如 3 个会话 / 6 个号会自动分散且各锁各的）。
+- **单会话归拢**：只有一个活跃会话（或旧会话已超 5 分钟活跃窗）时，占用数全为 0，自动退化回原来的「最快到期积分优先」单槽位行为。
+- **故障换号**：绑定账号 402 / 429 / 401 / 风控 / 停用 / 熔断（或已排除）时立刻改绑；满载、节流这类暂时排队不换号。
+- **上限换号**：`CBG_SESSION_MAX_SPEND` / `CBG_SESSION_MAX_REQUESTS`（默认 0 不限）达到上限后解绑并优先避开原号。
+- **模型切换**：同一窗口把 `model` 从 `flash` 换成 `pro` 时，`routeTarget` 变化立刻启用新绑定，不被旧模型锁死。
+- **组合路由**：在 `(provider, model)` 层再粘一层，尊重主备（`fallbackOnly`）与权重；新会话的同级主通道成员按「免费（`free === true`，含限时 0 倍率）且渠道有可用账号 → 最快到期 `earliestExpireAt` → 活跃占用少 → 权重」排序，备用通道不变。老会话绑定失效先在本渠道换号，该渠道全不可用才按原计划降级到下一成员。
+- **纯内存**：重启清零；容量上限 2000 条 LRU。`/health` 返回 `sessions: { activeSessions, stickySessions }`；参数可在管理台「通道参数」页或 `GET/POST /admin/api/settings/session` 热改。
 
 ### 限流是「账号 × 模型」二维的
 
@@ -309,6 +324,10 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `CBG_MAX_RETRIES` | `3` | 换号重试上限 |
 | `CBG_WECOM_WEBHOOK` | 空 | 企业微信机器人 webhook（通知与熔断推送）|
 | `CBG_AUTO_REFRESH` | `1` | 设为 `0` 关闭本实例自动续期（请求路径临期续期 + 定时巡检）；多实例共用账号时只让主实例开启，手动续期仍可用 |
+| `CBG_SESSION_ACTIVE_MS` | `300000` | 会话活跃占槽窗口（毫秒），5 分钟内活跃会话占用账号，供新会话错峰避开 |
+| `CBG_SESSION_TTL_MS` | `1800000` | 会话粘性保留时长（毫秒），30 分钟内回来仍优先粘回原账号 |
+| `CBG_SESSION_MAX_SPEND` | `0` | 单会话在当前绑定账号最大累计积分，`0` 不限；达到后解绑换号 |
+| `CBG_SESSION_MAX_REQUESTS` | `0` | 单会话在当前绑定账号最大累计请求轮数，`0` 不限；达到后解绑换号 |
 | `CBG_BUDDY_SPEND_STEP` | `100` | CodeBuddy 槽位重评步长（积分）|
 | `CBG_RACCOON_SPEND_STEP` | `300` | 商汤槽位重评步长（积分）|
 | `CBG_BUDDY_MAX_CONCURRENCY` / `CBG_RACCOON_MAX_CONCURRENCY` | `5` / `3` | 渠道并发上限 |
@@ -329,7 +348,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 
 | 路由 | 鉴权 | 说明 |
 |---|---|---|
-| `GET /health` | 无 | 服务状态 + 账号健康摘要 |
+| `GET /health` | 无 | 服务状态 + 账号健康摘要 + 会话粘性摘要（`sessions`）|
 | `GET /v1/models` | accessKey | 可对话模型（已滤掉内部别名）|
 | `POST /v1/chat/completions` | accessKey | 对话，流式/非流式 |
 | `POST /v1/responses` | accessKey | Responses 协议（文本 / `function` 工具，流式/非流式）|
@@ -362,6 +381,7 @@ limits: { "some-model-id": 1796700539000 }   // 该账号对该模型的解禁�
 | `GET/POST /admin/api/settings/notify` | adminKey | 通知（企业微信 webhook）配置 |
 | `POST /admin/api/settings/notify/test` | adminKey | 发送测试通知 |
 | `GET/POST /admin/api/settings/channels` | adminKey | 通道参数（节流/并发/步长，热生效）|
+| `GET/POST /admin/api/settings/session` | adminKey | 会话粘性参数（活跃窗/保留时长/单会话积分与请求上限，热生效；`0` 表示不限上限）|
 | `GET/POST /admin/api/schedule` | adminKey | 定时签到配置（北京时间）|
 | `POST /admin/api/schedule/run` | adminKey | 立即执行一次签到 |
 | `GET /admin/api/channels` | adminKey | 渠道熔断与槽位状态 |

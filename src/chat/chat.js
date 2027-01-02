@@ -23,6 +23,7 @@ import {
   observeSuspect,
 } from './channel-guard.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
+import { deriveSessionKey } from '../session-affinity.js'
 
 // ⚠️ 这里有一条不可动摇的约定：**模型由调用方决定，服务端绝不改写、绝不降级、
 // 绝不因为某个模型限流就偷偷换成另一个**。换号是允许的（同一模型、不同账号），
@@ -156,6 +157,19 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
   }
 
   const settings = await config.load()
+  const affinity = ctx.affinity ?? null
+  if (affinity !== null) {
+    try {
+      affinity.configureFromSettings(settings)
+    } catch (error) {
+      log(`[session] 会话粘性参数热更新失败：${error?.message ?? error}`)
+    }
+  }
+  const sessionKey = Object.hasOwn(options ?? {}, 'sessionKey')
+    ? options.sessionKey
+    : (affinity !== null
+        ? deriveSessionKey({ headers: req.headers, body, tenantId: tenant.id, routeTarget: model })
+        : null)
   const wantsStream = body.stream === true
   const signal = abortSignalOf(req, res)
 
@@ -165,7 +179,7 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
   // 选了 combo 就等于声明「同意在这组成员里选一个」，因此这里的跨模型
   // 切换是被允许的——它与「直接指定模型时绝不偷换」并不冲突。
   if (isComboModel(model)) {
-    await handleComboChat(ctx, req, res, body, tenant, { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn })
+    await handleComboChat(ctx, req, res, body, tenant, { model, clientName, requestId, startedAt, track, wantsStream, signal, settings, relay: relayFn, affinity, sessionKey })
     return
   }
   // ── 普通请求：选号 → 换号重试 ────────────────────────────
@@ -215,6 +229,13 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
   let channelPaused = ''
   const suspectCounts = new Map()
   const capacityDelays = capacityRetryDelaysOf(settings)
+  let binding = affinity !== null && sessionKey !== null ? affinity.get(sessionKey) : null
+  let overLimitAvoidId = null
+  if (binding !== null && affinity.isOverLimit(binding)) {
+    overLimitAvoidId = binding.accountId
+    affinity.unbind(sessionKey)
+    binding = null
+  }
   for (let attempt = 0; attempt <= settings.maxRetries; attempt += 1) {
     if (waitBeforeNextAttempt > 0) {
       if (signal?.aborted) {
@@ -230,6 +251,13 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
     // （模型 ID 跨渠道不通用，上游必然报 "service info not found"）。
     // pickForModel 先按模型目录定渠道，再在渠道内选号。
     const pickOpts = { signal }
+    if (affinity !== null && sessionKey !== null) {
+      pickOpts.sessionAffinity = {
+        preferredAccountId: binding !== null && !tried.has(binding.accountId) ? binding.accountId : null,
+        avoidAccountId: overLimitAvoidId,
+        activeAccountCounts: affinity.activeAccountCounts(null, Date.now(), sessionKey),
+      }
+    }
     const picked = await pool.pickForModel(
       model,
       tried,
@@ -260,6 +288,15 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
       continue
     }
     const accountProvider = getProvider(accountProviderId)
+    if (affinity !== null && sessionKey !== null) {
+      affinity.reserve(sessionKey, {
+        tenantId: tenant.id,
+        routeTarget: model,
+        provider: accountProviderId,
+        model,
+        accountId: picked.account.id,
+      })
+    }
     // 调用方没指定推理档位时默认按中档下发（见 reasoning.js）。
     const catalogEntry = modelCatalog.find(m =>
       String(m.id) === String(model) && String(m.provider ?? 'buddy') === accountProviderId)
@@ -288,20 +325,43 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
       // 反过来（旧实现）会在磁盘写失败时把「上游已生成且已计费」的请求报成
       // 502，下游据此重试 → 再烧一次额度；而且 relay 从未执行，上游响应体
       // 既不消费也不取消，连接悬空。
-      const outcome = await relayFn(response, res, wantsStream, model, {
-        startedAt,
-        // 036：客户端断开（res close）要让 relay 知道，才能记 client_aborted 而不是 502。
-        signal,
-        ...(accountProviderId === 'raccoon' ? {
-          firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
-          chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
-        } : {}),
-      })
+      // 上游已接受本次请求：先落粘性绑定，再开始向下游输出（否则客户端收到
+      // 响应后立刻发下一轮时，可能早于响应结束后的 bind 执行）。真实消耗在
+      // relay 结束后补记，不重复计请求轮数。
+      if (affinity !== null && sessionKey !== null) {
+        affinity.bind(sessionKey, {
+          provider: accountProviderId,
+          model,
+          accountId: picked.account.id,
+          creditDelta: 0,
+          tenantId: tenant.id,
+          routeTarget: model,
+        })
+      }
+      let outcome
+      try {
+        outcome = await relayFn(response, res, wantsStream, model, {
+          startedAt,
+          // 036：客户端断开（res close）要让 relay 知道，才能记 client_aborted 而不是 502。
+          signal,
+          ...(accountProviderId === 'raccoon' ? {
+            firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
+            chunkTimeoutMs: settings.raccoonChunkTimeoutMs,
+          } : {}),
+        })
+      } catch (error) {
+        if (affinity !== null && sessionKey !== null) affinity.unbind(sessionKey)
+        throw error
+      }
       await pool
         .reportSuccess(picked.account.id, model)
         .catch(error => log(`[chat] 记成功失败（不影响本次响应）：${error?.message ?? error}`))
       // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
       pool.noteSpend(picked.account.id, outcome.credit ?? 0)
+      if (affinity !== null && sessionKey !== null) {
+        if (outcome.ok === true) affinity.addSpend(sessionKey, outcome.credit ?? 0)
+        else if (outcome.clientAborted !== true) affinity.unbind(sessionKey)
+      }
       log(`[chat] model=${model} account=${picked.account.nickname} stream=${wantsStream}`)
       // 036：客户端主动断开记 client_aborted：ok=1（不算失败）、status 499，
       // 与「上游失败」区分开，避免 502 upstream_error 污染账本与排查。
@@ -542,6 +602,7 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
       log(`[chat] 上游 ${error.kind} 错误，换号重试：${error.message}`)
     } finally {
       pool.release(picked.account.id)
+      if (affinity !== null && sessionKey !== null) affinity.release(sessionKey)
     }
   }
 

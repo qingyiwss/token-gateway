@@ -85,6 +85,11 @@ export class Config {
       buddyRampUpMs: numberOr(env.CBG_BUDDY_RAMP_UP_MS, stored?.buddyRampUpMs, 30 * 60 * 1000),
       buddyRestrictedPauseMs: numberOr(env.CBG_BUDDY_RESTRICTED_PAUSE_MS, stored?.buddyRestrictedPauseMs, 2 * 3600 * 1000),
       buddySpendStep: numberOr(env.CBG_BUDDY_SPEND_STEP, stored?.buddySpendStep, 100),
+      // 044：会话级粘性路由与活跃会话错峰占槽（纯内存，重启清零）。
+      sessionActiveMs: numberOr(env.CBG_SESSION_ACTIVE_MS, stored?.sessionActiveMs, 5 * 60 * 1000),
+      sessionTtlMs: numberOr(env.CBG_SESSION_TTL_MS, stored?.sessionTtlMs, 30 * 60 * 1000),
+      sessionMaxSpend: numberOr(env.CBG_SESSION_MAX_SPEND, stored?.sessionMaxSpend, 0),
+      sessionMaxRequests: numberOr(env.CBG_SESSION_MAX_REQUESTS, stored?.sessionMaxRequests, 0),
       raccoonLedgerEnabled: env.CBG_RACCOON_LEDGER === undefined
         ? stored?.raccoonLedgerEnabled !== false
         : env.CBG_RACCOON_LEDGER !== '0' && env.CBG_RACCOON_LEDGER !== 'false',

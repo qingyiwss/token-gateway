@@ -16,6 +16,7 @@ import { absorbUsage } from './usage-sink.js'
 import { handleChat } from './chat.js'
 import { inbandOfObject, queuedErrorFrom } from './relay.js'
 import { readSseChunk } from './sse-read.js'
+import { deriveSessionKey } from '../session-affinity.js'
 
 export class ResponsesRequestError extends Error {}
 
@@ -251,7 +252,18 @@ export async function handleResponses(ctx, req, res, body, tenant) {
   }
   const relayFn = (response, targetRes, wantsStream, model, opts = {}) =>
     relayResponses(response, targetRes, wantsStream, model, { ...opts, ...meta })
-  await handleChat(ctx, req, res, chat, tenant, { relay: relayFn })
+  // 044：prompt_cache_key 在协议转换时会被丢弃，必须从原始 Responses body 取会话键；
+  // 原始 body 只有 input（没有 messages），取不到时交给 handleChat 用转换后的首条 user 兜底。
+  const rawModel = typeof body.model === 'string' ? body.model.trim() : ''
+  const rawSessionKey = deriveSessionKey({
+    headers: req.headers,
+    body,
+    tenantId: tenant.id,
+    routeTarget: rawModel,
+  })
+  const options = { relay: relayFn }
+  if (rawSessionKey !== null) options.sessionKey = rawSessionKey
+  await handleChat(ctx, req, res, chat, tenant, options)
 }
 
 function responsesUsage(captured, totalTokens, reasoningTokens) {

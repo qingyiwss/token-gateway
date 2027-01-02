@@ -31,6 +31,11 @@ export class Store {
     this.#file = file
   }
 
+  /** 044：同步只读快照（未加载过或刚失效返回 null）；只供选号排序读缓存。 */
+  peek() {
+    return this.#cache
+  }
+
   /** 读全量（带内存缓存）。文件不存在时返回空池。 */
   async read() {
     const cached = this.#cache
