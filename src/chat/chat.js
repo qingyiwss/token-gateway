@@ -248,8 +248,7 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
     const pickOpts = { signal }
     if (tracker !== null) {
       pickOpts.sessionAffinity = tracker.pickOptions({
-        preferredAccountId: tracker.binding !== null && !tried.has(tracker.binding.accountId) ? tracker.binding.accountId : null,
-        avoidAccountId: tracker.avoidAccountId,
+        tried,
         provider: null,
       })
     }

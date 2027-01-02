@@ -22,13 +22,30 @@ import { isClientAbort, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
 import { createSessionTracker } from './session-lifecycle.js'
+import { memberKeyOf } from '../session-affinity.js'
 import {
   capacityRetryDelaysOf,
   observeSuspect,
 } from './channel-guard.js'
 
-function memberKeyOf(provider, model) {
-  return `${provider}\u0000${model}`
+/**
+ * 044：同一会话的成员排序使用稳定随机种子，避免并发首轮各自 Math.random
+ * 选出不同主成员；不同会话仍按权重均匀分布。
+ */
+function sessionRandom(seed) {
+  if (typeof seed !== 'string' || seed === '') return Math.random
+  let state = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    state ^= seed.charCodeAt(i)
+    state = Math.imul(state, 16777619)
+  }
+  return () => {
+    state = (state + 0x6D2B79F5) | 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
 }
 
 /**
@@ -218,30 +235,55 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   // 044：频控之外的会话粘性。老会话把绑定成员排最前；新会话按
   // 免费可用 → 最快过期 → 活跃占用少 → 权重排序主通道。
   const tracker = createSessionTracker(affinity, { sessionKey, tenantId: tenant.id, routeTarget: model })
-  let binding = tracker?.binding ?? null
-  const overLimitAvoidId = tracker?.avoidAccountId ?? null
-  let planOptions = {}
-  if (binding === null) {
+  const orderRandom = sessionRandom(`${sessionKey ?? ''}:primary-order`)
+  const planRandom = sessionRandom(`${sessionKey ?? ''}:combo-plan`)
+  const currentBinding = () => affinity?.preferredTarget?.(sessionKey) ?? tracker?.binding ?? null
+  const buildPlan = (binding) => {
+    let planOptions = {}
+    if (binding === null) {
+      const activeCounts = affinity !== null
+        ? affinity.activeMemberCounts(name, Date.now(), sessionKey)
+        : null
+      planOptions = {
+        primaryOrder: orderPrimaryMembers(combo, catalog, pool, {
+          activeCounts,
+          now: Date.now(),
+          random: orderRandom,
+        }),
+      }
+    }
+    const built = planComboAttempts(combo, planRandom, planOptions)
+    if (binding !== null) {
+      const boundIndex = built.findIndex(step => step.provider === binding.provider && step.model === binding.model)
+      if (boundIndex > 0) {
+        const [boundStep] = built.splice(boundIndex, 1)
+        built.unshift(boundStep)
+      }
+    }
+    return built
+  }
+  let plan
+  if (affinity !== null && sessionKey !== null) {
     // 044：Combo 新会话排序只读缓存；先异步预热渠道设置/账号快照，排序本身仍同步。
     const providers = [...new Set((combo.members ?? []).map(m => String(m.provider ?? '')))]
     await pool.prepareExpiryCache?.(providers).catch(() => null)
-    const activeCounts = affinity !== null
-      ? affinity.activeMemberCounts(name, Date.now(), sessionKey)
-      : null
-    planOptions = {
-      primaryOrder: orderPrimaryMembers(combo, catalog, pool, {
-        activeCounts,
-        now: Date.now(),
-      }),
+    const claim = () => {
+      const current = currentBinding()
+      const enabledMembers = (combo.members ?? [])
+        .filter(m => m?.enabled !== false)
+        .map(m => `${m.provider}/${m.model}/${m.weight}/${m.fallbackOnly === true}`)
+        .sort()
+        .join('|')
+      return affinity.claimPlan(
+        sessionKey,
+        `${current?.provider ?? ''}/${current?.model ?? ''}|${enabledMembers}`,
+        () => buildPlan(current),
+      )
     }
-  }
-  const plan = planComboAttempts(combo, Math.random, planOptions)
-  if (binding !== null) {
-    const boundIndex = plan.findIndex(step => step.provider === binding.provider && step.model === binding.model)
-    if (boundIndex > 0) {
-      const [boundStep] = plan.splice(boundIndex, 1)
-      plan.unshift(boundStep)
-    }
+    plan = claim()
+    if (plan.length === 0) plan = buildPlan(currentBinding())
+  } else {
+    plan = buildPlan(currentBinding())
   }
   if (plan.length === 0) {
     track({ ok: false, status: 503, errorKind: 'combo_empty', model })
@@ -291,9 +333,6 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
     // 所以先在本渠道内把号试完：b1 限流时应该试 b2、b3，而不是换渠道。
     const provider = getProvider(step.provider)
     const tried = new Set()
-    const boundHere = binding !== null
-      && binding.provider === step.provider && binding.model === step.model
-      ? binding : null
     // 031：排队预算按成员渠道取（此前写死读 raccoonQueueTimeoutMs，buddy 成员会用商汤的预算）。
     const comboQueueTimeoutMs = (await pool.queueTimeoutMsFor?.(step.provider)) || 30_000
     let comboQueuedRetries = 0
@@ -318,8 +357,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       const pickOpts = { signal }
       if (tracker !== null) {
         pickOpts.sessionAffinity = tracker.pickOptions({
-          preferredAccountId: boundHere !== null && !tried.has(boundHere.accountId) ? boundHere.accountId : null,
-          avoidAccountId: boundHere === null ? overLimitAvoidId : null,
+          tried,
           provider: step.provider,
         })
       }

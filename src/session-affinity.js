@@ -67,6 +67,7 @@ export class SessionAffinity {
   #leases = new Map()
   #bindingEpoch = new Map()
   #bindingCommitted = new Map()
+  #plans = new Map()
   #nextEpoch = 0
   #nextLease = 0
   #config = { ...DEFAULTS }
@@ -91,6 +92,9 @@ export class SessionAffinity {
         if (lease.at + this.#config.stickyTtlMs < Date.now()) leases.delete(token)
       }
       if (leases.size === 0) this.#leases.delete(key)
+    }
+    for (const [key, plan] of this.#plans) {
+      if (plan.at + this.#config.stickyTtlMs < Date.now()) this.#plans.delete(key)
     }
     return this
   }
@@ -152,6 +156,48 @@ export class SessionAffinity {
     return lease === null ? null : this.#viewOfLease(lease)
   }
 
+  /**
+   * 选号用的实时视图：绑定已超限但被在途租约保留时，优先返回新一代的
+   * pending 租约，避免并发新请求看不到先到请求刚选的新账号。
+   */
+  preferredTarget(key, now = Date.now()) {
+    const entry = this.get(key, now)
+    if (entry === null || !this.isOverLimit(entry)) return entry
+    const epoch = this.#bindingEpoch.get(key)
+    const leases = this.#leases.get(key)
+    if (leases === undefined) return entry
+    let latest = null
+    for (const [token, lease] of leases) {
+      if (now - lease.at > this.#config.stickyTtlMs) {
+        leases.delete(token)
+        continue
+      }
+      if (lease.epoch === epoch && sameTarget(lease, entry)) continue
+      if (latest === null || lease.at >= latest.at) latest = lease
+    }
+    if (leases.size === 0) this.#leases.delete(key)
+    return latest === null ? entry : this.#viewOfLease(latest)
+  }
+
+  /**
+   * 同一会话首次生成的 Combo 尝试计划先到先得；绑定成员或组合可用成员变化时
+   * 上下文不同则重建，避免老会话被旧计划拉回已改绑/已禁用的成员。
+   */
+  claimPlan(key, context, build, now = Date.now()) {
+    if (key === null || key === undefined) return build()
+    const existing = this.#plans.get(key)
+    if (existing !== undefined && existing.context === context && now - existing.at <= this.#config.stickyTtlMs) {
+      return existing.plan.map(step => ({ ...step }))
+    }
+    const plan = build()
+    this.#plans.delete(key)
+    this.#plans.set(key, { plan: plan.map(step => ({ ...step })), context, at: now })
+    while (this.#plans.size > this.#config.maxSessions) {
+      this.#plans.delete(this.#plans.keys().next().value)
+    }
+    return plan
+  }
+
   isOverLimit(entry) {
     if (entry === null || entry === undefined) return false
     const { maxSpend, maxRequests } = this.#config
@@ -196,6 +242,7 @@ export class SessionAffinity {
       lease.epoch = epoch
       lease.at = now
     }
+    this.#plans.delete(key)
     while (this.#bindings.size > this.#config.maxSessions) {
       const oldest = this.#bindings.keys().next().value
       this.#forgetBinding(oldest)
@@ -212,6 +259,7 @@ export class SessionAffinity {
     }
     this.#forgetBinding(key)
     this.#leases.delete(key)
+    this.#plans.delete(key)
   }
 
   /**
@@ -230,6 +278,7 @@ export class SessionAffinity {
       }
     }
     this.#forgetBinding(key)
+    this.#plans.delete(key)
   }
 
   /** 请求结束时补记真实消耗，不重复计一次请求轮数。 */

@@ -107,7 +107,7 @@ async function setup({ accounts = 3, providerId = 'raccoon', extraSettings = {},
   const base = `http://127.0.0.1:${srv.server.address().port}`
   const tokenToName = new Map(entries.map(e => [e.credential.access_token, e.nickname]))
   return {
-    base, srv, key, calls, entries, tokenToName, channelStore,
+    base, srv, key, calls, entries, tokenToName, channelStore, comboStore,
     async close() {
       await srv.close()
       closeUsageDb(usageDb)
@@ -207,6 +207,29 @@ test('044 直连并发：3 个新会话错峰占 A/B/C，多轮锁定 且旧会�
     const health = await (await fetch(`${ctx.base}/health`)).json()
     assert.equal(health.sessions.activeSessions, 3)
     assert.equal(health.sessions.stickySessions, 3)
+  } finally { await ctx.close() }
+})
+
+test('044 并发首轮：同一新会话同时发起两条请求也锁到同一账号', async () => {
+  const ctx = await setup({
+    accounts: 3,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const responses = await Promise.all([chat(ctx, { session: 'race' }), chat(ctx, { session: 'race' })])
+    for (const response of responses) {
+      assert.equal(response.status, 200)
+      await response.text()
+    }
+    assert.equal(ctx.calls.length, 2)
+    assert.equal(ctx.calls[0].token, ctx.calls[1].token, '同会话并发首轮不能因 tracker 旧快照分落两个账号')
+    const entry = ctx.srv.affinity.get(keyOf('race'))
+    assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[0].token).id)
+    assert.equal(entry.requests, 2)
   } finally { await ctx.close() }
 })
 
@@ -436,6 +459,114 @@ test('044 Combo：3 个新会话都留在免费主通道并分落 A/B/C；老会
   } finally { await ctx.close() }
 })
 
+test('044 Combo 并发首轮：并列免费主成员时同一新会话也锁到同一个成员与账号', async () => {
+  const combos = [{
+    name: 'twofree', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: false, enabled: true },
+    ],
+  }]
+  const bothFree = [
+    { id: 'flash', name: 'flash', object: 'model', free: true, supportsReasoning: false },
+    { id: 'pro', name: 'pro', object: 'model', free: true, supportsReasoning: false },
+  ]
+  const ctx = await setup({
+    accounts: 3, combos, models: bothFree,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const responses = await Promise.all(Array.from({ length: 8 }, () =>
+      chat(ctx, { session: 'race', model: 'combo/twofree' })))
+    for (const response of responses) {
+      assert.equal(response.status, 200)
+      await response.text()
+    }
+    assert.equal(new Set(ctx.calls.map(c => c.model)).size, 1, '并列主成员的并发首轮不能各自随机到不同成员')
+    assert.equal(new Set(ctx.calls.map(c => c.token)).size, 1, '同一新会话的并发首轮必须落同一账号')
+    const entry = ctx.srv.affinity.get(keyOf('race', 'combo/twofree'))
+    assert.ok(entry)
+    assert.equal(entry.model, ctx.calls[0].model)
+    assert.equal(entry.requests, 8)
+  } finally { await ctx.close() }
+})
+
+test('044 Combo 并发首轮：主成员首试失败时所有兄弟仍走同一份回退计划', async () => {
+  const combos = [{
+    name: 'three', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'alt', weight: 1, fallbackOnly: false, enabled: true },
+    ],
+  }]
+  const threeFree = [
+    { id: 'flash', name: 'flash', object: 'model', free: true, supportsReasoning: false },
+    { id: 'pro', name: 'pro', object: 'model', free: true, supportsReasoning: false },
+    { id: 'alt', name: 'alt', object: 'model', free: true, supportsReasoning: false },
+  ]
+  let firstModel = null
+  const ctx = await setup({
+    accounts: 3, combos, models: threeFree,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (firstModel === null) firstModel = body.model
+      if (body.model === firstModel) {
+        const error = new Error('temporary failure, please retry in 1 minute')
+        error.kind = 'rate_limited'
+        error.retryable = true
+        error.resetAtMs = Date.now() + 3600_000
+        error.status = 429
+        throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const responses = await Promise.all(Array.from({ length: 8 }, () =>
+      chat(ctx, { session: 'race-failure', model: 'combo/three' })))
+    for (const response of responses) {
+      assert.equal(response.status, 200)
+      await response.text()
+    }
+    const entry = ctx.srv.affinity.get(keyOf('race-failure', 'combo/three'))
+    const successes = ctx.calls.filter(c => c.model === entry.model)
+    assert.equal(entry.requests, 8)
+    assert.equal(new Set(successes.map(c => c.token)).size, 1, '回退成员上的账号必须一致')
+  } finally { await ctx.close() }
+})
+
+test('044 超限保留旧绑定且两个并发新请求：应锁定同一新账号', async () => {
+  const ctx = await setup({ accounts: 3, extraSettings: { sessionMaxRequests: 2 } })
+  try {
+    assert.equal((await chat(ctx, { session: 'limit-race' })).status, 200)
+    const slow = chat(ctx, { session: 'limit-race' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const originalChat = ctx.srv.pool
+    // 第一轮+在途长流锁住 A 并达到上限；随后两个新请求竞态。
+    const [r1, r2, r3] = await Promise.all([
+      slow,
+      chat(ctx, { session: 'limit-race' }),
+      new Promise(resolve => setTimeout(() => resolve(chat(ctx, { session: 'limit-race' })), 10)),
+    ])
+    for (const response of [r1, r2, r3]) {
+      assert.equal(response.status, 200)
+      await response.text()
+    }
+    const newCalls = ctx.calls.slice(2)
+    assert.equal(newCalls.length, 2)
+    assert.equal(newCalls[0].token, newCalls[1].token, '超限后并发新请求应共用同一新账号')
+    const entry = ctx.srv.affinity.get(keyOf('limit-race'))
+    assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === newCalls[0].token).id)
+    assert.equal(entry.requests, 2)
+  } finally { await ctx.close() }
+})
+
 test('044 Combo 主成员：免费优先 → 最快过期优先 → 兜底计划仍把备用排最后', () => {
   const now = 1_800_000_000_000
   const combo = {
@@ -507,6 +638,66 @@ test('044 Combo 降级：免费主成员失败后落到备用并改绑，之后�
     const before = ctx.calls.length
     assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
     assert.equal(ctx.calls[before].model, 'pro', '已绑定备用成员的老会话留在原成员，不因免费恢复而横跳')
+  } finally { await ctx.close() }
+})
+
+test('044 Combo 改绑缓存失效：限流恢复后老会话仍留在已绑定的备用成员，不被旧计划拉回主成员', async () => {
+  const combos = [{
+    name: 'mix', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: true, enabled: true },
+    ],
+  }]
+  let freeDown = false
+  const ctx = await setup({
+    accounts: 3, combos,
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (freeDown && body.model === 'flash') {
+        const error = new Error('free rate limited, please retry in 1 minute')
+        error.kind = 'rate_limited'
+        error.retryable = true
+        error.resetAtMs = Date.now() + 50
+        error.status = 429
+        throw error
+      }
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls.at(-1).model, 'flash')
+    freeDown = true
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls.at(-1).model, 'pro')
+    await new Promise(resolve => setTimeout(resolve, 80))
+    freeDown = false
+    const before = ctx.calls.length
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls[before].model, 'pro', '已改绑的老会话不因主成员恢复而回跳旧计划')
+  } finally { await ctx.close() }
+})
+
+test('044 Combo 禁用缓存失效：管理员禁用已绑定成员后，下一轮立即离开该成员', async () => {
+  const combos = [{
+    name: 'mix', enabled: true,
+    members: [
+      { provider: 'raccoon', model: 'flash', weight: 1, fallbackOnly: false, enabled: true },
+      { provider: 'raccoon', model: 'pro', weight: 1, fallbackOnly: true, enabled: true },
+    ],
+  }]
+  const ctx = await setup({ accounts: 3, combos })
+  try {
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls.at(-1).model, 'flash')
+    await ctx.comboStore.mutate(draft => {
+      draft.combos[0].members[0].enabled = false
+      return draft
+    })
+    const before = ctx.calls.length
+    assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
+    assert.equal(ctx.calls[before].model, 'pro', '已禁用成员不能被旧计划继续调用')
   } finally { await ctx.close() }
 })
 
@@ -670,6 +861,34 @@ test('044 上限后的同号重绑：计数重置到新代，旧代在途消耗�
   assert.equal(end.accountId, 'A')
   assert.equal(end.requests, 1)
   assert.equal(end.spent, 0, '旧代成功请求的消耗不能记到同号的新一代绑定')
+})
+
+test('044 请求级租约：并发首轮都在 reserve 前建 tracker，选号时仍动态锁定先到租约/绑定', () => {
+  const affinity = new SessionAffinity({ stickyTtlMs: 5000 })
+  const key = 't|m|concurrent-first'
+  const a = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const first = createSessionTracker(affinity, { sessionKey: key, tenantId: 't', routeTarget: 'm' })
+  const second = createSessionTracker(affinity, { sessionKey: key, tenantId: 't', routeTarget: 'm' })
+  const opts1 = first.pickOptions({ provider: 'p', tried: new Set() })
+  assert.equal(opts1.preferredAccountId, null)
+  first.adopt({ sessionToken: opts1.onReserve(a) })
+  const opts2 = second.pickOptions({ provider: 'p', tried: new Set() })
+  assert.equal(opts2.preferredAccountId, 'A', '后选号者在首个请求尚未 bind 时也应看到它的 pending 租约')
+  assert.equal(opts2.avoidAccountId, null)
+  first.bind(a)
+  assert.equal(opts2.preferredAccountId, 'A', '首个请求 bind 后动态首选同一账号')
+  const triedOpts = second.pickOptions({ provider: 'p', tried: new Set(['A']) })
+  assert.equal(triedOpts.preferredAccountId, null, '当前绑定已被本请求试过时不再首选')
+  second.adopt({ sessionToken: opts2.onReserve(a) })
+  second.bind(a)
+  assert.equal(affinity.get(key).requests, 2, '并发首轮落到同一绑定代')
+  second.succeed(0)
+  second.finish()
+  first.succeed(0)
+  first.finish()
+  const done = affinity.get(key)
+  assert.equal(done.accountId, 'A')
+  assert.equal(done.requests, 2)
 })
 
 test('044 并发同会话：旧流完成后不会把消耗记到超限改绑的新账号', async () => {
