@@ -28,6 +28,8 @@ export const CLIENT_VERSION = '1.106.1'
 /** 登录流程各步的响应码：未就绪不是错误，继续轮询即可。 */
 const CODE_TOKEN_NOT_READY = 11217
 const CODE_ACCOUNT_NOT_READY = 12151
+/** 上游在 HTTP 200 帧内 / 429 里表示限流的业务码。 */
+export const RATE_LIMITED_BUSINESS_CODE = 6004
 
 /**
  * 上游网关对请求体做 system 模板检测：命中 DSH 的 system 提示词原文
@@ -242,7 +244,7 @@ export function classifyError(status, bodyText, requestModel) {
       resetAtMs: null,
     })
   }
-  if (status === 429 || code === 6004) {
+  if (status === 429 || code === RATE_LIMITED_BUSINESS_CODE) {
     let resetAtMs = null
     const raw = Number(body?.resetAt ?? body?.extra?.resetAt ?? 0)
     if (Number.isFinite(raw) && raw > 0) {

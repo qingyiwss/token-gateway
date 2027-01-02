@@ -8,6 +8,7 @@ import { UpstreamError } from '../upstream.js'
 import { parseQueuedError, queuedDelayMs, QUEUE_BUSINESS_CODE } from '../providers/raccoon.js'
 import { corsHeaders, isClientAbort, json } from '../shared/http.js'
 import { absorbUsage } from './usage-sink.js'
+import { readSseChunk } from './sse-read.js'
 
 export { absorbUsage }
 
@@ -93,37 +94,6 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
       errorKind: 'client_aborted',
       errorMessage: String(error?.message ?? 'client aborted'),
     })
-    const readChunk = async (reader, ms, code) => {
-      let timer = null
-      let onAbort = null
-      try {
-        return await Promise.race([
-          reader.read(),
-          ...(ms > 0 ? [new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              const error = new Error(code === 'first_token_timeout' ? '上游首字超时' : '上游流式分块空闲超时')
-              error.code = code
-              reject(error)
-            }, ms)
-          })] : []),
-          // 036：客户端断开时 reader.read() 不一定马上 reject（上游还没发块时），
-          // 用 abort 事件立刻结束等待，避免白等到首字/分块超时。
-          // 没配超时（ms<=0）时也要竞速 abort，否则默认配置下 abort 根本不会被打断。
-          ...(signal === null ? [] : [new Promise((_, reject) => {
-            onAbort = () => {
-              const error = new Error('客户端已断开')
-              error.code = 'client_aborted'
-              reject(error)
-            }
-            if (signal.aborted) onAbort()
-            else signal.addEventListener('abort', onAbort, { once: true })
-          })]),
-        ])
-      } finally {
-        if (timer !== null) clearTimeout(timer)
-        if (onAbort !== null && signal !== null) signal.removeEventListener('abort', onAbort)
-      }
-    }
     if (wantsStream) {
       let headersWritten = false
       let abortedBeforeHeaders = false
@@ -159,7 +129,7 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
           const timeoutCode = first ? 'first_token_timeout' : 'chunk_timeout'
           const timeoutMs = first ? firstTokenTimeoutMs : chunkTimeoutMs
           try {
-            chunkResult = await readChunk(reader, timeoutMs, timeoutCode)
+            chunkResult = await readSseChunk(reader, timeoutMs, timeoutCode, signal)
           } catch (readError) {
             if (isClientAbort(signal, readError)) {
               clientAbortedFlag = true
@@ -278,7 +248,7 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
     const timeoutMs = first ? firstTokenTimeoutMs : chunkTimeoutMs
     let chunkResult
     try {
-      chunkResult = await readChunk(reader, timeoutMs, timeoutCode)
+      chunkResult = await readSseChunk(reader, timeoutMs, timeoutCode, signal)
     } catch (readError) {
       // 036：客户端主动断开 → client_aborted（不写 json，不当成 502）。
       if (isClientAbort(signal, readError)) {

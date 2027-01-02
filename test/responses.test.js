@@ -11,8 +11,9 @@ import path from 'node:path'
 import { Store, toAccountEntry } from '../src/store.js'
 import { Pool } from '../src/pool.js'
 import { ChannelStore } from '../src/breaker.js'
-import { openUsageDb, closeUsageDb } from '../src/usage.js'
+import { openUsageDb, closeUsageDb, listRecent } from '../src/usage.js'
 import { createTenant } from '../src/tenant.js'
+import { ComboStore } from '../src/combo-store.js'
 import { registerProvider, __clearProviders } from '../src/providers/registry.js'
 import { createServer } from '../src/server.js'
 import { UpstreamError, chat as upstreamChat, neutralizeSystem, prepareCodebuddyMessages } from '../src/upstream.js'
@@ -326,6 +327,32 @@ test('043 relay 流式：function_call 增量累加，参数 delta 与 done 齐�
   assert.equal(out.ok, true)
 })
 
+test('043 relay 流式：正文/工具参数含字面量 [DONE] 不会被当成结束标记', async () => {
+  const res = fakeRes()
+  const frames = [
+    frame({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { content: 'SSE 结束标记是 data: [DONE] ' }, finish_reason: null }] }),
+    frame({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { content: '后面还有正文' }, finish_reason: 'stop' }] }),
+    'data: [DONE]',
+  ]
+  const out = await relayResponses(sse(frames), res, true, 'm', {})
+  const events = parseSse(res.body())
+  assert.equal(events.at(-1).event, 'response.completed')
+  assert.equal(events.at(-1).data.response.output_text, 'SSE 结束标记是 data: [DONE] 后面还有正文')
+  assert.equal(out.ok, true)
+
+  const toolRes = fakeRes()
+  const toolFrames = [
+    frame({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 't1', type: 'function', function: { name: 'write_file', arguments: '{"text":"[DONE]' } }] }, finish_reason: null }] }),
+    frame({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"}' } }] }, finish_reason: 'tool_calls' }] }),
+    'data: [DONE]',
+  ]
+  const toolOut = await relayResponses(sse(toolFrames), toolRes, true, 'm', {})
+  const toolEvents = parseSse(toolRes.body())
+  assert.equal(toolEvents.at(-1).event, 'response.completed')
+  assert.equal(toolEvents.at(-1).data.response.output[0].arguments, '{"text":"[DONE]"}')
+  assert.equal(toolOut.ok, true)
+})
+
 test('043 relay 流式：上游中途 EOF（无 finish_reason/[DONE]）发 response.failed，绝无 completed', async () => {
   const res = fakeRes()
   const frames = [
@@ -355,6 +382,17 @@ test('043 relay 流式：帧内错误发 response.failed；首帧排队/空流�
   assert.equal(events.at(-1).data.response.error.code, 'rate_limited')
   assert.equal(out.ok, false)
 
+  const queuedMidRes = fakeRes()
+  const queuedMid = await relayResponses(sse([
+    frame({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { content: '半' }, finish_reason: null }] }),
+    frame({ code: 10605, msg: '排队中', data: { isQueued: true, serviceAvailable: false, retry_after_ms: 1200 } }),
+  ]), queuedMidRes, true, 'm', {})
+  const queuedMidEvents = parseSse(queuedMidRes.body())
+  assert.equal(queuedMidEvents.at(-1).event, 'response.failed')
+  assert.equal(queuedMidEvents.at(-1).data.response.error.code, 'queued')
+  assert.equal(queuedMid.ok, false)
+  assert.equal(queuedMid.errorKind, 'queued')
+
   const queuedRes = fakeRes()
   const queued = { code: 10605, msg: 'queued', data: { isQueued: true, serviceAvailable: false, retry_after_ms: 1500 } }
   await assert.rejects(
@@ -380,6 +418,13 @@ test('043 relay 流式：首字超时发 failed；客户端 abort 返回 clientA
   assert.equal(lateEvents.at(-1).event, 'response.failed')
   assert.equal(lateEvents.at(-1).data.response.error.code, 'first_token_timeout')
   assert.equal(late.ok, false)
+
+  const idleRes = fakeRes()
+  const idle = await relayResponses(sse(textFrames('m', 'late'), { delays: [0, 80] }), idleRes, true, 'm', { startedAt: Date.now(), firstTokenTimeoutMs: 200, chunkTimeoutMs: 10 })
+  const idleEvents = parseSse(idleRes.body())
+  assert.equal(idleEvents.at(-1).event, 'response.failed')
+  assert.equal(idleEvents.at(-1).data.response.error.code, 'chunk_timeout')
+  assert.equal(idle.errorKind, 'chunk_timeout')
 
   const abortRes = fakeRes()
   const controller = new AbortController()
@@ -408,9 +453,10 @@ function fakeProvider(handler) {
   }
 }
 
-async function setup(providerChat) {
+async function setup(providerChat, combos = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-responses-'))
   const store = new Store(path.join(dir, 'accounts.json'))
+  if (combos !== null) fs.writeFileSync(path.join(dir, 'combos.json'), JSON.stringify({ combos }))
   const entry = toAccountEntry(
     { access_token: 'tok-0', refresh_token: '', expires_at: String(Date.now() + 3600_000), nickname: '号0', user_id: 'uid-0' },
     { nickname: '号0', provider: 'raccoon' },
@@ -428,7 +474,11 @@ async function setup(providerChat) {
   const { key } = createTenant(usageDb, { id: 't-r', name: 't-r' })
   __clearProviders()
   registerProvider(fakeProvider(providerChat))
-  const srv = createServer({ config, pool, store, usageDb, comboStore: null, channelStore, log: () => {} })
+  const srv = createServer({
+    config, pool, store, usageDb, channelStore,
+    comboStore: combos === null ? null : new ComboStore(path.join(dir, 'combos.json')),
+    log: () => {},
+  })
   srv.primeKeys(settings)
   await srv.listen()
   const base = `http://127.0.0.1:${srv.server.address().port}`
@@ -438,7 +488,7 @@ async function setup(providerChat) {
     __clearProviders()
     fs.rmSync(dir, { recursive: true, force: true })
   }
-  return { base, key, close }
+  return { base, key, usageDb, close }
 }
 
 function postResponses(base, key, body) {
@@ -496,12 +546,74 @@ test('043 路由端到端：流式 SSE、非法缺 input 400、无 Key 401', asy
     const bad = await postResponses(ctx.base, ctx.key, { model: 'm-1' })
     assert.equal(bad.status, 400)
     assert.equal((await bad.json()).error.type, 'invalid_request_error')
+    assert.equal(listRecent(ctx.usageDb, { limit: 10 }).length, 0, '非法请求不能写用量')
 
     const unauthorized = await fetch(`${ctx.base}/v1/responses`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm-1', input: 'hi' }),
     })
     assert.equal(unauthorized.status, 401)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('043 路由端到端：combo 组合路由同样返回 Responses 形状', async () => {
+  const seen = []
+  const ctx = await setup(async (cred, body) => {
+    seen.push(body)
+    return sseResponse(body.model, 'combo-ok')
+  }, [{ name: 'c1', members: [{ provider: 'raccoon', model: 'm-1', weight: 1 }] }])
+  try {
+    const response = await postResponses(ctx.base, ctx.key, { model: 'combo/c1', input: 'hi' })
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal(payload.object, 'response')
+    assert.equal(payload.model, 'm-1')
+    assert.equal(payload.status, 'completed')
+    assert.equal(payload.output_text, 'combo-ok')
+    assert.equal(seen[0].model, 'm-1')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('043 路由端到端：客户端断开按 client_aborted/499 记账，不写 error 用量', async () => {
+  let entered = false
+  const ctx = await setup(async (cred, body, opts) => {
+    entered = true
+    await new Promise((resolve, reject) => {
+      const abort = () => {
+        const error = new Error('client aborted')
+        error.name = 'AbortError'
+        reject(error)
+      }
+      if (opts?.signal?.aborted) abort()
+      else opts?.signal?.addEventListener('abort', abort, { once: true })
+    })
+  })
+  try {
+    const controller = new AbortController()
+    const pending = fetch(`${ctx.base}/v1/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm-1', input: 'hi', stream: true }),
+      signal: controller.signal,
+    }).catch(() => null)
+    const startedAt = Date.now()
+    while (!entered && Date.now() - startedAt < 2000) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(entered, true)
+    controller.abort()
+    await pending
+    let row = null
+    const deadline = Date.now() + 2000
+    while (row === null && Date.now() < deadline) {
+      row = listRecent(ctx.usageDb, { limit: 10 }).find(item => item.errorKind === 'client_aborted') ?? null
+      if (row === null) await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.ok(row, '应写一条 client_aborted 用量记录')
+    assert.equal(Number(row.status), 499)
+    assert.equal(row.ok, true)
   } finally {
     await ctx.close()
   }

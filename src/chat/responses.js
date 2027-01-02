@@ -8,13 +8,14 @@
 
 import { randomUUID } from 'node:crypto'
 
-import { UpstreamError } from '../upstream.js'
+import { RATE_LIMITED_BUSINESS_CODE, UpstreamError } from '../upstream.js'
 import { QUEUE_BUSINESS_CODE } from '../providers/raccoon.js'
 import { corsHeaders, isClientAbort, json, openAiError } from '../shared/http.js'
 import { PRESERVE_INSTRUCTIONS } from '../shared/message-marks.js'
 import { absorbUsage } from './usage-sink.js'
 import { handleChat } from './chat.js'
 import { inbandOfObject, queuedErrorFrom } from './relay.js'
+import { readSseChunk } from './sse-read.js'
 
 export class ResponsesRequestError extends Error {}
 
@@ -522,14 +523,14 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
         throw new UpstreamError(inband.message, {
           status: 429,
           code: inband.code,
-          kind: inband.code === 6004 ? 'rate_limited' : 'server',
+          kind: inband.code === RATE_LIMITED_BUSINESS_CODE ? 'rate_limited' : 'server',
           retryable: true,
           resetAtMs: inband.resetAtMs ?? Date.now() + 3600_000,
         })
       }
       failed = {
         message: inband.message,
-        code: inband.code === 6004 ? 'rate_limited' : 'stream_interrupted',
+        code: inband.code === RATE_LIMITED_BUSINESS_CODE ? 'rate_limited' : 'stream_interrupted',
       }
       return true
     }
@@ -546,35 +547,6 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
     return false
   }
 
-  const readChunk = async (ms, code) => {
-    let timer = null
-    let onAbort = null
-    try {
-      return await Promise.race([
-        reader.read(),
-        ...(ms > 0 ? [new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const error = new Error(code === 'first_token_timeout' ? '上游首字超时' : '上游流式分块空闲超时')
-            error.code = code
-            reject(error)
-          }, ms)
-        })] : []),
-        ...(signal === null ? [] : [new Promise((_, reject) => {
-          onAbort = () => {
-            const error = new Error('客户端已断开')
-            error.code = 'client_aborted'
-            reject(error)
-          }
-          if (signal.aborted) onAbort()
-          else signal.addEventListener('abort', onAbort, { once: true })
-        })]),
-      ])
-    } finally {
-      if (timer !== null) clearTimeout(timer)
-      if (onAbort !== null && signal !== null) signal.removeEventListener('abort', onAbort)
-    }
-  }
-
   let stopReading = false
   try {
     while (!stopReading) {
@@ -582,7 +554,7 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
       const timeoutCode = firstFrame ? 'first_token_timeout' : 'chunk_timeout'
       const timeoutMs = firstFrame ? firstTokenTimeoutMs : chunkTimeoutMs
       try {
-        result = await readChunk(timeoutMs, timeoutCode)
+        result = await readSseChunk(reader, timeoutMs, timeoutCode, signal)
       } catch (readError) {
         if (isClientAbort(signal, readError)) {
           aborted = true
@@ -618,7 +590,6 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
         }
       }
       if (wantsStream) ensureCreated()
-      if (text.includes('[DONE]')) sawDone = true
       buffer += text
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? ''
@@ -646,14 +617,15 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
       if (buffer !== '') processLine(buffer)
     }
   } catch (error) {
+    await reader.cancel().catch(() => {})
     if (error?.kind === 'queued' && !headersWritten) throw error
     if (isClientAbort(signal, error)) {
       aborted = true
-      await reader.cancel().catch(() => {})
-    } else if (wantsStream && error?.kind !== 'queued') {
+    } else if (error?.kind === 'queued') {
+      failed = { message: String(error?.message ?? '上游排队中'), code: 'queued' }
+    } else if (wantsStream) {
       failed = failed ?? { message: String(error?.message ?? error), code: 'stream_interrupted' }
     } else if (!wantsStream) {
-      await reader.cancel().catch(() => {})
       throw error
     }
   }
@@ -692,7 +664,8 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
         ok: false,
         ...captured,
         ttftMs,
-        errorKind: timedOut ? failed.code : 'stream_interrupted',
+        errorKind: timedOut || failed.code === 'rate_limited' || failed.code === 'queued'
+          ? failed.code : 'stream_interrupted',
         errorMessage: failed.message ?? null,
       }
     }
