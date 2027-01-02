@@ -3,7 +3,7 @@
 从一台空机器到可以调用的 HTTPS 网关。
 
 程序本身**不依赖任何特定平台**——Node 22.13+ 就能跑，不需要数据库、不需要编译。
-下面给四条路径，按你的环境选一条。
+下面给五条路径，按你的环境选一条。
 
 | 路径 | 适用 | 难度 |
 |---|---|---|
@@ -11,6 +11,7 @@
 | [B. systemd](#b-systemdlinux-服务器) | 有 systemd 的 Linux | ★★ |
 | [C. 裸跑](#c-裸跑任意环境) | macOS / Windows / WSL / 临时调试 | ★ |
 | [D. 平台托管](#d-平台托管) | 云厂商容器服务 | ★★ |
+| [E. Windows 托盘](#e-windows-托盘零依赖开机自启) | Windows 日常本机常驻 | ★ |
 
 三条通用要求：
 
@@ -117,7 +118,7 @@ Windows 下也可以直接：
 $env:CBG_DATA_DIR=".\data"; node src\index.js
 ```
 
-这种方式**没有开机自启和崩溃重启**，只适合调试。要长期跑请用 A 或 B。
+这种方式**没有开机自启和崩溃重启**，只适合调试。要长期跑请用 A、B 或 E。
 
 ---
 
@@ -139,6 +140,41 @@ $env:CBG_DATA_DIR=".\data"; node src\index.js
 
 ⚠️ **无持久存储的平台不要用**：账号池在内存之外只存一份 JSON，
 容器重启即丢，等于每次都要重新登录所有账号。
+
+---
+
+## E. Windows 托盘（零依赖开机自启）
+
+适合 Windows 日常本机常驻。`scripts/win/tray.ps1` 与 `scripts/win/start-tray.vbs`
+仅依赖 Windows 内置的 PowerShell 5.1 WinForms（.NET Framework），**零外部依赖**——
+不需要额外安装任何 npm 包或第三方工具，有 Node 22.13+ 即可。
+
+功能亮点：
+
+- **单实例互斥**：同一用户重复启动会静默退出，不会起两份托盘
+- **无黑框拉起网关**：`start-tray.vbs` 以隐藏窗口方式启动托盘，再由托盘后台拉起 `node src/index.js`
+- **日志轮转**：网关输出追加写入 `<数据目录>\logs\gateway.log`，超过 2 MB 自动截断并保留末尾 2000 行
+- **探活与自动拉起**：每 5 秒检查子进程存活并 `GET /health`（超时 3 秒）；子进程异常退出且端口未监听时自动拉起，连续崩溃超过 5 次后改为 30 秒重试
+- **动态托盘状态**：图标悬停与右键菜单实时显示在线账号数与当前活跃会话数（颜色：在线绿 / 启动中黄 / 离线红）
+- **右键菜单**：打开管理台 / 打开数据目录 / 查看日志 / 重启服务 / 开机自启 / 退出
+- **一键开机自启**：右键「开机自启」即可注册或注销当前用户登录计划任务 `TokenGateway-Tray`，无需手工配置
+
+示例（数据目录与端口换成你自己的，下面均为示例路径）：
+
+```powershell
+# 隐藏窗口启动托盘（推荐日常使用）
+wscript.exe //nologo scripts\win\start-tray.vbs -DataDir .\data -Port 8327
+
+# 或直接指定脚本（会显示 PowerShell 控制台，便于排障）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win\tray.ps1 -DataDir .\data -Port 8327
+
+# 只注册 / 只注销开机自启计划任务后退出
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win\tray.ps1 -DataDir C:\token-gateway-data -Port 8327 -RegisterAutostart
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win\tray.ps1 -DataDir C:\token-gateway-data -Port 8327 -UnregisterAutostart
+```
+
+> 长期运行建议把数据目录放在代码目录之外（如上面的 `C:\token-gateway-data`），
+> 升级代码时账号池与日志不受影响。托盘只监听回环地址，对外仍需按下一节配 HTTPS 反代。
 
 ---
 
