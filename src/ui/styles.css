@@ -121,7 +121,7 @@ body {
 .nav {
   flex: 1;
   overflow-y: auto;
-  padding: 2px 10px 10px;
+  padding: 2px 8px 10px;
 }
 .nav-group { margin-top: 12px; }
 .nav-label {
@@ -134,6 +134,7 @@ body {
   position: relative;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 9px;
   width: 100%;
   padding: 7px 10px;
@@ -387,6 +388,54 @@ code {
 .tag.off { background: var(--off-bg); color: var(--off-fg); border-color: var(--off-line); }
 .tag.sm { font-size: 10.5px; padding: 0 6px; }
 .tag-gap { margin-left: 6px; }
+
+/* 049：槽位组件（方案 A）——渠道头 .slot-chip 与行内 .slot-inline 共用迷你进度条 */
+.slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border: 1px solid var(--info-line);
+  border-radius: 6px;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.slot-chip b { font-weight: 600; }
+.slot-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+}
+.slot-bar {
+  display: inline-block;
+  flex: 0 0 48px;
+  width: 48px;
+  height: 4px;
+  border-radius: 999px;
+  background: #e5e7eb;
+  overflow: hidden;
+  vertical-align: middle;
+}
+.slot-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #60a5fa;
+}
+.slot-num {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.slot-chip .slot-num { color: var(--info-fg); }
+.slot-sess-btn { cursor: pointer; }
+.slot-sess-btn:hover { border-color: var(--info-fg); background: var(--info-bg); }
 .rate-original { text-decoration: line-through; margin-left: 6px; }
 
 /* 036：错误详情可展开（结果列标签 + 风控受限标签共用） */

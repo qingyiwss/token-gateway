@@ -23,6 +23,8 @@ async function loadAccounts() {
   renderKpi()
   syncClaimButtons()
   paintNavCounts()
+  // 049：账号行「N 活跃会话」徽章复用 /sessions，静默刷新、失败忽略，不阻塞账号表。
+  void refreshActiveSessions()
   // 总览页 KPI 里的「可用账号」也来自这份账号列表，数据到了要重绘一次
   if (typeof renderOverviewKpis === 'function') renderOverviewKpis()
   if (payload.billsPending === true) {
@@ -30,6 +32,37 @@ async function loadAccounts() {
   } else {
     state.billsRetries = 0
   }
+}
+
+/** 049：最近一次拉到的活跃会话指纹——只有活跃绑定变化时才重绘账号表，避免无谓刷新。 */
+let activeSessionsKey = null
+
+/** 049：并行静默拉一次 /sessions，统计每个账号的活跃会话数（失败静默忽略）。 */
+async function refreshActiveSessions() {
+  if (!state.overview) return
+  try {
+    const payload = await api('/sessions')
+    const sessions = Array.isArray(payload?.sessions) ? payload.sessions : []
+    state.overview.sessions = sessions
+    state.overview.stats = payload?.stats ?? { activeSessions: 0, stickySessions: 0 }
+    state.overview.loaded = true
+    const key = sessions.filter(s => s.active === true).map(s => `${s.accountId}\u0000${s.sessionKey}`).join('\u0001')
+    if (key !== activeSessionsKey) {
+      activeSessionsKey = key
+      if (state.adminKey) renderAccounts()
+    }
+  } catch {
+    // 静默忽略：账号表本身不依赖会话列表
+  }
+}
+
+/** 049：当前账号的活跃会话数（active === true）。 */
+function activeSessionCount(account) {
+  let count = 0
+  for (const session of state.overview?.sessions || []) {
+    if (session.active === true && session.accountId === account.id) count += 1
+  }
+  return count
 }
 
 /**
@@ -120,7 +153,7 @@ function fmtShiftReason(entry) {
   return `${label}${at ? ` · ${at}` : ''}`
 }
 
-/** 031：槽位进度文案——「本步 37.00/100」（两位小数，避免浮点累加出现 15.129999999999999）。 */
+/** 031：槽位进度文案——「本步 37.00 / 100」（两位小数，避免浮点累加出现 15.129999999999999）。 */
 function fmtStepNumber(value) {
   return Number(value).toFixed(2)
 }
@@ -130,7 +163,22 @@ function fmtStep(slot) {
   const spent = Number(slot.spent ?? 0)
   const step = Number(slot.step ?? 0)
   if (!(step > 0)) return ''
-  return ` · 本步 ${fmtStepNumber(Math.min(spent, step))}/${step}`
+  return `本步 ${fmtStepNumber(Math.min(spent, step))} / ${step}`
+}
+
+/** 049：迷你进度条的百分比（0–100，夹取），用于内联 width。 */
+function slotWidthPct(spent, step) {
+  if (!(step > 0)) return 0
+  const pct = (Number(spent ?? 0) / step) * 100
+  return Math.max(0, Math.min(100, pct))
+}
+
+/** 049：紧凑数字——整数步长显示 37/100，有小数时保留一位。 */
+function fmtSlotNum(spent, step) {
+  const limit = Number(step ?? 0)
+  const used = Math.min(Number(spent ?? 0), limit)
+  const text = Number.isInteger(used) ? String(used) : used.toFixed(1)
+  return `${text}/${limit}`
 }
 
 /** 余额低于这个数时标红——快用完了，该充或该换号。 */
@@ -234,11 +282,19 @@ function renderAccounts() {
     const shift = meta?.shift ?? null
     const shiftHolder = shift === null ? null : list.find(account => account.id === shift.holderId)
 
+    const shiftTitle = shift ? `默认主号 · ${fmtStep(shift)}` : '默认主号'
+    const shiftPct = shift ? slotWidthPct(shift.spent, shift.step) : 0
     const head = `<div class="channel-head">
       <b>${escapeHtml(displayName)}</b>
       <span class="tag">${list.length} 个账号</span>
       ${tripped ? `<span class="tag bad">${meta?.until ? `自动暂停至 ${escapeHtml(new Date(meta.until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))}` : '已熔断'}</span>` : ''}
-      ${shiftHolder ? `<span class="tag ok" title="031：槽位内累计消耗满步长才重新选号">槽位：${escapeHtml(shiftHolder.nickname)}${fmtStep(shift) }</span>` : ''}
+      ${shiftHolder
+        ? `<span class="slot-chip" title="${escapeHtml(shiftTitle)}">
+            <span>默认主号：<b>${escapeHtml(shiftHolder.nickname)}</b></span>
+            <span class="slot-bar"><span class="slot-bar-fill" style="width:${shiftPct.toFixed(1)}%"></span></span>
+            <span class="slot-num">${escapeHtml(fmtSlotNum(shift.spent, shift.step))}</span>
+          </span>`
+        : ''}
       ${fmtShiftReason((state.shiftReasons || {})[channelId]) ? `<span class="tag" title="031：上一次重评的结果">上次重评：${escapeHtml(fmtShiftReason((state.shiftReasons || {})[channelId]))}</span>` : ''}
       <span class="spacer"></span>
       ${tripped
@@ -272,6 +328,19 @@ function renderAccounts() {
 
   host.querySelectorAll('button[data-clear-channel]').forEach(button => {
     button.onclick = () => clearChannelTrip(button.dataset.clearChannel, button)
+  })
+
+  host.querySelectorAll('button[data-jump-sessions]').forEach(button => {
+    button.onclick = () => jumpToActiveSessions()
+  })
+}
+
+/** 049：账号池的「N 活跃会话」徽章 → 跳总览页并滚到活跃会话表。 */
+function jumpToActiveSessions() {
+  showView('overview')
+  requestAnimationFrame(() => {
+    const host = $('ovSessions')
+    if (host) host.scrollIntoView({ behavior: 'smooth', block: 'start' })
   })
 }
 
@@ -311,13 +380,24 @@ function accountRow(account) {
     tags.push(`<details class="err-detail"><summary><span class="tag bad">${label}（${codeText}）</span></summary><div class="err-detail-body">${body}</div></details>`)
   }
 
-  // 031：粘性槽位——当前被选中的号标出来，并显示本步进度。
+  // 049：方案 A——当前主号用紧凑徽章 + 迷你进度条；活跃会话数可点击跳总览。
   if (account.shift === 'holder') {
     const step = Number(account.slotStep ?? 0)
     const spent = Number(account.slotSpent ?? 0)
-    const progress = step > 0 ? `（本步 ${fmtStepNumber(Math.min(spent, step))}/${step}）` : ''
-    tags.push(`<span class="tag ok">当前槽位${progress}</span>`)
-  } else if (account.shift === 'waiting') tags.push('<span class="tag">排队</span>')
+    if (step > 0) {
+      const clamped = Math.min(spent, step)
+      const title = `默认主号 · 本步 ${fmtStepNumber(clamped)} / ${step}`
+      const pct = slotWidthPct(spent, step)
+      tags.push(`<span class="slot-inline" title="${escapeHtml(title)}"><span class="tag info">主号</span><span class="slot-bar"><span class="slot-bar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="slot-num">${escapeHtml(fmtSlotNum(spent, step))}</span></span>`)
+    } else {
+      tags.push('<span class="tag info">主号</span>')
+    }
+  }
+
+  const activeCount = activeSessionCount(account)
+  if (activeCount > 0) {
+    tags.push(`<button type="button" class="tag info slot-sess-btn" data-jump-sessions title="查看总览页活跃会话">${activeCount} 活跃会话</button>`)
+  }
 
   // 031：402 账号级额度耗尽，到点自动恢复（软排后，不是禁用）。
   const quotaUntil = Number(account.quotaExhaustedUntil ?? 0)

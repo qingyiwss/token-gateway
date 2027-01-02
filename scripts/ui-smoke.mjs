@@ -269,6 +269,11 @@ const defaultView = await evaluate("typeof DEFAULT_VIEW === 'string' && DEFAULT_
 check('默认视图是总览', defaultView.value === true, String(defaultView.value))
 const overviewShown = await waitFor("document.getElementById('view-overview').hidden === false", 3000)
 check('登录后落在总览视图', overviewShown)
+// 049：左侧导航按钮文字必须靠左（全局 button 的 justify-content:center 不能覆盖）
+const navAlign = await evaluate("JSON.stringify({ els: Array.from(document.querySelectorAll('#nav button[data-view]')).map(b => ({ view: b.dataset.view, jc: getComputedStyle(b).justifyContent })) })")
+const navItems = (() => { try { return JSON.parse(String(navAlign.value)).els } catch { return [] } })()
+const navBad = navItems.filter(item => !/^(flex-|flow-)?start$/.test(item.jc) || item.jc === 'center')
+check('左侧导航按钮内容靠左对齐', navItems.length >= 8 && navBad.length === 0, JSON.stringify(navItems))
 for (const view of viewIds) {
   // 走真实的导航点击，顺带验证 boot.js 里的事件委托仍然是通的（而不是直接调 showView）
   // flow 也切一遍：内嵌深色画布在浅色外壳里要能挂载、离开时能销毁（桩接口下无事件流）。
@@ -348,7 +353,7 @@ await evaluate("document.getElementById('btnOpenRules').click(); 1")
 const rulesOpen = await waitFor("document.getElementById('drawerRules').hidden === false", 2000)
 check('点「? 规则说明」打开规则抽屉', rulesOpen)
 const rulesText = await evaluate("document.getElementById('drawerRules').textContent")
-check('规则抽屉含选号与风控说明', String(rulesText.value).includes('选号') && String(rulesText.value).includes('重评步长'), String(rulesText.value).slice(0, 120))
+check('规则抽屉含选号 4 步、会话粘性与组合路由摘要', String(rulesText.value).includes('选号 4 步主链路') && String(rulesText.value).includes('会话粘性与错峰') && String(rulesText.value).includes('组合路由 3 条规则') && String(rulesText.value).includes('异常与风控速查表'), String(rulesText.value).slice(0, 160))
 await evaluate("document.querySelector('#drawerRules [data-drawer-close]').click(); 1")
 const rulesClosed = await waitFor("document.getElementById('drawerRules').hidden === true", 2000)
 check('规则抽屉关闭按钮可关闭', rulesClosed)
@@ -371,11 +376,31 @@ await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Esca
 const loginClosed = await waitFor("document.getElementById('drawerLogin').hidden === true", 2000)
 check('ESC 可关闭添加账号抽屉', loginClosed)
 
+// 049：前面的解绑测试已移除 raccoon-a 的活跃会话；这里给 buddy-a 补一条活跃绑定，
+// 验证账号行「N 活跃会话」徽章与点击跳回总览（结束后再移除，避免影响后续断言）。
+sessionList.push({ sessionKey: 't1|glm-5.3|sess-gamma', keyPreview: 't1|glm-5…gamma', tenantId: 't1', routeTarget: 'glm-5.3', provider: 'buddy', model: 'glm-5.3', accountId: 'buddy-a', active: true, activeInFlight: 1, requests: 2, spend: 3.5, lastSeenAt: now - 500, expiresAt: now + 7200000, ttlRemainingMs: 7200000 })
 accountSet = buddyAccounts
 await evaluate("document.querySelector('#nav button[data-view=\"accounts\"]').click(); 1")
 await waitFor("document.querySelectorAll('#accounts tr').length > 3")
-const slotTag = await evaluate("Array.from(document.querySelectorAll('.channel-head')).map(head => head.textContent).join('|')")
-check('账号页显示槽位进度', String(slotTag.value).includes('本步'), String(slotTag.value).slice(0, 120))
+const sessBadgeReady = await waitFor("!!document.querySelector('#accounts tr td') && String(state.overview.sessions || []).length > 0", 4000)
+const slotTag = await evaluate("Array.from(document.querySelectorAll('.channel-head .slot-chip')).map(chip => ({ text: chip.textContent.replace(/\\s+/g, ' ').trim(), title: chip.getAttribute('title'), bars: chip.querySelectorAll('.slot-bar .slot-bar-fill').length, width: chip.querySelector('.slot-bar-fill')?.style.width || '' }))")
+const slotChips = Array.isArray(slotTag.value) ? slotTag.value : []
+check('账号页渠道头显示默认主号 chip 与进度条', slotChips.length === 1 && slotChips[0].text.includes('默认主号') && slotChips[0].bars === 1 && slotChips[0].width.endsWith('%') && slotChips[0].title.includes('本步 37.00 / 100'), JSON.stringify(slotChips).slice(0, 240))
+const slotRows = await evaluate("Array.from(document.querySelectorAll('#accounts .slot-inline')).map(el => ({ text: el.textContent.replace(/\\s+/g, ' ').trim(), title: el.getAttribute('title'), width: el.querySelector('.slot-bar-fill')?.style.width || '' }))")
+const slotInline = Array.isArray(slotRows.value) ? slotRows.value : []
+check('账号行主号徽章带迷你进度条', slotInline.length === 1 && slotInline[0].text.includes('主号') && slotInline[0].width.endsWith('%'), JSON.stringify(slotInline).slice(0, 200))
+const noWaitingTag = await evaluate("Array.from(document.querySelectorAll('#accounts .tag')).some(t => t.textContent.trim() === '排队')")
+check('账号行不再显示过时的「排队」标签', noWaitingTag.value === false)
+const sessBadge = await evaluate("(() => { const b = document.querySelector('#accounts .slot-sess-btn'); return b ? { text: b.textContent.trim(), title: b.getAttribute('title') } : null })()")
+check('账号行显示活跃会话徽章', sessBadgeReady && !!sessBadge.value && sessBadge.value.text.includes('1 活跃会话') && sessBadge.value.title.includes('总览'), JSON.stringify(sessBadge.value))
+await evaluate("document.querySelector('#accounts .slot-sess-btn')?.click(); 1")
+const sessJump = await waitFor("document.getElementById('view-overview').hidden === false", 3000)
+check('点活跃会话徽章跳回总览页', sessJump)
+for (let i = sessionList.length - 1; i >= 0; i -= 1) {
+  if (sessionList[i].sessionKey === 't1|glm-5.3|sess-gamma') sessionList.splice(i, 1)
+}
+await evaluate("document.querySelector('#nav button[data-view=\"accounts\"]').click(); 1")
+await waitFor("document.getElementById('view-accounts').hidden === false", 3000)
 const reasonTag = await evaluate("document.querySelector('#accounts').textContent.includes('上次重评')")
 check('账号页显示上次重评原因', reasonTag.value === true)
 const exhausted = await evaluate("document.querySelector('#accounts').textContent.includes('额度耗尽')")
