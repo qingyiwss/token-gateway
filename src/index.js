@@ -20,6 +20,7 @@ import { ComboStore } from './combo-store.js'
 import { ChannelStore } from './breaker.js'
 import { CheckinScheduler } from './scheduler.js'
 import { notifyWebhook } from './breaker.js'
+import { createExpiryAlertRunner } from './expiry-alert.js'
 import { runCheckin } from './checkin/runner.js'
 import { registerProvider, listProviders } from './providers/registry.js'
 import { buddyProvider } from './providers/buddy.js'
@@ -179,6 +180,16 @@ async function main() {
     },
   })
 
+  // 积分包 T-2 天到期企微提醒：只读本机缓存，零新增上游请求，每天最多推送一次。
+  const expiryAlert = createExpiryAlertRunner({
+    store,
+    pool,
+    ledger,
+    config,
+    file: path.join(dataDir, 'expiry-alert.json'),
+    log,
+  })
+
   // 030：每日积分批次台账。与 09:00 签到是两个独立任务（种子文件分开，日志分开看），
   // 默认北京时间 08:00 采一次：早点跑完，白天的选号就能按「谁先作废」排。
   const ledgerScheduler = new CheckinScheduler({
@@ -210,6 +221,7 @@ async function main() {
         const added = results.reduce((sum, row) => sum + (Number(row.added) || 0), 0)
         log(`[ledger] 台账采集完成：${results.length} 个账号，新增 ${added} 个批次`)
       }
+      void expiryAlert.run().catch(() => null)
       return results
     },
   })
@@ -268,7 +280,10 @@ async function main() {
     .then(catchUpLedger)
     .catch(error => log(`[ledger] 定时任务启动失败：${error?.message ?? error}`))
   void pool.refreshTripped().catch(error => log(`[breaker] 刷新熔断状态失败：${error?.message ?? error}`))
-  void pool.warmBalances().catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
+  void pool.warmBalances()
+    .catch(error => log(`[balance] 预热失败：${error?.message ?? error}`))
+    .then(() => expiryAlert.run())
+    .catch(error => log(`[expiry-alert] 到期提醒失败：${error?.message ?? error}`))
 
   const stats = usageStats(usageDb)
   log(`Token Gateway 已启动 http://${address.address}:${address.port}`)

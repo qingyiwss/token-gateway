@@ -64,18 +64,21 @@ function renderUsage(data) {
     // 按渠道分组时把 provider id 换成人能看懂的渠道名
     const label = groupBy === 'provider' ? channelName(g.key) : (g.key || '(空)')
     const tokens = Number(g.promptTokens ?? 0) + Number(g.completionTokens ?? 0)
+    const promptTokens = Number(g.promptTokens ?? 0)
+    const cacheHitRate = promptTokens > 0 ? Math.round((Number(g.cacheHitTokens ?? 0) / promptTokens) * 100) + '%' : '—'
     return `<tr>
       <td class="mono">${escapeHtml(label)}</td>
       <td>${g.requests}</td>
       <td>${g.ok}</td>
       <td>${g.failed > 0 ? `<span class="tag bad">${g.failed} (${failRate.toFixed(0)}%)</span>` : '0'}</td>
       <td class="muted">${fmtTokens(tokens)}</td>
+      <td class="muted">${cacheHitRate}</td>
       <td class="muted">${Number(g.credit).toFixed(2)}</td>
       <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${barWidth}%"></div></div></td>
     </tr>`
   }).join('')
   $('usageGroups').innerHTML = `<table>
-    <thead><tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>tokens</th><th>credit</th><th></th></tr></thead>
+    <thead><tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>tokens</th><th>缓存命中</th><th>credit</th><th></th></tr></thead>
     <tbody>${rows}</tbody></table>`
 }
 

@@ -57,6 +57,12 @@ const channels = [
   { id: 'raccoon', displayName: 'Raccoon (商汤)', accountCount: 1, disabled: false, shift: { provider: 'raccoon', holderId: 'raccoon-a', since: now, spent: 120, step: 300 } },
   { id: 'sensenova', displayName: 'SenseNova (日日新)', accountCount: 0, disabled: false, shift: null },
 ]
+// 用量分组表：带 promptTokens / cacheHitTokens，验证「缓存命中」列与 0 分母兜底。
+const usageGroups = [
+  { key: 'sn-test', requests: 2, ok: 1, failed: 1, promptTokens: 1000, completionTokens: 200, cacheHitTokens: 250, credit: 1.5 },
+  { key: 'no-prompt', requests: 1, ok: 1, failed: 0, promptTokens: 0, completionTokens: 10, cacheHitTokens: 0, credit: 0.25 },
+]
+const usageSummary = { requests: 3, ok: 2, failed: 1, credit: 1.75, promptTokens: 1000, completionTokens: 210, cacheHitTokens: 250 }
 // 039：记录 /accounts/import 请求体，验证 API Key 表单把 keys 正确拼好。
 let importBody = null
 // 047：总览页活跃会话粘性/占槽表 —— GET /sessions 返回 2 条，DELETE 从列表移除。
@@ -130,7 +136,14 @@ const server = http.createServer((req, res) => {
   if (sub === '/service/state') return json({ enabled: true })
   if (sub.startsWith('/claims/status')) return json({ results: [] })
   if (sub.startsWith('/flow/events')) return json({ rows: [], latestId: 0 })
-  if (sub.startsWith('/usage')) return json({ summary: { requests: 0, ok: 0, credit: 0 }, groups: [], latency: { count: 0, p50: 0, p95: 0, p99: 0 }, rows: usageRows })
+  if (sub.startsWith('/usage')) {
+    // SenseNova 滚动窗口查询保持空数据（面板隐藏），不影响用量页主表断言
+    if (url.searchParams.get('provider') === 'sensenova') {
+      return json({ summary: { requests: 0, ok: 0, credit: 0 }, groups: [], latency: { count: 0, p50: 0, p95: 0, p99: 0 }, rows: [] })
+    }
+    if (sub === '/usage/recent') return json({ rows: usageRows })
+    return json({ summary: usageSummary, groups: usageGroups, latency: { count: 2, p50: 10, p95: 100, p99: 100 }, rows: usageRows })
+  }
   return json({})
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -274,6 +287,15 @@ const ovKpiText = await evaluate("Array.from(document.querySelectorAll('#ovKpis 
 check('总览 KPI 含可用账号与到期积分', String(ovKpiText.value).includes('可用账号') && String(ovKpiText.value).includes('到期积分'), String(ovKpiText.value).slice(0, 200))
 const ovHealthText = await evaluate("document.querySelector('#ovChannels').textContent")
 check('渠道健康条显示在线状态与账号数', String(ovHealthText.value).includes('在线') && String(ovHealthText.value).includes('个账号'), String(ovHealthText.value).slice(0, 120))
+const ovAlertShown = await evaluate("(() => { const b = document.getElementById('ovAlertBanner'); return b ? { hidden: b.hidden, text: b.textContent } : null })()")
+check('总览告警横幅：临期账号时可见并给出摘要', !!ovAlertShown.value && ovAlertShown.value.hidden === false && ovAlertShown.value.text.includes('即将到期') && ovAlertShown.value.text.includes('48h'), JSON.stringify(ovAlertShown.value))
+const ovAlertNormalHidden = await evaluate("(() => { const b = document.getElementById('ovAlertBanner'); const prevA = state.accounts, prevC = state.channels; state.accounts = []; state.channels = []; renderOverviewAlert(); const hidden = b.hidden && b.innerHTML === ''; state.accounts = prevA; state.channels = prevC; renderOverviewAlert(); return { hidden, restored: b.hidden === false } })()")
+check('总览告警横幅：无异常无临期时隐藏、恢复数据后重新出现', ovAlertNormalHidden.value?.hidden === true && ovAlertNormalHidden.value?.restored === true, JSON.stringify(ovAlertNormalHidden.value))
+await evaluate("document.querySelector('#ovAlertBanner [data-ov-go-accounts]').click(); 1")
+const ovAlertJump = await waitFor("document.getElementById('view-accounts').hidden === false", 3000)
+check('总览告警横幅「前往账号池」跳到账号池视图', ovAlertJump)
+await evaluate("document.querySelector('#nav button[data-view=\"overview\"]').click(); 1")
+await waitFor("document.querySelectorAll('#ovChannels .health-item').length >= 3", 4000)
 const ovSessionsReady = await waitFor("document.querySelectorAll('#ovSessions tbody tr').length === 2", 4000)
 check('总览页活跃会话表渲染 2 条绑定', ovSessionsReady)
 const ovSessionTags = await evaluate("JSON.stringify(Array.from(document.querySelectorAll('#ovSessions tbody tr')).map(tr => tr.textContent))")
@@ -292,6 +314,12 @@ const usageAbortedTag = await evaluate("!!document.querySelector('#usageRecent d
 check('client_aborted 用中性 info 标签', usageAbortedTag.value === true)
 const usageOkTag = await evaluate("!!document.querySelector('#usageRecent .tag.ok')")
 check('成功行仍显示 OK 标签', usageOkTag.value === true)
+const usageGroupReady = await waitFor("document.querySelectorAll('#usageGroups thead th').length === 8", 4000)
+const usageGroupHeads = await evaluate("Array.from(document.querySelectorAll('#usageGroups thead th')).map(th => th.textContent).join('|')")
+check('用量分组表含「缓存命中」列且在 tokens 与 credit 之间', usageGroupReady && String(usageGroupHeads.value).includes('缓存命中') && usageGroupHeads.value.indexOf('tokens') < usageGroupHeads.value.indexOf('缓存命中') && usageGroupHeads.value.indexOf('缓存命中') < usageGroupHeads.value.indexOf('credit'), String(usageGroupHeads.value))
+const usageCacheCells = await evaluate("Array.from(document.querySelectorAll('#usageGroups tbody tr')).map(tr => Array.from(tr.children).map(td => td.textContent))")
+const usageCacheRows = Array.isArray(usageCacheCells.value) ? usageCacheCells.value : []
+check('缓存命中列按 cacheHitTokens/promptTokens 计算且 0 分母显示 —', usageCacheRows.length === 2 && usageCacheRows[0][5] === '25%' && usageCacheRows[1][5] === '—', JSON.stringify(usageCacheRows))
 
 await evaluate("document.querySelector('#nav button[data-view=\"settings\"]').click(); 1")
 const settingsOk = await waitFor(`document.querySelectorAll('#channelSettings input[data-key]').length === ${channelItemCount}`)

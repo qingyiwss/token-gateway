@@ -498,6 +498,26 @@ export class Pool {
   }
 
   /**
+   * 只读余额缓存快照（同步，不查上游；未命中或上次查询失败返回 null）。
+   *
+   * 形状与 /admin/api/accounts 的 balance 一致：原始余额对象 + nextExpireAt
+   * （有效且有余量的包中最早的到期时刻，口径同 #expireKey / admin）。
+   */
+  cachedBalance(accountId, now = Date.now()) {
+    const entry = this.#balances.get(accountId) ?? this.#balances.get(String(accountId))
+    const value = entry?.value
+    if (value === null || typeof value !== 'object') return null
+    let nextExpireAt = null
+    for (const item of Array.isArray(value.packages) ? value.packages : []) {
+      if (item?.active === false) continue
+      if (!(Number(item?.remaining ?? 0) > 0)) continue
+      const at = creditPackageExpireAt(item)
+      if (typeof at === 'number' && at > now && (nextExpireAt === null || at < nextExpireAt)) nextExpireAt = at
+    }
+    return { ...value, nextExpireAt }
+  }
+
+  /**
    * 读**缓存**里的余额分级（同步，不查上游）。
    *
    * 三档（越小越先烧）：

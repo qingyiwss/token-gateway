@@ -4,6 +4,7 @@
 // 不新增后端端点；各块互相独立，任一失败只影响自己那一块。
 
 const OVERVIEW_EXPIRING_WINDOW_MS = 3 * 86400000
+const OVERVIEW_ALERT_EXPIRING_WINDOW_MS = 2 * 86400000
 
 /** 北京时间 YYYY-MM-DD。 */
 function ovDayKey(ms = Date.now()) {
@@ -28,9 +29,9 @@ function fmtTtl(ms) {
  * 放进提醒只会制造噪音；查不到余额的也不猜。buddy 看余额包 nextExpireAt，
  * 商汤看台账 nextExpireAt，两者取其一（与账号页展示一致）。
  */
-function ovExpiringSummary(list) {
+function ovExpiringSummary(list, windowMs = OVERVIEW_EXPIRING_WINDOW_MS) {
   const now = Date.now()
-  const limit = now + OVERVIEW_EXPIRING_WINDOW_MS
+  const limit = now + windowMs
   let accounts = 0
   let points = 0
   for (const account of list) {
@@ -46,6 +47,49 @@ function ovExpiringSummary(list) {
     points += Number.isFinite(amount) ? amount : 0
   }
   return { accounts, points }
+}
+
+/**
+ * 总览顶部条件告警：48h 内到期积分 + 启用账号异常（需重登 / 受限）+ 熔断渠道。
+ */
+function ovAlertSummary() {
+  const now = Date.now()
+  const accounts = state.accounts || []
+  const channels = state.channels || []
+  const expiring = ovExpiringSummary(accounts, OVERVIEW_ALERT_EXPIRING_WINDOW_MS)
+  const trippedChannels = channels.filter(c => c.disabled === true).length
+  let relogin = 0
+  let restricted = 0
+  for (const account of accounts) {
+    if (account.enabled === false) continue
+    if (account.needsRelogin === true) relogin += 1
+    if (Number(account.restrictedUntil ?? 0) > now || account.restricted === true) restricted += 1
+  }
+  return { expiring, trippedChannels, relogin, restricted }
+}
+
+function renderOverviewAlert() {
+  const banner = $('ovAlertBanner')
+  if (!banner) return
+  const summary = ovAlertSummary()
+  const parts = []
+  if (summary.expiring.accounts > 0) {
+    parts.push('即将到期：' + summary.expiring.accounts + ' 个账号（约 ' + summary.expiring.points.toFixed(0) + ' 积分，48h 内）')
+  }
+  const abnormal = []
+  if (summary.trippedChannels > 0) abnormal.push(summary.trippedChannels + ' 个渠道熔断')
+  if (summary.restricted > 0) abnormal.push(summary.restricted + ' 个账号受限')
+  if (summary.relogin > 0) abnormal.push(summary.relogin + ' 个账号需重登')
+  if (abnormal.length > 0) parts.push('异常：' + abnormal.join(' · '))
+  if (parts.length === 0) {
+    banner.hidden = true
+    banner.innerHTML = ''
+    return
+  }
+  banner.hidden = false
+  banner.innerHTML = `<span class="ov-alert-text">${escapeHtml(parts.join(' · '))}</span><button type="button" class="ov-alert-go" data-ov-go-accounts>前往账号池</button>`
+  const go = banner.querySelector('[data-ov-go-accounts]')
+  if (go) go.onclick = () => showView('accounts')
 }
 
 /**
@@ -78,6 +122,7 @@ async function loadOverview() {
     loadOverviewToday(),
   ])
   renderOverviewKpis()
+  renderOverviewAlert()
 }
 
 async function loadOverviewToday() {
@@ -138,6 +183,7 @@ function renderOverviewKpis() {
       <b class="metric-value">${expiring.accounts}</b>
       <span class="metric-sub">${expiring.accounts > 0 ? '涉及 ' + expiring.points.toFixed(0) + ' 积分 · ' + expiring.accounts + ' 个账号' : '暂无即将到期积分'}</span>
     </div>`
+  renderOverviewAlert()
 }
 
 function renderOverviewChannels() {
@@ -148,6 +194,7 @@ function renderOverviewChannels() {
   if (channels.length === 0) {
     if (hint) hint.textContent = ''
     host.innerHTML = '<div class="empty">尚未读取到渠道信息</div>'
+    renderOverviewAlert()
     return
   }
   const tripped = channels.filter(c => c.disabled === true)
@@ -179,6 +226,7 @@ function renderOverviewChannels() {
       if (target && target.scrollIntoView) target.scrollIntoView({ block: 'nearest' })
     }
   })
+  renderOverviewAlert()
 }
 
 function renderOverviewSessions() {

@@ -340,6 +340,7 @@ function Test-Health {
   $url = 'http://{0}:{1}/health' -f $ProbeHost, $Port
   $request = $null
   $response = $null
+  $reader = $null
   try {
     $request = [System.Net.HttpWebRequest]::Create($url)
     $request.Method = 'GET'
@@ -348,10 +349,17 @@ function Test-Health {
     $request.Proxy = New-Object System.Net.WebProxy
     $request.KeepAlive = $false
     $response = $request.GetResponse()
-    return ([int]$response.StatusCode -eq 200)
+    if ([int]$response.StatusCode -ne 200) { return $null }
+    $stream = $response.GetResponseStream()
+    if ($stream -eq $null) { return $null }
+    $reader = New-Object System.IO.StreamReader -ArgumentList $stream, ([System.Text.Encoding]::UTF8)
+    $body = $reader.ReadToEnd()
+    if ([string]::IsNullOrWhiteSpace($body)) { return $null }
+    return ($body | ConvertFrom-Json)
   } catch {
-    return $false
+    return $null
   } finally {
+    if ($reader -ne $null) { try { $reader.Close() } catch { } }
     if ($response -ne $null) { try { $response.Close() } catch { } }
     if ($request -ne $null) { try { $request.Abort() } catch { } }
   }
@@ -552,7 +560,10 @@ function Release-StateIcons {
 
 # ── 托盘界面刷新 ────────────────────────────────────────────
 function Update-TrayUi {
-  param([bool]$Online)
+  param(
+    [bool]$Online,
+    $Health = $null
+  )
   if ($script:St.NotifyIcon -eq $null) { return }
   $procAlive = $false
   if ($script:St.Proc -ne $null) {
@@ -568,8 +579,32 @@ function Update-TrayUi {
     $script:St.LastUiState = $state
   }
 
+  $enabledCount = $null
+  $totalCount = $null
+  $activeSessions = $null
+  if ($Online -and $Health -ne $null) {
+    try {
+      if ($Health.accounts -ne $null -and $Health.accounts.total -ne $null) {
+        $enabledCount = $Health.accounts.enabled
+        $totalCount = $Health.accounts.total
+      }
+    } catch { }
+    try {
+      if ($Health.sessions -ne $null -and $Health.sessions.activeSessions -ne $null) {
+        $activeSessions = $Health.sessions.activeSessions
+      }
+    } catch { }
+  }
+
   $tooltip = 'Token Gateway (' + $Port + ') - 未就绪'
-  if ($Online) { $tooltip = 'Token Gateway (' + $Port + ') - 运行中' }
+  if ($Online) {
+    $tooltip = 'Token Gateway (' + $Port + ') - 运行中'
+    if ($totalCount -ne $null) {
+      $tooltip = 'Token Gateway :' + $Port + ' | ' + $enabledCount + '/' + $totalCount + ' 在线'
+      if ($activeSessions -ne $null) { $tooltip = $tooltip + ' · ' + $activeSessions + ' 活跃' }
+    }
+  }
+  if ($tooltip.Length -gt 63) { $tooltip = $tooltip.Substring(0, 63) }
   if ($script:St.LastTooltip -ne $tooltip) {
     try { $script:St.NotifyIcon.Text = $tooltip } catch { }
     $script:St.LastTooltip = $tooltip
@@ -577,8 +612,17 @@ function Update-TrayUi {
 
   $endpoint = '{0}:{1}' -f $ProbeHost, $Port
   $statusText = '状态：离线'
-  if ($state -eq 'online') { $statusText = '状态：运行中 (' + $endpoint + ')' }
-  elseif ($state -eq 'starting') { $statusText = '状态：启动中 (' + $endpoint + ')' }
+  if ($state -eq 'online') {
+    $statusText = '状态：运行中 (' + $endpoint + ')'
+    if ($totalCount -ne $null) {
+      $statusText = $statusText + ' · ' + $enabledCount + '/' + $totalCount + ' 账号'
+      if ($activeSessions -ne $null) { $statusText = $statusText + ' · ' + $activeSessions + ' 活跃' }
+    } elseif ($activeSessions -ne $null) {
+      $statusText = $statusText + ' · ' + $activeSessions + ' 活跃'
+    }
+  } elseif ($state -eq 'starting') {
+    $statusText = '状态：启动中 (' + $endpoint + ')'
+  }
   if ($script:St.StatusItem -ne $null -and $script:St.StatusItem.Text -ne $statusText) {
     $script:St.StatusItem.Text = $statusText
   }
@@ -701,9 +745,10 @@ function Invoke-Tick {
     }
 
     # 健康检查 + 刷新托盘状态
-    $online = Test-Health
+    $health = Test-Health
+    $online = ($health -ne $null)
     $script:St.HealthOk = $online
-    Update-TrayUi -Online $online
+    Update-TrayUi -Online $online -Health $health
   } catch {
     Write-TrayLog ('定时检查异常：' + $_.Exception.Message)
   }
