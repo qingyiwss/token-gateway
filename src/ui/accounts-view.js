@@ -23,6 +23,8 @@ async function loadAccounts() {
   renderKpi()
   syncClaimButtons()
   paintNavCounts()
+  // 总览页 KPI 里的「可用账号」也来自这份账号列表，数据到了要重绘一次
+  if (typeof renderOverviewKpis === 'function') renderOverviewKpis()
   if (payload.billsPending === true) {
     scheduleBillsRecheck()
   } else {
@@ -68,10 +70,27 @@ function renderKpi() {
   const relogin = list.filter(a => a.needsRelogin).length
   const limited = list.filter(a => (a.activeLimits || []).length > 0).length
   $('kpi').innerHTML = `
-    <div><b>${list.length}</b><span>账号总数</span></div>
-    <div><b>${enabled}</b><span>启用中</span></div>
-    <div><b>${limited}</b><span>限流中</span></div>
-    <div><b>${relogin}</b><span>需重新登录</span></div>`
+    <div class="metric">
+      <span class="metric-label">账号总数</span>
+      <b class="metric-value">${list.length}</b>
+    </div>
+    <div class="metric">
+      <span class="metric-label">启用中</span>
+      <b class="metric-value">${enabled}</b>
+    </div>
+    <div class="metric${limited > 0 ? ' tone-warn' : ''}">
+      <span class="metric-label">限流中</span>
+      <b class="metric-value">${limited}</b>
+    </div>
+    <div class="metric${relogin > 0 ? ' tone-bad' : ''}">
+      <span class="metric-label">需重新登录</span>
+      <b class="metric-value">${relogin}</b>
+    </div>`
+}
+
+/** 账号页「详情」小字：统一类，避免在模板里堆内联样式。 */
+function cellSub(text, extra = '') {
+  return `<div class="muted cell-sub${extra ? ' ' + extra : ''}">${text}</div>`
 }
 
 function fmtDuration(ms) {
@@ -138,7 +157,7 @@ function balanceCell(account) {
     parts.push(reason)
     const detail = parts.join(' · ')
     return `<span class="muted" title="${escapeHtml(detail)}">查询失败</span>`
-      + `<div class="muted" style="font-size:11px;line-height:1.4;max-width:260px;word-break:break-word">${escapeHtml(detail)}</div>`
+      + `<div class="muted cell-sub cell-fail">${escapeHtml(detail)}</div>`
   }
   const total = Number(b.total ?? 0)
 
@@ -146,14 +165,14 @@ function balanceCell(account) {
   const tone = total >= LOW_BALANCE_THRESHOLD ? 'ok' : 'bad'
   const amount = total <= 0
     ? '<span class="tag bad">0</span>'
-    : `<span class="mono" style="font-weight:600;color:var(--${tone})">${total.toFixed(0)}</span>`
+    : `<span class="mono balance-amount-${tone}">${total.toFixed(0)}</span>`
 
   const lines = [amount]
   if (Number(b.expiring) > 0) {
-    lines.push(`<span class="tag warn" style="font-size:10.5px">${Math.round(b.expiring)} 即将过期</span>`)
+    lines.push(`<span class="tag warn sm">${Math.round(b.expiring)} 即将过期</span>`)
   }
-  lines.push(`<span class="muted" style="font-size:11px">${b.activePackageCount} 个包</span>`)
-  return `<div style="line-height:1.6">${lines.join('<br>')}</div>`
+  lines.push(cellSub(`${b.activePackageCount} 个包`))
+  return `<div class="stack-cell">${lines.join('')}</div>`
 }
 
 /**
@@ -174,8 +193,8 @@ function spendCell(account) {
     parts.push(`<span class="mono">${credit.toFixed(2)}</span> ${unit}`)
   } else parts.push('<span class="tag ok">0 credit</span>')
   const activity = requests > 0 ? `${fmtTokens(tokens)} · ${requests} 次` : '账单扣分已记录'
-  parts.push(`<span class="muted" style="font-size:11.5px">${activity}</span>`)
-  return `<div style="line-height:1.5">${parts.join('<br>')}</div>`
+  parts.push(`<span class="muted cell-sub">${activity}</span>`)
+  return `<div class="stack-cell">${parts.join('')}</div>`
 }
 
 function fmtTokens(n) {
@@ -187,7 +206,7 @@ function fmtTokens(n) {
 function renderAccounts() {
   const host = $('accounts')
   if (state.accounts.length === 0) {
-    host.innerHTML = '<div class="empty">还没有账号。点左侧「添加账号」开始。</div>'
+    host.innerHTML = '<div class="empty">还没有账号。点右上角「+ 添加账号」开始。</div>'
     return
   }
 
@@ -351,14 +370,14 @@ function accountRow(account) {
     : '<span class="muted">未知</span>'
 
   return `<tr>
-    <td><b>${escapeHtml(account.nickname)}</b>${account.groupId && account.groupId !== account.nickname ? ` <span class="tag" title="同一账号下的多把 key 共用账号名（组），一起冷却">账号 ${escapeHtml(account.groupId)}</span>` : ''}<div class="muted mono" style="font-size:11.5px">${account.id}</div></td>
+    <td><b>${escapeHtml(account.nickname)}</b>${account.groupId && account.groupId !== account.nickname ? ` <span class="tag" title="同一账号下的多把 key 共用账号名（组），一起冷却">账号 ${escapeHtml(account.groupId)}</span>` : ''}${cellSub(escapeHtml(account.id), 'mono')}</td>
     <td>${balanceCell(account)}</td>
     <td>${spendCell(account)}</td>
     <td>${tags.join(' ')}</td>
     <td>${limits || '<span class="muted">无</span>'}</td>
     <td>${expiry}</td>
-    <td class="muted" style="font-size:12px">${account.refreshable ? '可续期' : '不可续期'}</td>
-    <td style="text-align:right;white-space:nowrap">
+    <td class="muted cell-sub">${account.refreshable ? '可续期' : '不可续期'}</td>
+    <td class="cell-actions">
       <button data-act="toggle" data-id="${account.id}" data-enabled="${account.enabled}">
         ${account.enabled ? '停用' : '启用'}
       </button>
@@ -380,7 +399,7 @@ async function clearChannelTrip(channelId, button) {
   try {
     await api(`/channels/${encodeURIComponent(channelId)}/clear`, { method: 'POST' })
     toast('已解除熔断', 'ok')
-    void Promise.allSettled([loadChannels(), loadAccounts()])
+    void Promise.allSettled([loadChannels(), loadAccounts(), loadOverview()])
   } catch (error) {
     toast('解除失败：' + error.message, 'bad')
     button.disabled = false

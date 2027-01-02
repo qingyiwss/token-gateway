@@ -35,8 +35,8 @@ function allowListCells(allowedModels) {
       : ((state.channels || []).find(c => c.id === channel)?.displayName
         ?? (state.providers || []).find(p => p.id === channel)?.displayName
         ?? channel)
-    return `<div style="line-height:1.7;margin-bottom:2px">
-      <span class="muted" style="font-size:11px">${escapeHtml(label)}</span>
+    return `<div class="allow-group">
+      <span class="muted allow-channel">${escapeHtml(label)}</span>
       ${list.map(m => `<span class="tag">${escapeHtml(m)}</span>`).join(' ')}
     </div>`
   }).join('')
@@ -57,11 +57,11 @@ function renderTenants() {
       t.monthlyCredit === null ? null : `月 ${t.monthlyCredit}`,
     ].filter(Boolean).join(' / ') || '<span class="muted">不限</span>'
     return `<tr>
-      <td><b>${escapeHtml(t.name)}</b><div class="muted mono" style="font-size:11.5px">${escapeHtml(t.id)}</div></td>
+      <td><b>${escapeHtml(t.name)}</b><div class="muted mono cell-sub">${escapeHtml(t.id)}</div></td>
       <td>${t.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag off">停用</span>'}</td>
-      <td class="muted" style="font-size:12px">${quota}</td>
-      <td style="font-size:12px">${models}</td>
-      <td style="text-align:right;white-space:nowrap">
+      <td class="muted cell-sub">${quota}</td>
+      <td class="cell-sub">${models}</td>
+      <td class="cell-actions">
         <button data-tact="toggle" data-tid="${escapeHtml(t.id)}" data-en="${t.enabled}">${t.enabled ? '停用' : '启用'}</button>
         <button data-tact="quota" data-tid="${escapeHtml(t.id)}">配额</button>
         <button data-tact="models" data-tid="${escapeHtml(t.id)}">白名单</button>
@@ -72,8 +72,8 @@ function renderTenants() {
   }).join('')
 
   host.innerHTML = `<table>
-    <tr><th>租户</th><th>状态</th><th>配额 (credit)</th><th>模型白名单</th><th></th></tr>
-    ${rows}</table>`
+    <thead><tr><th>租户</th><th>状态</th><th>配额 (credit)</th><th>模型白名单</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table>`
 
   paintNavCounts()
 
@@ -113,10 +113,10 @@ async function handleTenantAction(action, id, enabled) {
 function showKeyOnce(id, key) {
   const box = document.createElement('div')
   box.className = 'modal-backdrop'
-  box.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(id)} 的新 key" style="max-width:560px">
+  box.innerHTML = `<div class="modal modal-wide" role="dialog" aria-modal="true" aria-label="${escapeHtml(id)} 的新 key">
     <h3>${escapeHtml(id)} 的新 key</h3>
     <p class="modal-hint">只显示这一次。关掉就查不回来了，请现在复制。</p>
-    <pre class="mono" style="background:#0c0e13;padding:12px;border-radius:8px;overflow:auto;margin:0 0 12px">${escapeHtml(key)}</pre>
+    <pre class="mono key-box">${escapeHtml(key)}</pre>
     <div class="modal-foot">
       <button id="keyCopy">复制</button>
       <button class="primary" id="keyDone">我已保存</button>
@@ -153,7 +153,7 @@ function openModal(title, hint) {
   // role/aria-modal 让读屏知道这是模态层；Esc 关闭是键盘可达的最低要求
   root.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
     <h3>${escapeHtml(title)}</h3>
-    ${hint ? `<p class="modal-hint">${hint}</p>` : '<div style="height:8px"></div>'}
+    ${hint ? `<p class="modal-hint">${hint}</p>` : ''}
     <div class="modal-body" data-body></div>
     <div class="modal-foot" data-footer></div>
   </div>`
@@ -192,29 +192,28 @@ function showQuotaForm(tenant) {
   const m = openModal(`${tenant.name} 的配额`,
     '留空表示不限。两种口径同时设置时，任一超限即拒绝。')
   const field = (key, label, hint, current) => `
-    <label style="display:block;margin-bottom:14px">
-      <div style="font-size:13px;margin-bottom:4px">${label}</div>
+    <label class="form-field">
+      <span class="form-label">${label}</span>
       <input type="number" min="0" step="any" data-q="${key}"
         value="${current === null || current === undefined ? '' : current}"
-        placeholder="${hint}"
-        style="font:inherit;padding:8px 11px;border-radius:7px;width:100%;border:1px solid var(--line);background:#0c0e13;color:var(--text)">
-      <div class="muted" style="font-size:11.5px;margin-top:3px">${hint}</div>
+        placeholder="${hint}">
+      <span class="form-hint">${hint}</span>
     </label>`
 
   m.body.innerHTML = `
-    <div class="grid-2" style="gap:14px">
+    <div class="grid-2">
       <div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;letter-spacing:.04em">按 credit（钱）</div>
+        <div class="quota-col-title">按 credit（钱）</div>
         ${field('dailyCredit', '日上限', '参考 1–10', tenant.dailyCredit)}
         ${field('monthlyCredit', '月上限', '参考 20–200', tenant.monthlyCredit)}
       </div>
       <div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;letter-spacing:.04em">按 token（量）</div>
+        <div class="quota-col-title">按 token（量）</div>
         ${field('dailyTokens', '日上限', '参考 500000（50 万）', tenant.dailyTokens)}
         ${field('monthlyTokens', '月上限', '参考 10000000（1000 万）', tenant.monthlyTokens)}
       </div>
     </div>
-    <p class="muted" style="font-size:11.5px;margin:4px 0 0">
+    <p class="muted form-hint form-hint-block">
       token 口径 = 输入 + 输出，不含缓存命中。免费模型 credit 恒为 0，只能用 token 配额约束。
     </p>`
 
@@ -320,8 +319,8 @@ async function showModelPicker(tenant) {
   }).filter(Boolean).join('')
 
   m.body.innerHTML = isUnlimited
-    ? `<div class="tag ok" style="margin-bottom:12px">当前：不限模型</div>${sections}
-       <p class="muted" style="font-size:12px;margin-top:12px">在上面勾选后保存，即变成"仅允许所选"。</p>`
+    ? `<div class="tag ok picker-note">当前：不限模型</div>${sections}
+       <p class="muted picker-hint">在上面勾选后保存，即变成"仅允许所选"。</p>`
     : sections
 
   // 按渠道全选/清空

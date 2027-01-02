@@ -54,7 +54,7 @@ state.loginProvider = null
  * 库加载失败时回退成「在新窗口打开」，功能不至于完全不可用。
  */
 function paintQr(host, url) {
-  host.innerHTML = '<span class="muted" style="font-size:12px">生成二维码…</span>'
+  host.innerHTML = '<span class="muted qr-hint">生成二维码…</span>'
   try {
     if (typeof window.qrcode !== 'function') {
       throw new Error('二维码库未加载')
@@ -79,6 +79,7 @@ function paintQr(host, url) {
 
 function renderProviderCards() {
   const host = $('providerGrid')
+  if (!host) return
   // 以 /channels 返回的已注册渠道为准：新增渠道不会因为忘记改这张表而在 UI 上消失，
   // 没有登录流程的渠道（PROVIDERS 里没登记）不渲染卡片，免得选了以后不知道做什么。
   const registered = Array.isArray(state.providers) && state.providers.length > 0
@@ -286,6 +287,8 @@ async function submitApiKeys() {
     .map(line => line.trim())
     .filter(line => line !== '')
   const unique = [...new Set(keys)]
+  // 页面通过旧 hash 直接打开该表单时没有经过渠道卡片，先把当前渠道记下来（只影响提示语，不改提交的 provider）
+  state.loginProvider = 'sensenova'
   const statusEl = $('apiKeyStatus')
   if (unique.length === 0) {
     statusEl.textContent = '请至少粘贴一把 API Key（每行一把）'

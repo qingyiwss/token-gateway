@@ -42,7 +42,7 @@ export async function handleAdmin(ctx, req, res, sub, url) {
   const method = req.method ?? 'GET'
   const {
     config, pool, store, usageDb, comboStore, channelStore, scheduler, log, modelsCache,
-    runtime, loginSessions, claimStatusCache, models, billing,
+    runtime, loginSessions, claimStatusCache, models, billing, affinity = null,
   } = ctx
   const { listModels } = models
   const { raccoonTodaySpend } = billing
@@ -703,6 +703,32 @@ if (sub === '/settings/session' && method === 'POST') {
   }
   log(`[settings] 会话粘性参数已更新：${Object.keys(body.values ?? body).join(', ')}`)
   json(res, 200, outcome.snapshot)
+  return
+}
+
+  // ── 活跃会话粘性（047）─────────────────────────────────
+if (sub === '/sessions' && method === 'GET') {
+  if (affinity === null) {
+    json(res, 200, { stats: { activeSessions: 0, stickySessions: 0 }, sessions: [] })
+    return
+  }
+  const now = Date.now()
+  json(res, 200, { stats: affinity.stats(now), sessions: affinity.list(now) })
+  return
+}
+
+const sessionMatch = /^\/sessions\/(.+)$/.exec(sub)
+if (sessionMatch !== null && method === 'DELETE') {
+  let key
+  try {
+    key = decodeURIComponent(sessionMatch[1])
+  } catch {
+    json(res, 400, { error: '会话键编码不合法' })
+    return
+  }
+  affinity?.unbind?.(key)
+  affinity?.dropBinding?.(key)
+  json(res, 200, { ok: true, key })
   return
 }
 

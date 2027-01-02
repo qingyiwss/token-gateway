@@ -1,22 +1,32 @@
 const $ = id => document.getElementById(id)
 // ── 视图切换 ────────────────────────────────────────────
 // 用 hash 记录当前视图，刷新后停在原处。
-const VIEWS = ['accounts', 'login', 'tenants', 'combos', 'usage', 'flow', 'models', 'access', 'settings', 'notify']
+const VIEWS = ['overview', 'flow', 'usage', 'accounts', 'combos', 'models', 'tenants', 'settings']
+const DEFAULT_VIEW = 'overview'
 
 // 各视图切入时的后台刷新（不 await、不阻塞切换动画）。
 const VIEW_REFRESH = {
+  overview: () => void loadOverview(),
   accounts: () => { void loadAccounts().catch(() => {}); void refreshClaimStatus() },
-  models: () => void loadModels(),
-  tenants: () => void loadTenants(),
-  combos: () => void loadCombos(),
   usage: () => void loadUsage(),
-  access: () => void loadChannels(),
+  combos: () => void loadCombos(),
+  models: () => void loadModels(),
+  tenants: () => { void loadTenants(); void loadChannels() },
   settings: () => { void loadChannelSettings(); void loadSessionSettings() },
-  notify: () => void loadNotifySettings(),
+}
+
+// 旧版 hash 兼容：047 改版前的书签 / 外链仍要落到正确的地方。
+// 返回值在 showView 改 hash 之前算好，after 里不再依赖 location.hash。
+function resolveHash(raw) {
+  const name = String(raw ?? '').replace(/^#/, '')
+  if (name === 'login') return { view: 'accounts', after: () => openDrawer('drawerLogin') }
+  if (name === 'access') return { view: 'tenants', after: () => openTab('tenants-access') }
+  if (name === 'notify') return { view: 'settings', after: () => openTab('settings-notify') }
+  return { view: VIEWS.includes(name) ? name : DEFAULT_VIEW, after: null }
 }
 
 function showView(name, { focus = false } = {}) {
-  const target = VIEWS.includes(name) ? name : 'flow'
+  const target = VIEWS.includes(name) ? name : DEFAULT_VIEW
   document.body.classList.toggle('view-flow', target === 'flow')
   for (const view of VIEWS) {
     const el = $('view-' + view)
@@ -25,12 +35,11 @@ function showView(name, { focus = false } = {}) {
   if (target !== 'flow') {
     stopFlowPolling()
     if (state.flowWall) {
-      state.flowWall.destroy();
-      state.flowWall = null;
+      state.flowWall.destroy()
+      state.flowWall = null
     }
   }
   if (target === 'flow' && !state.flowWall && window.GwWorksFlowWall) {
-
     state.flowWall = window.GwWorksFlowWall.mount($('worksFlowHost'), {})
     syncFlowWall()
   }
@@ -54,6 +63,58 @@ function showView(name, { focus = false } = {}) {
   }
 }
 
+// ── 抽屉 ────────────────────────────────────────────────
+// 抽屉统一是 .drawer-backdrop[hidden] 包 .drawer。打开/关闭只改 hidden 与
+// body.drawer-open（后者只为了锁背景滚动），焦点进出由这里负责。
+function openDrawer(id) {
+  const host = $(id)
+  if (!host) return
+  state.drawerReturnFocus = document.activeElement
+  host.hidden = false
+  document.body.classList.add('drawer-open')
+  const focusable = host.querySelector('input, select, textarea, button, a[href]')
+  if (focusable) focusable.focus()
+}
+
+function closeDrawer(id) {
+  const host = id ? $(id) : document.querySelector('.drawer-backdrop:not([hidden])')
+  if (!host || host.hidden) return
+  host.hidden = true
+  if (!document.querySelector('.drawer-backdrop:not([hidden])')) {
+    document.body.classList.remove('drawer-open')
+  }
+  if (state.drawerReturnFocus && typeof state.drawerReturnFocus.focus === 'function'
+      && document.contains(state.drawerReturnFocus)) {
+    state.drawerReturnFocus.focus()
+  }
+  state.drawerReturnFocus = null
+}
+
+// ── 顶部 Tab ────────────────────────────────────────────
+const TAB_REFRESH = {
+  'tenants-access': () => void loadChannels(),
+  'settings-notify': () => void loadNotifySettings(),
+}
+
+function openTab(tabId, { focus = false } = {}) {
+  const button = document.querySelector('.tab-btn[data-tab="' + tabId + '"]')
+  if (!button) return
+  const group = button.closest('.tabs')
+  const panelHost = button.closest('.view')
+  if (group) {
+    group.querySelectorAll('.tab-btn[data-tab]').forEach(btn => {
+      btn.setAttribute('aria-selected', btn === button ? 'true' : 'false')
+    })
+  }
+  if (panelHost) {
+    panelHost.querySelectorAll('.tab-panel').forEach(panel => {
+      panel.hidden = panel.getAttribute('aria-labelledby') !== button.id
+    })
+  }
+  if (state.adminKey && TAB_REFRESH[tabId]) TAB_REFRESH[tabId]()
+  if (focus) button.focus()
+}
+
 // 侧边栏计数
 function paintNavCounts() {
   const accounts = (state.accounts || []).filter(a => a.enabled).length
@@ -65,6 +126,8 @@ function paintNavCounts() {
 const state = {
   adminKey: '', accounts: [], tenants: [], combos: [], providers: [], channels: [], models: [], sessionSettings: null,
   pollTimer: null, billsTimer: null, billsRetries: 0, serviceEnabled: true, flowWall: null,
+  drawerReturnFocus: null,
+  overview: { sessions: [], stats: { activeSessions: 0, stickySessions: 0 }, loaded: false },
   flow: {
     summary: null, groupsByModel: [],
     cursor: 0, latestId: 0, status: 'online', successStreak: 0,
@@ -120,8 +183,10 @@ async function enter(key) {
     // 新布局用 hidden 属性而非 display，语义更清晰（读屏也能感知）
     $('authGate').hidden = true
     $('panel').hidden = false
-    // 恢复上次所在视图，否则刷新后总跳回概览
-    showView((location.hash || '').replace('#', '') || 'flow')
+    // 恢复上次所在视图（兼容旧 hash），没有就落默认总览页
+    const route = resolveHash(location.hash)
+    showView(route.view)
+    if (route.after) route.after()
     syncFlowWall()
     render()
     renderProviderCards()
@@ -142,6 +207,7 @@ async function enter(key) {
  */
 function loadAllPages() {
   const tasks = [
+    loadOverview(),
     loadAccounts(),
     loadModels(),
     loadTenants(),
@@ -165,7 +231,9 @@ function leave() {
   stopFlowPolling()
   if (state.billsTimer) { clearTimeout(state.billsTimer); state.billsTimer = null }
   state.billsRetries = 0
+  state.overview.loaded = false
   document.body.classList.remove('view-flow')
+  closeDrawer()
   state.adminKey = ''
   localStorage.removeItem('cbg.adminKey')
   $('panel').hidden = true
@@ -173,4 +241,3 @@ function leave() {
   $('adminKey').value = ''
   $('adminKey').focus()
 }
-

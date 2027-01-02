@@ -54,8 +54,8 @@ function rateCell(model) {
   if (promo && model.creditsRate && model.creditsRate !== effective) {
     // 有促销：显示实付 + 划掉原价 + 活动标签
     return `<span class="mono">${shown}</span>
-      <span class="muted" style="text-decoration:line-through;margin-left:6px">${escapeHtml(model.creditsRate)}</span>
-      ${promo.label ? `<span class="tag warn" style="margin-left:6px">${escapeHtml(promo.label)}</span>` : ''}`
+      <span class="muted rate-original">${escapeHtml(model.creditsRate)}</span>
+      ${promo.label ? `<span class="tag warn tag-gap">${escapeHtml(promo.label)}</span>` : ''}`
   }
   return `<span class="muted mono">${shown}</span>`
 }

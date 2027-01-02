@@ -22,6 +22,11 @@ const htmlEnd = src.indexOf('<script')
 const html = htmlEnd === -1 ? src : src.slice(0, htmlEnd)
 const htmlLines = html.split('\n')
 
+const uiDir0 = path.join(path.dirname(file), 'ui')
+const cssFile = path.join(uiDir0, 'styles.css')
+const cssText = fs.existsSync(cssFile) ? fs.readFileSync(cssFile, 'utf8') : ''
+const styleText = src + '\n' + cssText
+
 const inHtml = (lineNo) => lineNo <= htmlLines.length
 
 lines.forEach((line, i) => {
@@ -52,7 +57,7 @@ lines.forEach((line, i) => {
   }
 
   // ── Anti-patterns ──
-  if (/outline:\s*none/.test(line) && !/focus-visible/.test(src)) {
+  if (/outline:\s*none/.test(line) && !/focus-visible/.test(styleText)) {
     add(n, 'focus/outline-none', 'outline:none 且无 focus-visible 替代')
   }
   if (/<div[^>]*\sonclick=/i.test(line)) {
@@ -65,7 +70,7 @@ lines.forEach((line, i) => {
 
 // 全局级检查
 if (!/aria-live/.test(src)) add(0, 'a11y/aria-live', '动态提示缺 aria-live（toast 等）')
-if (!/:focus-visible/.test(src)) add(0, 'focus/focus-visible', '缺 :focus-visible 样式')
+if (!/:focus-visible/.test(styleText)) add(0, 'focus/focus-visible', '缺 :focus-visible 样式')
 if (!/class="skip-link"|href="#main"/.test(src)) add(0, 'a11y/skip-link', '缺跳过导航链接')
 if (!/<h1/.test(src)) add(0, 'a11y/heading', '缺 h1')
 if (/placeholder="[^"]*\.\.\./.test(src)) add(0, 'form/ellipsis', 'placeholder 用 ... 而非 …')
@@ -100,8 +105,8 @@ if (fs.existsSync(coreFile)) {
   if (!refreshMatch) findings.push({ line: 0, rule: 'views/parse', detail: 'core.js 里找不到 `const VIEW_REFRESH = {...}`' })
   const views = viewsMatch ? [...viewsMatch[1].matchAll(/'([\w-]+)'/g)].map(m => m[1]) : []
   const refreshKeys = refreshMatch ? [...refreshMatch[1].matchAll(/^\s*([\w-]+)\s*:/gm)].map(m => m[1]) : []
-  // 这两个视图不需要 VIEW_REFRESH：login 是鉴权门，flow 自己起轮询
-  const REFRESH_EXEMPT = ['login', 'flow']
+  // flow 不需要 VIEW_REFRESH：它自己起轮询
+  const REFRESH_EXEMPT = ['flow']
   const navViews = [...html.matchAll(/data-view="([\w-]+)"/g)].map(m => m[1])
   const divViews = [...html.matchAll(/id="view-([\w-]+)"/g)].map(m => m[1])
   for (const v of navViews) {
@@ -122,6 +127,14 @@ if (fs.existsSync(coreFile)) {
   // 注意用 src（完整文件）：html 变量在第一个 <script 处被截断了
   for (const m of src.matchAll(/<script src="\/admin\/assets\/([\w.-]+)"/g)) {
     if (!fs.existsSync(path.join(uiDir, m[1]))) findings.push({ line: 0, rule: 'views/script', detail: `ui.html 引用了不存在的脚本 src/ui/${m[1]}` })
+  }
+  // 样式表同样必须存在（047：样式拆到 src/ui/styles.css）
+  const styleLinks = [...src.matchAll(/<link rel="stylesheet" href="\/admin\/assets\/([\w.-]+)"/g)]
+  if (styleLinks.length === 0) {
+    findings.push({ line: 0, rule: 'views/style', detail: 'ui.html 没有引用 /admin/assets/styles.css（样式应拆到 src/ui/*.css）' })
+  }
+  for (const m of styleLinks) {
+    if (!fs.existsSync(path.join(uiDir, m[1]))) findings.push({ line: 0, rule: 'views/style', detail: `ui.html 引用了不存在的样式 src/ui/${m[1]}` })
   }
 }
 // ── 视图 div 嵌套/闭合（031 后加）──

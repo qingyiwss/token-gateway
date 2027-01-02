@@ -80,7 +80,7 @@ function renderScheduleEntry(entry) {
   const rows = (entry.results || []).map(r => {
     const detail = describeClaimResult(r)
     return `<div class="sched-row">
-      <span class="mono" style="font-size:11.5px">${escapeHtml(String(r.provider ?? ''))}</span>
+      <span class="mono sched-provider">${escapeHtml(String(r.provider ?? ''))}</span>
       <span>${escapeHtml(String(r.nickname || r.id || ''))}</span>
       <span class="tag ${detail.tone}">${escapeHtml(detail.text)}</span>
     </div>`
@@ -90,9 +90,9 @@ function renderScheduleEntry(entry) {
     <div class="sched-head">
       <span class="tag ${entry.ok ? 'ok' : 'bad'}">${entry.ok ? '成功' : '失败'}</span>
       <span class="muted">${when} · ${triggerLabel}</span>
-      <span class="muted" style="margin-left:auto;font-size:11.5px">${entry.ms ?? 0}ms</span>
+      <span class="muted sched-ms">${entry.ms ?? 0}ms</span>
     </div>
-    ${entry.error ? `<div class="tag bad" style="margin:4px 0">${escapeHtml(entry.error)}</div>` : ''}
+    ${entry.error ? `<div class="tag bad sched-error">${escapeHtml(entry.error)}</div>` : ''}
     ${rows}
   </div>`
 }
@@ -103,7 +103,7 @@ function renderScheduleEntry(entry) {
 function renderScheduleHistory(history) {
   const host = $('schedHistory')
   if (history.length === 0) {
-    host.innerHTML = '<div class="empty" style="padding:12px 0">还没有执行记录</div>'
+    host.innerHTML = '<div class="empty sched-empty">还没有执行记录</div>'
     return
   }
 
@@ -116,11 +116,11 @@ function renderScheduleHistory(history) {
   }
 
   const todayHtml = today.length === 0
-    ? '<div class="empty" style="padding:12px 0">今天还没有执行记录</div>'
+    ? '<div class="empty sched-empty">今天还没有执行记录</div>'
     : today.map(renderScheduleEntry).join('')
   const olderHtml = older.length === 0
     ? ''
-    : `<details class="guide" style="margin-top:12px">
+    : `<details class="guide">
         <summary>更早的记录（${older.length} 条，点开查看）</summary>
         <div class="guide-body">
           ${older.map(renderScheduleEntry).join('')}

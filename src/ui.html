@@ -4,560 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Token Gateway 管理台</title>
-<style>
-  /* ── 设计 token ─────────────────────────────────────────── */
-  :root {
-    --bg: #0f1115;
-    --panel: #171a21;
-    --panel-2: #1e222b;
-    --panel-3: #242934;
-    --line: #2a2f3a;
-    --line-strong: #3a4150;
-    --text: #e6e9ef;
-    --text-dim: #b4bac8;
-    --muted: #8b93a7;
-    --accent: #4c8dff;
-    --accent-dim: #2f5fb3;
-    --ok: #2fbf71;
-    --warn: #e8a33d;
-    --bad: #e05a5a;
-    --radius: 10px;
-    --radius-sm: 7px;
-    --sidebar-w: 208px;
-    --space: 20px;
-  }
-
-  * { box-sizing: border-box; }
-
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  /* 键盘用户可见的焦点环。用 :focus-visible 而非 :focus，
-     避免鼠标点击时也出现环。 */
-  :focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-    border-radius: 4px;
-  }
-
-  /* 跳转链接：键盘用户第一个 Tab 就能跳到主内容 */
-  .skip-link {
-    position: absolute;
-    left: -9999px;
-    top: 8px;
-    z-index: 100;
-    padding: 8px 14px;
-    background: var(--accent);
-    color: #fff;
-    border-radius: var(--radius-sm);
-    text-decoration: none;
-  }
-  .skip-link:focus { left: 8px; }
-
-  /* ── 布局：侧边栏 + 主区 ─────────────────────────────────── */
-  .shell {
-    display: grid;
-    grid-template-columns: var(--sidebar-w) 1fr;
-    min-height: 100vh;
-  }
-
-  .sidebar {
-    background: var(--panel);
-    border-right: 1px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    position: sticky;
-    top: 0;
-    height: 100vh;
-  }
-
-  .brand {
-    padding: 18px var(--space) 14px;
-    border-bottom: 1px solid var(--line);
-  }
-  .brand h1 {
-    font-size: 15px;
-    font-weight: 600;
-    margin: 0 0 6px;
-    letter-spacing: .01em;
-  }
-  .brand .state { font-size: 12px; }
-
-  .nav {
-    padding: 10px 10px;
-    overflow-y: auto;
-    flex: 1;
-  }
-  .nav button {
-    display: flex;
-    width: 100%;
-    align-items: center;
-    gap: 9px;
-    padding: 9px 11px;
-    margin-bottom: 2px;
-    font: inherit;
-    font-size: 13.5px;
-    text-align: left;
-    color: var(--text-dim);
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-  }
-  .nav button:hover { background: var(--panel-2); color: var(--text); }
-  .nav button[aria-current="page"] {
-    background: var(--panel-3);
-    border-color: var(--line-strong);
-    color: var(--text);
-    font-weight: 500;
-  }
-  .nav .count {
-    margin-left: auto;
-    font-size: 11px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-
-
-  .sidebar-foot {
-    padding: 12px var(--space);
-    border-top: 1px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  /* ── 主内容区 ───────────────────────────────────────────── */
-  main {
-    padding: var(--space) 26px 40px;
-    min-width: 0;
-    max-width: 1240px;
-  }
-
-  /* 流转大屏作为首页：解除主区限宽并固定视口高度，板面自身在剩余空间内缩放 */
-  body.view-flow .shell { height: 100dvh; min-height: 0; }
-  body.view-flow main {
-    display: flex;
-    flex-direction: column;
-    height: 100dvh;
-    max-width: none;
-    padding: 12px 16px;
-  }
-  body.view-flow #panel {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-  }
-  body.view-flow #view-flow {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-  #worksFlowHost {
-    flex: 1;
-    width: 100%;
-    min-height: 480px;
-  }
-
-  .view[hidden] { display: none; }
-
-  .view-head {
-    margin-bottom: 18px;
-  }
-  .view-head h2 {
-    font-size: 17px;
-    font-weight: 600;
-    margin: 0 0 4px;
-  }
-  .view-head p {
-    margin: 0;
-    color: var(--muted);
-    font-size: 12.5px;
-  }
-
-  section.panel {
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    padding: 16px;
-    margin-bottom: 16px;
-  }
-
-  /* ── 控件 ───────────────────────────────────────────────── */
-  button {
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-    border-radius: var(--radius-sm);
-    padding: 7px 13px;
-    border: 1px solid var(--line);
-    background: var(--panel-2);
-    color: var(--text);
-  }
-  button:hover { border-color: var(--line-strong); background: var(--panel-3); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.primary:hover { background: #5f9aff; }
-  button.danger { color: var(--bad); }
-  button.danger:hover { border-color: var(--bad); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-
-  /* 图标按钮必须有可读标签（这里用 aria-label 提供） */
-  button.icon-only {
-    padding: 5px 9px;
-    line-height: 1;
-  }
-
-  input[type=password], input[type=text], input[type=number], select, textarea {
-    font: inherit;
-    font-size: 13px;
-    padding: 7px 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: #0c0e13;
-    color: var(--text);
-    width: 100%;
-  }
-  input::placeholder { color: #5c6478; }
-  input[type=number] { font-variant-numeric: tabular-nums; }
-
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .row.tight { gap: 6px; }
-  .spacer { flex: 1; }
-
-  /* ── 表格 ───────────────────────────────────────────────── */
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-  th {
-    font-weight: 500;
-    color: var(--muted);
-    font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: .05em;
-    white-space: nowrap;
-  }
-  tbody tr:hover { background: #1a1e26; }
-  tr:last-child td { border-bottom: none; }
-  td.num { font-variant-numeric: tabular-nums; }
-
-  code, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
-
-  /* ── 标签 ───────────────────────────────────────────────── */
-  .tag {
-    display: inline-block;
-    padding: 1px 7px;
-    border-radius: 20px;
-    font-size: 11px;
-    border: 1px solid;
-    white-space: nowrap;
-  }
-  .tag.ok { color: var(--ok); border-color: #1d4a33; background: #12261c; }
-  .tag.off { color: var(--muted); border-color: var(--line); background: #14171d; }
-  .tag.warn { color: var(--warn); border-color: #4a3a1d; background: #241c10; }
-  .tag.bad { color: var(--bad); border-color: #4a1d1d; background: #241012; }
-  .tag.info { color: var(--accent); border-color: var(--accent-dim); background: #101a2e; }
-
-  /* 036：错误详情可展开（结果列标签 + 风控受限标签共用）。
-     标签本身保持原样，点开才看具体错误码与描述，不占界面。 */
-  details.err-detail { display: inline-block; }
-  details.err-detail > summary { list-style: none; cursor: pointer; }
-  details.err-detail > summary::-webkit-details-marker { display: none; }
-  details.err-detail > summary .tag::after { content: ' ▾'; font-size: 9px; opacity: .7; }
-  details.err-detail[open] > summary .tag::after { content: ' ▴'; }
-  .err-detail-body {
-    margin-top: 6px;
-    max-width: 360px;
-    padding: 6px 10px;
-    border: 1px solid var(--line);
-    border-left: 3px solid var(--bad);
-    border-radius: 0 6px 6px 0;
-    background: #12151b;
-    font-size: 12px;
-    line-height: 1.6;
-    white-space: normal;
-    word-break: break-word;
-    text-align: left;
-    color: var(--text-dim);
-  }
-  .err-detail-body .err-code { font-family: ui-monospace, Consolas, monospace; color: var(--text); }
-
-  a { color: var(--accent); }
-  a.subtle-link { color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
-  a.subtle-link:hover { color: var(--text); }
-  .muted { color: var(--muted); }
-  .empty { color: var(--muted); padding: 22px 0; text-align: center; font-size: 13px; }
-  .empty a { color: var(--accent); }
-
-  /* 配置教程 */
-  .guide {
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    padding: 10px 14px;
-    background: #12151b;
-  }
-  .guide summary {
-    cursor: pointer;
-    font-size: 13px;
-    color: var(--accent);
-    user-select: none;
-  }
-  .guide summary:hover { text-decoration: underline; }
-  .guide-body { margin-top: 12px; font-size: 12.5px; line-height: 1.75; }
-  .guide-steps { margin: 0 0 14px; padding-left: 20px; }
-  .guide-steps li { margin-bottom: 12px; }
-  .guide-steps li b { color: var(--text); }
-  .guide-code {
-    background: #0c0e13;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 8px 10px;
-    margin: 6px 0;
-    font-family: ui-monospace, Consolas, monospace;
-    font-size: 11.5px;
-    white-space: pre-wrap;
-    word-break: break-all;
-    color: var(--text-dim);
-  }
-  .guide-note {
-    background: #171a21;
-    border-left: 3px solid var(--line-strong);
-    padding: 9px 12px;
-    margin-top: 10px;
-    border-radius: 0 6px 6px 0;
-    font-size: 12.5px;
-  }
-  .guide-note b { color: var(--text-dim); }
-
-  /* 开关 */
-  .switch-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12.5px;
-    cursor: pointer;
-  }
-  .switch-label input[type=checkbox] {
-    width: 15px;
-    height: 15px;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
-  /* 白名单选择器：按渠道分组 */
-  .picker-channel { margin-bottom: 16px; }
-  .picker-channel-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 0;
-    border-bottom: 1px solid var(--line);
-    margin-bottom: 8px;
-    font-size: 12.5px;
-  }
-  .picker-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: 5px 12px;
-  }
-  .picker-item {
-    display: flex;
-    gap: 7px;
-    align-items: center;
-    font-size: 12.5px;
-    cursor: pointer;
-  }
-
-  /* 渠道分组 */
-  .channel-group {
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    margin-bottom: 14px;
-    overflow: hidden;
-  }
-  .channel-group.tripped { border-color: #4a1d1d; }
-  .channel-head {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 10px 13px;
-    background: var(--panel-2);
-    border-bottom: 1px solid var(--line);
-    font-size: 13px;
-  }
-  .channel-group.tripped .channel-head { background: #241012; }
-  .channel-group table { border: none; }
-  .channel-group th, .channel-group td { padding: 8px 13px; }
-
-  /* 熔断横幅：必须显眼 */
-  .danger-banner {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    background: #241012;
-    border: 1px solid var(--bad);
-    border-left: 4px solid var(--bad);
-    border-radius: var(--radius-sm);
-    padding: 14px 16px;
-    margin-bottom: 14px;
-  }
-
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-  @media (max-width: 860px) {
-    .grid-4 { grid-template-columns: repeat(2, 1fr); }
-    .grid-2 { grid-template-columns: 1fr; }
-  }
-
-  /* KPI 卡 */
-  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-  @media (max-width: 860px) { .kpi { grid-template-columns: repeat(2, 1fr); } }
-  .kpi > div {
-    background: var(--panel-2);
-    border-radius: var(--radius-sm);
-    padding: 13px 14px;
-  }
-  .kpi b {
-    display: block;
-    font-size: 21px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.25;
-  }
-  .kpi span { color: var(--muted); font-size: 11.5px; }
-
-  /* ── 提示条 ─────────────────────────────────────────────── */
-  .toast {
-    position: fixed;
-    right: 18px;
-    bottom: 18px;
-    max-width: 420px;
-    background: var(--panel-3);
-    border: 1px solid var(--line-strong);
-    border-left: 3px solid var(--accent);
-    padding: 11px 14px;
-    border-radius: var(--radius-sm);
-    box-shadow: 0 8px 28px #0009;
-    opacity: 0;
-    transform: translateY(8px);
-    transition: opacity .18s ease, transform .18s ease;
-    pointer-events: none;
-    font-size: 13px;
-  }
-  .toast.show { opacity: 1; transform: none; }
-  .toast.bad { border-left-color: var(--bad); }
-  .toast.ok { border-left-color: var(--ok); }
-
-  /* ── 弹层 ───────────────────────────────────────────────── */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: #000a;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    z-index: 90;
-  }
-  .modal {
-    background: var(--panel);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius);
-    padding: 20px;
-    width: 100%;
-    max-width: 640px;
-    max-height: 88vh;
-    display: flex;
-    flex-direction: column;
-  }
-  .modal h3 { margin: 0 0 6px; font-size: 14px; }
-  .modal .modal-hint { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
-  .modal-body { flex: 1; overflow: auto; min-height: 0; }
-  .modal-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
-
-  /* ── 添加账号流程 ───────────────────────────────────────── */
-  .step-label {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    font-size: 13px;
-    font-weight: 500;
-    margin-bottom: 13px;
-  }
-  .step-num {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 21px;
-    height: 21px;
-    border-radius: 50%;
-    background: var(--panel-3);
-    border: 1px solid var(--line-strong);
-    font-size: 11.5px;
-    color: var(--muted);
-    flex: 0 0 auto;
-  }
-
-  .provider-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-    gap: 10px;
-  }
-  .provider-card {
-    text-align: left;
-    padding: 13px 15px;
-    background: var(--panel-2);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    font: inherit;
-    color: var(--text);
-    cursor: pointer;
-    transition: border-color .12s ease, background .12s ease;
-  }
-  .provider-card:hover { border-color: var(--line-strong); background: var(--panel-3); }
-  .provider-card[aria-checked="true"] {
-    border-color: var(--accent);
-    background: #101a2e;
-  }
-  .provider-card b { display: block; font-size: 13.5px; margin-bottom: 3px; }
-  .provider-card span { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
-
-  .login-progress {
-    display: flex;
-    align-items: flex-start;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .login-qr {
-    flex: 0 0 auto;
-    padding: 10px;
-    background: #fff;
-    border-radius: var(--radius-sm);
-    line-height: 0;
-  }
-  .login-qr:empty { display: none; }
-
-  /* ── 移动端：侧边栏折叠到顶部 ───────────────────────────── */
-  @media (max-width: 720px) {
-    .shell { grid-template-columns: minmax(0, 1fr); }
-    .sidebar { position: static; height: auto; }
-    .nav { display: flex; overflow-x: auto; gap: 4px; }
-    .nav button { white-space: nowrap; width: auto; margin-bottom: 0; }
-    main { padding: 16px; }
-
-    /* 手机端流转大屏：导航在顶部，板面吃掉剩余高度，不产生整页滚动 */
-    body.view-flow .shell { grid-template-rows: auto minmax(0, 1fr); }
-    body.view-flow .sidebar { height: auto; min-height: 0; }
-    body.view-flow .sidebar-foot { display: none; }
-    body.view-flow main { height: auto; min-width: 0; max-width: 100vw; padding: 10px 12px 12px; }
-    body.view-flow #worksFlowHost { min-height: 0; }
-  }
-</style>
+<link rel="stylesheet" href="/admin/assets/styles.css">
 </head>
 <body>
 
@@ -572,16 +19,23 @@
     </div>
 
     <nav class="nav" id="nav" aria-label="主导航">
-      <button data-view="flow" aria-current="page">流转</button>
-      <button data-view="accounts">账号 <span class="count" id="navAccounts"></span></button>
-      <button data-view="login">添加账号</button>
-      <button data-view="tenants">租户 <span class="count" id="navTenants"></span></button>
-      <button data-view="combos">组合路由 <span class="count" id="navCombos"></span></button>
-      <button data-view="usage">用量</button>
-      <button data-view="models">模型</button>
-      <button data-view="access">接入方式</button>
-      <button data-view="settings">通道参数</button>
-      <button data-view="notify">通知</button>
+      <div class="nav-group">
+        <div class="nav-label">监控</div>
+        <button data-view="overview"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>总览</span></button>
+        <button data-view="flow"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>实时流转</span></button>
+        <button data-view="usage"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg><span>用量日志</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">资源</div>
+        <button data-view="accounts"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span>账号池</span> <span class="count" id="navAccounts"></span></button>
+        <button data-view="combos"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 11l10-5"/><path d="M7 13l10 5"/></svg><span>组合路由</span> <span class="count" id="navCombos"></span></button>
+        <button data-view="models"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg><span>模型目录</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">系统</div>
+        <button data-view="tenants"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M8 4v6"/></svg><span>租户与接入</span> <span class="count" id="navTenants"></span></button>
+        <button data-view="settings"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10"/><path d="M18 6h2"/><circle cx="16" cy="6" r="2"/><path d="M4 12h4"/><path d="M12 12h8"/><circle cx="10" cy="12" r="2"/><path d="M4 18h12"/><path d="M20 18h0"/><circle cx="18" cy="18" r="2"/></svg><span>系统设置</span></button>
+      </div>
     </nav>
 
     <div class="sidebar-foot">
@@ -594,618 +48,226 @@
   <!-- ── 主内容 ─────────────────────────────────────────── -->
   <main id="main">
 
-    <!-- 密钥闸门 -->
-    <section id="authGate" class="panel">
-      <div class="view-head">
-        <h2>管理密钥</h2>
+    <!-- 登录闸门 -->
+    <section id="authGate" class="auth-gate" aria-labelledby="authTitle">
+      <div class="auth-card">
+        <h2 id="authTitle">管理密钥</h2>
         <p>输入 <code>adminKey</code> 才能管理账号。它保存在浏览器本地，不会外发。</p>
-      </div>
-      <div class="row">
-        <div style="flex:1;min-width:260px">
-          <label for="adminKey" class="muted" style="display:block;font-size:12.5px;margin-bottom:5px">管理密钥</label>
-          <input type="password" id="adminKey" placeholder="粘贴 adminKey…"
-            autocomplete="off" spellcheck="false" aria-describedby="adminKeyHelp">
-          <div id="adminKeyHelp" class="muted" style="font-size:11.5px;margin-top:4px">
-            在服务器上查看 config.json 的 adminKey
-          </div>
-        </div>
+        <label for="adminKey">管理密钥</label>
+        <input type="password" id="adminKey" placeholder="粘贴 adminKey…"
+          autocomplete="off" spellcheck="false" aria-describedby="adminKeyHelp">
+        <div id="adminKeyHelp">在服务器上查看 config.json 的 adminKey</div>
         <button class="primary" id="btnAuth">进入</button>
       </div>
     </section>
 
     <div id="panel" hidden>
 
-      <!-- 账号（含概览指标）-->
-      <div class="view" id="view-accounts">
+      <!-- 总览 -->
+      <div class="view" id="view-overview" hidden>
         <div class="view-head">
-          <h2>账号</h2>
-          <p>服务概览与每个账号的余额、今日消耗、限流状态。余额查询有 60 秒缓存。</p>
+          <div>
+            <h2>总览</h2>
+            <p>账号池健康、渠道熔断与活跃会话粘性的一屏视图。</p>
+          </div>
+          <div class="view-actions">
+            <button id="btnOvRefresh">刷新</button>
+          </div>
+        </div>
 
-          <details class="guide" style="margin-top:12px">
-            <summary>请求是怎么分到这些账号的（默认规则）</summary>
-            <div class="guide-body">
+        <div class="metric-strip" id="ovKpis" aria-label="关键指标"></div>
 
-              <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
-                <b>一句话</b>：每个请求先确定渠道（由模型决定），再在该渠道的账号里
-                排除停用 / 重登冷却 / 模型限流 / 风控受限冷却 / 额度耗尽 / 熔断渠道，然后先看这个渠道的<b>槽位账号</b>
-                能不能直接用——它没攒满重评步长（buddy 100 分、商汤 300 分）就继续用它；攒满了才重新评估，把该渠道
-                <b>全部</b>可用号放在一起比：<b>402 软排后 → 积分包最快到期 → 余额档 → 在途数 → 最久未用</b>，取第一个。
-                重新评估选出来的很可能还是原号（计数归零继续用）。失败就换下一个号。
-              </div>
+        <section class="panel">
+          <div class="panel-head">
+            <h3>渠道健康</h3>
+            <span class="muted" id="ovChannelsHint"></span>
+          </div>
+          <div class="channel-health" id="ovChannels"></div>
+        </section>
 
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一步 · 确定渠道</h4>
-              <p style="margin:0 0 8px">
-                <b>模型 ID 决定渠道</b>，而且基本是一对一。CodeBuddy 与商汤的模型名<b>不重合</b>：
-              </p>
-              <div class="guide-code" style="margin:8px 0">CodeBuddy:  deepseek-v4.1-flash   glm-5.3   kimi-k3.1-pro  …
-商汤:      sn-deepseek-v4-1-flash-1017   sn-glm-5-3   sn-kimi-k3-1-pro  …</div>
-              <p style="margin:0 0 8px">
-                名字看着像，但是<b>不同的模型</b>，各在各的渠道。所以现在
-                <code>deepseek-v4.1-flash</code> 只会发给 CodeBuddy 账号，
-                <code>sn-deepseek-v4-1-flash-1017</code> 只会发给商汤账号——
-                <b>绝不会把商汤的模型发给 CodeBuddy 的账号</b>（模型 ID 跨渠道不通用，
-                发过去上游只会报 <code>service info not found</code>）。
-              </p>
-              <div class="guide-note" style="margin:8px 0">
-                注意区分：模型页标的「同名」只是<b>显示名相同、ID 不同</b>（如 <code>glm-5.3-flash</code> 与
-                <code>sn-glm-5-3-flash</code>），不会跨渠道轮换。跨渠道轮换只认同一个 ID；
-                代码里确实支持「同一个 ID 在多个渠道时按渠道轮换」，但<b>目前一个同名 ID 都没有</b>。
-              </div>
-              <p style="margin:0 0 8px">
-                想让一个请求在多个渠道之间分流，<b>唯一的办法是建组合路由</b>——
-                那是显式声明「这几个成员可以互换」。直接指定模型 ID 时不会跨渠道。
-              </p>
+        <section class="panel">
+          <div class="panel-head">
+            <h3>活跃会话粘性与槽位占用</h3>
+            <span class="muted" id="ovSessionsHint"></span>
+          </div>
+          <div id="ovSessions"></div>
+        </section>
+      </div>
 
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第二步 · 筛选候选账号</h4>
-              <p style="margin:0 0 6px">以下账号<b>直接排除</b>，不参与本次选号：</p>
-              <ul style="margin:0 0 10px;padding-left:18px">
-                <li>已停用的（<span class="tag off">停用</span>）</li>
-                <li>需重新登录的、处于重新登录冷却期（30 分钟）的</li>
-                <li>所属渠道被熔断的（人工熔断需手动恢复；商汤账号首个风控受限即自动暂停 30 分钟，到期自动恢复；商汤 200114 账号级永久限制则<b>停用该号 + 整条渠道永久熔断</b>，需管理台手动启用并解除熔断；其余渠道 <b>疑似渠道级错误</b>——403、上游 5xx、网络层失败、buddy 11140——同一请求里第 2 个账号同样命中即自动暂停渠道：10 分钟起步、连续触发翻倍、封顶 6 小时，到期自动恢复，并推送企业微信告警）</li>
-                <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
-                <li>处于<b>风控受限冷却</b>的（商汤 200108/200109：首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟恢复错峰；商汤 200114：账号级永久限制，直接停用该号 + 整条渠道永久熔断，不再按时间恢复；buddy 11140「request illegal」：先按 <code>buddyRestrictedPauseMs</code> 默认 2 小时冷却该号，同一请求再试 1 个号，第 2 个号同样受限则自动暂停整条渠道。到期前半开只放 1 个探测请求）</li>
-                <li><b>积分耗尽</b>的（上游 402：账号级 <code>quotaExhaustedUntil</code> 内不参选，buddy 到次日 0 点、商汤到下一次台账采集后恢复）</li>
-                <li>同时在途达到并发上限的（buddy 5、商汤 3）——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
-                <li>两次请求间隔不足的（buddy 默认 500ms）——排队等到可以发，不直接失败</li>
-                <li>本次请求已经试过的</li>
-              </ul>
-              <p style="margin:0 0 10px">
-                不在候选里的商汤账号若只是并发已满，会进入排队而不是直接失败；所有候选都不可用时才返回错误。
-              </p>
-              <p style="margin:0 0 10px">
-                剩下里再分两组：凭据在 <code>10 分钟</code> 内会过期的排到后面。
-                有好号时不用快过期的，全快过期时才用。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三步 · 重新评估时的排序</h4>
-              <p style="margin:0 0 8px">
-                <b>字典序</b>比较：只有前一档相同才比下一档。不是加权求和。
-              </p>
-              <table style="width:100%;font-size:12.5px;border-collapse:collapse;margin-bottom:10px">
-                <tr style="color:var(--text-dim)">
-                  <th style="text-align:left;padding:4px 8px 4px 0;font-weight:500">优先级</th>
-                  <th style="text-align:left;padding:4px 8px;font-weight:500">判据</th>
-                  <th style="text-align:left;padding:4px 8px;font-weight:500">为什么</th>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">1</td>
-                  <td style="padding:4px 8px"><b>额度耗尽排后</b><br>
-                    <span class="muted" style="font-size:11.5px">撞过 402、还在恢复窗口内的排到最后</span>
-                  </td>
-                  <td style="padding:4px 8px">刚报过积分不足的号再用一次大概率还是 402</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">2</td>
-                  <td style="padding:4px 8px"><b>积分包最快到期</b><br>
-                    <span class="muted" style="font-size:11.5px">商汤看台账批次，buddy 看余额包（<code>min(deductionEndTime, cycleEndTime)</code>——周期包按周期结束算），取不到排最后</span>
-                  </td>
-                  <td style="padding:4px 8px">积分是包到期的，不用就作废——先烧最快作废的那个号</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">3</td>
-                  <td style="padding:4px 8px"><b>余额档次</b><br>
-                    <span class="muted" style="font-size:11.5px">有 15 天内到期的 → 长期积分 → 读不到余额</span>
-                  </td>
-                  <td style="padding:4px 8px">到期时刻相同或取不到时的次级判据</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">4</td>
-                  <td style="padding:4px 8px"><b>当前在途数</b><br>
-                    <span class="muted" style="font-size:11.5px">正在处理请求少的优先</span>
-                  </td>
-                  <td style="padding:4px 8px">并发请求不压到同一个账号上</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">5</td>
-                  <td style="padding:4px 8px"><b>最久未用</b><br>
-                    <span class="muted" style="font-size:11.5px">上次使用时间最早的优先</span>
-                  </td>
-                  <td style="padding:4px 8px">实现账号轮转，把负载摊开</td>
-                </tr>
-              </table>
-              <p style="margin:0 0 8px">
-                余额读不到时按「未知」处理排最后——不因为查不到就把它当没余额，也不假装它有钱。
-                余额缓存在 <b>60 秒</b>有效，所以刚消耗完的账号可能还显示旧档次。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第四步 · 失败后怎么办</h4>
-              <table style="width:100%;font-size:12.5px;border-collapse:collapse;margin-bottom:10px">
-                <tr style="color:var(--text-dim)">
-                  <th style="text-align:left;padding:4px 8px 4px 0;font-weight:500">上游报什么</th>
-                  <th style="text-align:left;padding:4px 8px;font-weight:500">网关怎么做</th>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">限流<br>
-                    <span class="muted" style="font-size:11.5px">429 / 6004</span>
-                  </td>
-                  <td style="padding:4px 8px">给这个<b>账号 × 模型</b>打限流标记（商汤 429 <code>user_model_rate_limited</code> 冷却默认 25 分钟），<b>换下一个号</b>立即重试</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">上游排队<br>
-                    <span class="muted" style="font-size:11.5px">业务码 10605 / isQueued</span>
-                  </td>
-                  <td style="padding:4px 8px">不算失败：释放账号，等待后重试（最多 3 次，单次等待上限 10 秒，受排队超时约束）</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">鉴权失败</td>
-                  <td style="padding:4px 8px">标记需重新登录，<b>换下一个号</b></td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">服务端错误</td>
-                  <td style="padding:4px 8px">记一次失败，<b>换下一个号</b></td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">模板拦截等</td>
-                  <td style="padding:4px 8px"><b>不换号</b>，直接把错误返回——换号也是同样结果</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">风控受限<br>
-                    <span class="muted" style="font-size:11.5px">200108 / 200109</span>
-                  </td>
-                  <td style="padding:4px 8px">商汤（200108/200109）：账号级冷却，<b>首个即暂停整条渠道 30 分钟</b>并推企业微信告警，<b>本次不换号</b>，返回 429 + <code>Retry-After</code>。buddy（11140 <code>request illegal</code>）：账号级冷却 <code>buddyRestrictedPauseMs</code>（默认 2 小时），<b>再试 1 个号</b>，第 2 个号同样受限 → <b>自动暂停整条渠道</b>（10 分钟起步翻倍、封顶 6 小时，推企业微信告警）。403 / 上游 5xx / 网络层失败同规则：第 1 个号换号，第 2 个号同类 → 自动暂停渠道。14003 容量紧张：<b>不锁号、不换号</b>，同一账号原地等 1.5s、3s 重试，用尽返回 429 <code>upstream_capacity</code> + <code>Retry-After: 10</code></td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">账号级永久限制<br>
-                    <span class="muted" style="font-size:11.5px">200114（403）</span>
-                  </td>
-                  <td style="padding:4px 8px">该号 <code>enabled=false</code> 停用，<b>整条渠道永久熔断</b>（<code>until=0</code>），推企业微信告警，<b>本次不换号</b>；返回 429 <code>account_restricted</code>（无 <code>reset_at</code>）。恢复：管理台手动「启用」该号并「解除熔断」，两步都要做</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 8px 4px 0">高危错误<br>
-                    <span class="muted" style="font-size:11.5px">如渠道级风控</span>
-                  </td>
-                  <td style="padding:4px 8px">整个<b>渠道</b>熔断，所有账号停用，<b>需手动恢复</b></td>
-                </tr>
-              </table>
-              <p style="margin:0 0 8px">
-                最多重试 <code>3</code> 次（排队等待重试单独计数，最多 3 次，不占这 3 次）。
-                全部账号都失败时返回错误，不会偷偷换一个模型。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">几个容易误解的点</h4>
-              <ul style="margin:0 0 8px;padding-left:18px">
-                <li>
-                  <b>不会跨渠道换模型。</b>调用方指定 <code>glm-5.3</code>，上游收到的就是
-                  <code>glm-5.3</code>。某个模型全池限流时返回 <code>429</code> + 解禁时间，
-                  而不是换一个能跑的。唯一例外是你显式选了组合路由。
-                </li>
-                <li>
-                  <b>先看积分包什么时候到期，再谈轮转。</b>槽位账号没攒满重评步长就一直用它；攒满后重评按
-                  「积分包最快到期」选，所以最快要作废的那个号会被连续选中，直到它攒满下一个步长。这是有意的。
-                </li>
-                <li>
-                  <b>限流是账号 × 模型。</b>某账号对 <code>glm-5.3</code> 限流，不影响它对
-                  <code>deepseek-v4-flash</code> 的使用。
-                </li>
-                <li>
-                  <b>「今日消耗」不等于是这个号烧的。</b>它统计的是这个账号今天的消耗，
-                  与选号顺序无关，只看历史。
-                </li>
-                <li>
-                  <b>商汤不计 credit，消耗看账单。</b>商汤的 SSE usage 不带 credit，
-                  管理台今日消耗来自上游账单（默认 60 秒缓存；首屏超 4 秒先显示列表并后台补查）。
-                </li>
-                <li>
-                  <b>商汤推理强度。</b>推理档位通过 <code>reasoning_effort</code> 按模型目录的档位表映射为
-                  <code>raccoon_thinking_level</code>（level_1–level_5，off/none 在模型允许时删除字段），上游是否稳定生效取决于上游。
-                </li>
-              </ul>
-
-            </div>
-          </details>
+      <!-- 账号池 -->
+      <div class="view" id="view-accounts" hidden>
+        <div class="view-head">
+          <div>
+            <h2>账号池</h2>
+            <p>服务概览与每个账号的余额、今日消耗、限流状态。余额查询有 60 秒缓存。</p>
+          </div>
+          <div class="view-actions">
+            <button id="btnOpenRules">? 规则说明</button>
+            <button class="primary" id="btnOpenLogin">+ 添加账号</button>
+          </div>
         </div>
         <div id="channelWarning" hidden></div>
         <div id="claimWarning" hidden></div>
         <section class="panel">
-          <div class="kpi" id="kpi" style="margin-bottom:16px"></div>
-          <div class="row" style="margin-bottom:14px">
+          <div class="metric-strip" id="kpi"></div>
+          <div class="row toolbar">
             <button id="btnRefreshAll">全局续期</button>
             <button id="btnFillNicknames">回填昵称</button>
             <button class="primary" id="btnDailyClaim" data-claim-channel="buddy">每日签到</button>
             <button id="btnRaccoonClaim" data-claim-channel="raccoon">领取商汤积分</button>
-            <span class="muted" id="claimHint" style="font-size:12px">逐个处理，账号之间留间隔，避免触发风控</span>
+            <span class="muted" id="claimHint">逐个处理，账号之间留间隔，避免触发风控</span>
           </div>
           <div id="accounts"><div class="empty">加载中…</div></div>
         </section>
 
         <section class="panel">
-          <div class="view-head" style="margin-bottom:12px">
-            <h2 style="font-size:14px">定时签到</h2>
-            <p style="font-size:12.5px">
-              codebuddy 每天自动领取新积分。商汤已改为手动领取（上游有验证码），这里只检查状态并在未领时提醒。
-            </p>
-          </div>
-          <div class="row" style="margin-bottom:14px">
+          <div class="panel-head"><h3>定时签到</h3></div>
+          <p class="panel-desc">codebuddy 每天自动领取新积分。商汤已改为手动领取（上游有验证码），这里只检查状态并在未领时提醒。</p>
+          <div class="row">
             <label class="switch-label">
               <input type="checkbox" id="schedEnabled">
               <span>启用</span>
             </label>
-            <label class="muted" style="font-size:12.5px">
-              每天
-              <select id="schedHour" aria-label="小时" style="width:auto;margin:0 4px"></select>
-              <span style="margin:0 2px">:</span>
-              <select id="schedMinute" aria-label="分钟" style="width:auto;margin:0 4px"></select>
+            <label class="sched-time">每天
+              <select id="schedHour" aria-label="小时"></select>
+              <span class="sched-sep">:</span>
+              <select id="schedMinute" aria-label="分钟"></select>
               执行（北京时间）
             </label>
             <button class="primary" id="btnSaveSchedule">保存</button>
             <button id="btnRunSchedule">立即执行</button>
-            <span class="muted" id="schedNext" style="font-size:12px"></span>
+            <span class="muted" id="schedNext"></span>
           </div>
           <div id="schedHistory"></div>
         </section>
-
       </div>
 
-      <!-- 添加账号 -->
-      <div class="view" id="view-login" hidden>
-        <div class="view-head">
-          <h2>添加账号</h2>
-          <p>选一个渠道，按提示完成登录。本服务接触不到你的密码，只接收最终的凭据。</p>
-        </div>
-
-        <!-- 步骤一：选渠道 -->
-        <section class="panel">
-          <div class="step-label"><span class="step-num">1</span>选择渠道</div>
-          <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="登录渠道"></div>
-        </section>
-
-        <!-- 步骤二：登录 -->
-        <section class="panel" id="loginStep" hidden>
-          <div class="step-label"><span class="step-num">2</span><span id="loginStepTitle">登录</span></div>
-
-          <div id="loginIdle">
-            <p class="muted" style="margin:0 0 14px;font-size:13px" id="loginExplanation"></p>
-            <button class="primary" id="btnStartLogin">开始登录</button>
-            <div id="loginApiKeyBox" hidden style="margin-top:12px">
-              <label class="muted" for="apiKeyGroup" style="margin:0 0 6px;font-size:12px;display:block">账号名（可选；同一个上游账号的多把 key 填同一个名字，它们共享 RPS/额度冷却）：</label>
-              <input type="text" id="apiKeyGroup" placeholder="例如：acct-A" style="width:100%;box-sizing:border-box;font-size:12px">
-              <label class="muted" for="apiKeyInput" style="margin:10px 0 6px;font-size:12px;display:block">API Key（每行一把，sk- 开头）：</label>
-              <textarea id="apiKeyInput" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;font-family:ui-monospace,Consolas,monospace"
-                        placeholder="sk-xxxxxxxxxxxxxxxx&#10;sk-yyyyyyyyyyyyyyyy"></textarea>
-              <div class="row" style="margin-top:8px">
-                <button class="primary" id="btnSubmitApiKeys">导入 Key</button>
-                <span id="apiKeyStatus" class="tag info" role="status" aria-live="polite"></span>
-              </div>
-            </div>
-          </div>
-
-          <div id="loginPending" hidden>
-            <div class="login-progress">
-              <div id="loginQr" class="login-qr"></div>
-              <div style="flex:1;min-width:180px">
-                <span id="loginStatus" class="tag info" role="status" aria-live="polite">等待中…</span>
-                <p class="muted" style="margin:10px 0 0;font-size:12.5px" id="loginPendingHint"></p>
-                <a id="loginLink" href="#" target="_blank" rel="noopener"
-                   class="subtle-link" style="font-size:12px;display:inline-block;margin-top:10px">或在新窗口打开 →</a>
-                <div id="loginPasteBox" hidden style="margin-top:12px">
-                  <label class="muted" for="loginPasteInput" style="margin:0 0 6px;font-size:12px;display:block">授权后会跳到一个打不开的本地地址，把地址栏整段复制粘贴到这里：</label>
-                  <textarea id="loginPasteInput" rows="2" style="width:100%;box-sizing:border-box;font-size:12px"
-                            placeholder="https://codearts.huaweicloud.com/… 或 http://127.0.0.1:17389/oauth/callback?code=…"></textarea>
-                  <button class="primary" id="btnSubmitPaste" style="margin-top:8px">提交授权结果</button>
-                </div>
-              </div>
-            </div>
-            <button id="btnCancelLogin" style="margin-top:14px">取消</button>
-          </div>
-
-          <div id="loginDone" hidden>
-            <div class="tag ok" style="font-size:13px;padding:6px 12px">登录成功，账号已添加</div>
-            <div class="row" style="margin-top:14px">
-              <button class="primary" id="btnLoginAgain">再添加一个</button>
-              <button id="btnGoAccounts">查看账号列表</button>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <!-- 租户 -->
+      <!-- 租户与接入 -->
       <div class="view" id="view-tenants" hidden>
         <div class="view-head">
-          <h2>租户</h2>
-          <p>每个租户一把 key，可独立设配额与模型白名单。配额按 credit 或 token 计，两者都设时任一超限即拒。</p>
-        </div>
-        <section class="panel">
-          <div class="row" style="margin-bottom:12px">
-            <button class="primary" id="btnNewTenant">+ 新建租户</button>
-            <button id="btnRefreshTenants">刷新</button>
-            <span class="muted" id="tenantsHint"></span>
+          <div>
+            <h2>租户与接入</h2>
+            <p>租户（key / 配额 / 模型白名单）与客户端接入配置。</p>
           </div>
-          <div id="tenants"><div class="empty">加载中…</div></div>
-        </section>
-      </div>
-
-      <!-- 组合路由 -->
-      <div class="view" id="view-combos" hidden>
-        <div class="view-head">
-          <h2>组合路由</h2>
-          <p>
-            把一个模型在多个渠道间分流，用 <code>combo/名称</code> 调用。
-            <strong>建议成员指向同一个模型</strong>——不同模型质量与上下文窗口不同，同一会话混用会让行为不可复现。
-          </p>
-
-          <details class="guide" style="margin-top:12px">
-            <summary>分发规则（点开看完整说明）</summary>
-            <div class="guide-body">
-
-              <div class="guide-note" style="border-left-color:var(--accent);background:#141a24">
-                <b>一句话</b>：权重决定每个<b>渠道</b>分到多少请求；渠道内部再按账号规则平分；一个渠道的账号全试完，才换下一个渠道。
-              </div>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第一层 · 渠道之间（权重）</h4>
-              <p style="margin:0 0 8px">
-                每个请求进来，先按 <b>权重</b> 抽签决定这次走哪个渠道。权重 1:1 就是各一半；
-                <code>3:1</code> 就是前者拿 3/4。抽签独立，不做轮询——请求量大了自然接近这个比例。
-              </p>
-              <p style="margin:0 0 8px">
-                勾了 <span class="tag warn">兜底</span> 的成员<b>不参与抽签</b>，只有前面所有成员都失败才会轮到它。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第二层 · 渠道内部（账号）</h4>
-              <p style="margin:0 0 8px">
-                确定渠道后，在该渠道的账号里按下面的顺序挑，<b>先筛后排</b>：
-              </p>
-              <ol class="guide-steps" style="margin-bottom:10px">
-                <li><b>先排除</b>：停用的、需重新登录的、被熔断的渠道、该模型正在限流的、本次已试过的。</li>
-                <li><b>再优先</b>：凭据快过期的排后面（避免用到一半过期）。</li>
-                <li><b>槽位先短路</b>：该渠道的槽位账号没攒满重评步长（buddy 100 分、商汤 300 分）就直接用它，不排序。</li>
-                <li><b>攒满后才重新评估</b>，五个判据依次比较（候选是该渠道全部可用号，不按额度剔除）：
-                  <ul style="margin:5px 0 0;padding-left:18px">
-                    <li><b>额度耗尽</b>：撞过 402、还在恢复窗口内的排最后。</li>
-                    <li><b>积分包到期</b>：最快作废的排最前（商汤看台账批次，buddy 看余额包），取不到排最后。</li>
-                    <li><b>余额</b>：有 15 天内到期积分的排前，其次是长期积分，读不到余额的排最后。</li>
-                    <li><b>在途数</b>：当前正在处理请求少的优先，避免并发全压一个号。</li>
-                    <li><b>最久未用</b>：上次使用时间最早的优先，实现轮转。</li>
-                  </ul>
-                </li>
-              </ol>
-              <p style="margin:0 0 8px">
-                五个判据是<b>字典序</b>——只有前一档相同才比下一档。所以积分包到期早的号会优先于轮转，
-                重新评估选出来的也可能是原号（它的计数归零，继续用）。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">第三层 · 失败后怎么退</h4>
-              <p style="margin:0 0 8px">
-                <b>先在本渠道内换号</b>：这个号失败就试同渠道的下一个号，直到试完或用满重试次数（默认 3 次）。
-                这样模型保持不变。两渠道都按「槽位 + 重评步长」轮换，没有定时交班。
-                遇到商汤 200108/200109 风控受限时冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时，
-                另加 0–30 分钟恢复错峰），<b>并立即暂停整条商汤渠道 30 分钟、本次不换号</b>，返回 429；
-                遇到商汤 200114（403「当前请求无权访问模型服务」）视为<b>账号级永久限制</b>：停用该号 +
-                整条商汤渠道永久熔断（需管理台手动启用并解除熔断），返回 429 account_restricted；
-                buddy 11140 同样只冷却账号、本次不换号。
-                上游排队（10605）则等待重试，不算失败。
-              </p>
-              <p style="margin:0 0 8px">
-                本渠道的号都不可用或都失败，<b>才切到下一个渠道</b>。此时<b>模型会变</b>——成员指向不同模型时尤其要注意。
-              </p>
-              <p style="margin:0 0 8px">
-                遇到不可重试的错误（如上游模板拦截）立即放弃整个渠道，不换号也不重试。
-              </p>
-
-              <h4 style="font-size:12.5px;margin:16px 0 8px;color:var(--text)">为什么每个账号的量不一样</h4>
-              <p style="margin:0 0 8px">
-                权重分的是<b>渠道</b>的量，不是每个账号的量。所以账号少的渠道，每个号分到更多。
-              </p>
-              <div class="guide-code" style="margin:8px 0">权重 1:1，buddy 有 3 个号、raccoon 有 2 个号
-  buddy   拿到 50% 请求 ÷ 3 个号 = 每号约 16.7%
-  raccoon 拿到 50% 请求 ÷ 2 个号 = 每号约 25.0%</div>
-              <p style="margin:0">
-                想让所有账号完全平均，就让权重反比于账号数——上例设成 3:2 即可。
-              </p>
-
+        </div>
+        <div class="tabs" role="tablist" aria-label="租户与接入">
+          <button class="tab-btn" role="tab" id="tab-tenants-list" data-tab="tenants-list" aria-selected="true" aria-controls="tabpanel-tenants-list">租户管理</button>
+          <button class="tab-btn" role="tab" id="tab-tenants-access" data-tab="tenants-access" aria-selected="false" aria-controls="tabpanel-tenants-access">接入方式</button>
+        </div>
+        <div class="tab-panel" role="tabpanel" id="tabpanel-tenants-list" aria-labelledby="tab-tenants-list">
+          <section class="panel">
+            <p class="panel-desc">每个租户一把 key，可独立设配额与模型白名单。配额按 credit 或 token 计，两者都设时任一超限即拒。</p>
+            <div class="row toolbar">
+              <button class="primary" id="btnNewTenant">+ 新建租户</button>
+              <button id="btnRefreshTenants">刷新</button>
+              <span class="muted" id="tenantsHint"></span>
             </div>
-          </details>
+            <div id="tenants"><div class="empty">加载中…</div></div>
+          </section>
         </div>
-        <section class="panel">
-          <div class="row" style="margin-bottom:12px">
-            <button class="primary" id="btnNewCombo">+ 新建组合</button>
-            <span class="muted" id="combosHint"></span>
-          </div>
-          <div id="combos"><div class="empty">加载中…</div></div>
-        </section>
-      </div>
+        <div class="tab-panel" role="tabpanel" id="tabpanel-tenants-access" aria-labelledby="tab-tenants-access" hidden>
 
-      <!-- 用量 -->
-      <div class="view" id="view-usage" hidden>
-        <div class="view-head">
-          <h2>用量</h2>
-          <p>按时间与维度聚合调用记录。延迟分位只统计成功请求。</p>
-        </div>
-        <section class="panel">
-          <div class="row" style="margin-bottom:12px">
-            <label class="muted" style="font-size:12.5px">
-              范围
-              <select id="usageRange" aria-label="时间范围" style="width:auto;margin-left:6px">
-                <option value="1">今天</option>
-                <option value="7" selected>近 7 天</option>
-                <option value="30">近 30 天</option>
-                <option value="0">全部</option>
-              </select>
-            </label>
-            <label class="muted" style="font-size:12.5px">
-              分组
-              <select id="usageGroup" aria-label="分组维度" style="width:auto;margin-left:6px">
-                <option value="day">按天</option>
-                <option value="model" selected>按模型</option>
-                <option value="provider">按渠道</option>
-                <option value="tenant">按租户</option>
-                <option value="account">按账号</option>
-              </select>
-            </label>
-            <button id="btnUsage">查询</button>
-            <button id="btnExport">导出 CSV</button>
-          </div>
-          <div class="kpi" id="usageKpi" style="margin-bottom:16px"></div>
-          <div id="usageGroups"></div>
-        </section>
-        <section class="panel" id="usageWindowPanel" hidden>
-          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">
-            SenseNova 滚动窗口
-            <span style="font-weight:400">— token 数不是积分，仅作官方上限参考</span>
-          </h3>
-          <div class="kpi" id="usageWindowKpi" style="margin-bottom:14px"></div>
-          <div id="usageWindowBars"></div>
-          <div id="usageWindowModels"></div>
-        </section>
-        <section class="panel">
-          <h3 style="font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:500">最近调用</h3>
-          <div id="usageRecent"></div>
-        </section>
-      </div>
-
-      <!-- 流转大屏：WORKS 天工开物（第三方组件以 Shadow DOM 挂载） -->
-      <div class="view" id="view-flow" hidden>
-        <h2 class="sr-only">流转大屏</h2>
-        <div id="worksFlowHost"></div>
-      </div>
-      <!-- 模型 -->
-      <div class="view" id="view-models" hidden>
-        <div class="view-head">
-          <h2>模型</h2>
-          <p>
-            上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗；有促销时显示实付倍率、划掉原价并标活动名。
-          </p>
-          <p style="font-size:12.5px;margin-top:6px">
-            标 <span class="tag warn" style="font-size:10px">同名</span> 表示这个模型在多个渠道都有——
-            它们是<b>同一个模型的不同入口</b>，但 <b>ID 不同</b>，所以调用时不会互相串。
-            想让它们分摊流量，就建一个组合路由把两个 ID 都放进去。
-          </p>
-        </div>
-        <section class="panel">
-          <div class="row" style="margin-bottom:12px">
-            <button id="btnModels">重新拉取</button>
-            <span class="muted" id="modelsHint"></span>
-          </div>
-          <div id="models"><div class="empty">尚未加载</div></div>
-        </section>
-      </div>
-
-      <!-- 接入方式 -->
-      <div class="view" id="view-access" hidden>
-        <div class="view-head">
-          <h2>接入方式</h2>
-          <p>本服务提供 OpenAI 兼容接口，把 Base URL 指向它、Key 用租户 key 即可。</p>
-        </div>
-
+        <p class="panel-desc">本服务提供 OpenAI 兼容接口，把 Base URL 指向它、Key 用租户 key 即可。</p>
         <section class="panel">
           <table>
-            <tr><th style="width:110px">Base URL</th><td class="mono" id="baseUrl"></td></tr>
+            <tr><th>Base URL</th><td class="mono" id="baseUrl"></td></tr>
             <tr><th>API Key</th><td class="muted">在「租户」页创建后仅显示一次</td></tr>
-            <tr><th>示例</th><td><pre class="mono" id="curlExample" style="margin:0;white-space:pre-wrap;line-height:1.7"></pre></td></tr>
+            <tr><th>示例</th><td><pre class="mono code-block" id="curlExample"></pre></td></tr>
           </table>
         </section>
 
         <section class="panel">
-          <div class="view-head" style="margin-bottom:14px">
-            <h2 style="font-size:14px">两种调用方式</h2>
-            <p style="font-size:12.5px">
+          <div class="panel-head">
+            <h3>两种调用方式</h3>
+            <p class="panel-desc">
               <code>model</code> 字段填什么，决定了请求走哪条路。两种方式的差别不只是名字。
             </p>
           </div>
 
-          <table style="margin-bottom:18px">
-            <tr style="color:var(--text-dim)">
-              <th style="text-align:left;padding:6px 10px 6px 0;font-weight:500;width:130px"></th>
-              <th style="text-align:left;padding:6px 10px;font-weight:500">① 直接指定模型</th>
-              <th style="text-align:left;padding:6px 10px;font-weight:500">② 组合路由</th>
+          <table>
+            <tr>
+              <th></th>
+              <th>① 直接指定模型</th>
+              <th>② 组合路由</th>
             </tr>
             <tr>
-              <td style="padding:6px 10px 6px 0"><b>model 填</b></td>
-              <td style="padding:6px 10px"><code>deepseek-v4.1-flash</code></td>
-              <td style="padding:6px 10px"><code>combo/deepseek_flash_4_1</code></td>
+              <td><b>model 填</b></td>
+              <td><code>deepseek-v4.1-flash</code></td>
+              <td><code>combo/deepseek_flash_4_1</code></td>
             </tr>
             <tr>
-              <td style="padding:6px 10px 6px 0"><b>走哪个渠道</b></td>
-              <td style="padding:6px 10px">固定一个（由模型 ID 决定）</td>
-              <td style="padding:6px 10px">按权重在多个渠道间随机</td>
+              <td><b>走哪个渠道</b></td>
+              <td>固定一个（由模型 ID 决定）</td>
+              <td>按权重在多个渠道间随机</td>
             </tr>
             <tr>
-              <td style="padding:6px 10px 6px 0"><b>实际模型</b></td>
-              <td style="padding:6px 10px"><b>永远不变</b></td>
-              <td style="padding:6px 10px"><b>可能变</b>（取决于成员怎么配）</td>
+              <td><b>实际模型</b></td>
+              <td><b>永远不变</b></td>
+              <td><b>可能变</b>（取决于成员怎么配）</td>
             </tr>
             <tr>
-              <td style="padding:6px 10px 6px 0"><b>能分摊流量</b></td>
-              <td style="padding:6px 10px">不能</td>
-              <td style="padding:6px 10px">能</td>
+              <td><b>能分摊流量</b></td>
+              <td>不能</td>
+              <td>能</td>
             </tr>
             <tr>
-              <td style="padding:6px 10px 6px 0"><b>适用</b></td>
-              <td style="padding:6px 10px">要可复现、要确定模型</td>
-              <td style="padding:6px 10px">要多渠道扛量、能接受模型浮动</td>
+              <td><b>适用</b></td>
+              <td>要可复现、要确定模型</td>
+              <td>要多渠道扛量、能接受模型浮动</td>
             </tr>
           </table>
 
-          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">① 直接指定模型</h4>
-          <p style="font-size:12.5px;margin:0 0 8px">
+          <h4>① 直接指定模型</h4>
+          <p>
             把模型列表里的 ID 原样填进 <code>model</code>。请求只会走这个 ID 所属的渠道，
             <b>不会跨渠道</b>——即使两个渠道有看起来同名的模型
             （<code>glm-5.3-flash</code> 与 <code>sn-glm-5-3-flash</code> 都叫 GLM-5.3-Flash，但是不同的 ID）。
           </p>
-          <pre class="guide-code" style="margin:0 0 10px">curl <span id="exBase1">…</span>/v1/chat/completions \
+          <pre class="guide-code">curl <span id="exBase1">…</span>/v1/chat/completions \
   -H "Authorization: Bearer &lt;access-key&gt;" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-v4.1-flash",
     "messages": [{"role": "user", "content": "你好"}]
   }'</pre>
-          <p style="font-size:12.5px;margin:0 0 6px">
+          <p>
             响应里的 <code>model</code> 字段会回显你请求的那个 ID：
           </p>
-          <pre class="guide-code" style="margin:0 0 16px">{"model": "deepseek-v4.1-flash", "choices": [...]}</pre>
-          <p style="font-size:12.5px;margin:0 0 16px;color:var(--muted)">
+          <pre class="guide-code">{"model": "deepseek-v4.1-flash", "choices": [...]}</pre>
+          <p>
             某个模型全部账号都限流时，返回 <code>429</code> 加解禁时间，
             <b>不会偷偷换成另一个模型</b>。
           </p>
 
-          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">② 组合路由</h4>
-          <p style="font-size:12.5px;margin:0 0 8px">
+          <h4>② 组合路由</h4>
+          <p>
             <code>model</code> 填 <code>combo/&lt;组合名&gt;</code>。网关把这次请求在组合的成员之间
             按权重抽签，抽中的成员再按账号规则选一个号。
           </p>
-          <div class="guide-note" style="margin:8px 0">
+          <div class="guide-note">
             <b>注意前缀</b>：必须带 <code>combo/</code>。只写组合名（如
             <code>deepseek_flash_4_1</code>）会返回 <code>404 model_not_found</code>——
             那个名字不是上游模型 ID。模型列表里组合以 <code>combo/xxx</code> 形式出现，直接复制。
           </div>
-          <pre class="guide-code" style="margin:0 0 10px">curl <span id="exBase2">…</span>/v1/chat/completions \
+          <pre class="guide-code">curl <span id="exBase2">…</span>/v1/chat/completions \
   -H "Authorization: Bearer &lt;access-key&gt;" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "<span id="exComboName">combo/&lt;组合名&gt;</span>",
     "messages": [{"role": "user", "content": "你好"}]
   }'</pre>
-          <p style="font-size:12.5px;margin:0 0 6px">
+          <p>
             响应里的 <code>model</code> 是<b>实际使用</b>的成员模型，不是你请求的组合名：
           </p>
-          <pre class="guide-code" style="margin:0 0 10px">这次走商汤 → {"model": "sn-deepseek-v4-1-flash-1017", "choices": [...]}
+          <pre class="guide-code">这次走商汤 → {"model": "sn-deepseek-v4-1-flash-1017", "choices": [...]}
 这次走 CodeBuddy → {"model": "deepseek-v4.1-flash",      "choices": [...]}</pre>
-          <p style="font-size:12.5px;margin:0 0 10px">
+          <p>
             想知道每次到底走了哪个渠道，看 <code>model</code> 字段；管理台「用量」页也会按真实渠道记录。
           </p>
 
-          <div class="guide-note" style="border-left-color:var(--warn);background:#241c10;margin:12px 0">
+          <div class="guide-note">
             <b>组合会把模型换掉吗？</b> 取决于你怎么配成员。
-            <ul style="margin:6px 0 0;padding-left:18px">
+            <ul>
               <li>
                 <b>同一模型的多个渠道</b>（如 <code>glm-5.3-flash</code> +
                 <code>sn-glm-5-3-flash</code>）→ 换的只是渠道，模型是同款，输出风格基本一致。
@@ -1219,8 +281,8 @@
             </ul>
           </div>
 
-          <h4 style="font-size:13px;margin:18px 0 8px;color:var(--text)">该选哪个</h4>
-          <ul style="font-size:12.5px;margin:0 0 16px;padding-left:18px;line-height:1.8">
+          <h4>该选哪个</h4>
+          <ul>
             <li>
               <b>只想正常用某个模型</b> → 直接指定。最简单，行为最可预测。
             </li>
@@ -1233,70 +295,244 @@
             </li>
           </ul>
 
-          <h4 style="font-size:13px;margin:0 0 8px;color:var(--text)">在客户端里怎么配</h4>
-          <p style="font-size:12.5px;margin:0 0 8px">
+          <h4>在客户端里怎么配</h4>
+          <p>
             任何支持「自定义 OpenAI 兼容端点」的客户端都可以：
           </p>
-          <table style="font-size:12.5px">
-            <tr><th style="text-align:left;padding:4px 10px 4px 0;width:130px">Base URL</th><td class="mono" id="exBase3">—</td></tr>
-            <tr><th style="text-align:left;padding:4px 10px 4px 0">API Key</th><td>租户 key（在「租户」页创建）</td></tr>
-            <tr><th style="text-align:left;padding:4px 10px 4px 0">模型名</th><td>直接填 ID，或 <code>combo/名称</code></td></tr>
+          <table>
+            <tr><th>Base URL</th><td class="mono" id="exBase3">—</td></tr>
+            <tr><th>API Key</th><td>租户 key（在「租户」页创建）</td></tr>
+            <tr><th>模型名</th><td>直接填 ID，或 <code>combo/名称</code></td></tr>
           </table>
-          <p style="font-size:12.5px;margin:10px 0 0;color:var(--muted)">
+          <p>
             注意有些客户端会在 Base URL 后面自动加 <code>/chat/completions</code>，
             有些会加 <code>/v1/chat/completions</code>。按客户端的规则填，末尾别多写。
           </p>
         </section>
-
+        </div>
       </div>
 
-      <!-- 通道参数 -->
-      <div class="view" id="view-settings" hidden>
+      <!-- 组合路由 -->
+      <div class="view" id="view-combos" hidden>
         <div class="view-head">
-          <h2>通道参数</h2>
-          <p>
-            每个渠道的账号按「槽位 + 步长」轮换：当前槽位里的号累计消耗满
-            <b>重评步长</b>，才把该渠道全部可用号按五判据（额度耗尽 → 积分包最快到期 → 余额档 → 在途数 → 最久未用）重评。改完即时生效，下一次选号就用新值。
-          </p>
-          <p style="font-size:12.5px;margin-top:6px">
-            来源是 <span class="tag warn">环境变量</span> 的项，改这里的值不会生效——
-            环境变量优先级最高，要去掉环境变量再回这里改。
-          </p>
+          <div>
+            <h2>组合路由</h2>
+            <p>
+              把一个模型在多个渠道间分流，用 <code>combo/名称</code> 调用。
+              <strong>建议成员指向同一个模型</strong>——不同模型质量与上下文窗口不同，同一会话混用会让行为不可复现。
+            </p>
+          </div>
+        </div>
+
+        <details class="guide">
+            <summary>分发规则（点开看完整说明）</summary>
+            <div class="guide-body">
+
+              <div class="guide-note accent">
+                <b>一句话</b>：权重决定每个<b>渠道</b>分到多少请求；渠道内部再按账号规则平分；一个渠道的账号全试完，才换下一个渠道。
+              </div>
+
+              <h4>第一层 · 渠道之间（权重）</h4>
+              <p>
+                每个请求进来，先按 <b>权重</b> 抽签决定这次走哪个渠道。权重 1:1 就是各一半；
+                <code>3:1</code> 就是前者拿 3/4。抽签独立，不做轮询——请求量大了自然接近这个比例。
+              </p>
+              <p>
+                勾了 <span class="tag warn">兜底</span> 的成员<b>不参与抽签</b>，只有前面所有成员都失败才会轮到它。
+              </p>
+
+              <h4>第二层 · 渠道内部（账号）</h4>
+              <p>
+                确定渠道后，在该渠道的账号里按下面的顺序挑，<b>先筛后排</b>：
+              </p>
+              <ol class="guide-steps">
+                <li><b>先排除</b>：停用的、需重新登录的、被熔断的渠道、该模型正在限流的、本次已试过的。</li>
+                <li><b>再优先</b>：凭据快过期的排后面（避免用到一半过期）。</li>
+                <li><b>槽位先短路</b>：该渠道的槽位账号没攒满重评步长（buddy 100 分、商汤 300 分）就直接用它，不排序。</li>
+                <li><b>攒满后才重新评估</b>，五个判据依次比较（候选是该渠道全部可用号，不按额度剔除）：
+                  <ul>
+                    <li><b>额度耗尽</b>：撞过 402、还在恢复窗口内的排最后。</li>
+                    <li><b>积分包到期</b>：最快作废的排最前（商汤看台账批次，buddy 看余额包），取不到排最后。</li>
+                    <li><b>余额</b>：有 15 天内到期积分的排前，其次是长期积分，读不到余额的排最后。</li>
+                    <li><b>在途数</b>：当前正在处理请求少的优先，避免并发全压一个号。</li>
+                    <li><b>最久未用</b>：上次使用时间最早的优先，实现轮转。</li>
+                  </ul>
+                </li>
+              </ol>
+              <p>
+                五个判据是<b>字典序</b>——只有前一档相同才比下一档。所以积分包到期早的号会优先于轮转，
+                重新评估选出来的也可能是原号（它的计数归零，继续用）。
+              </p>
+
+              <h4>第三层 · 失败后怎么退</h4>
+              <p>
+                <b>先在本渠道内换号</b>：这个号失败就试同渠道的下一个号，直到试完或用满重试次数（默认 3 次）。
+                这样模型保持不变。两渠道都按「槽位 + 重评步长」轮换，没有定时交班。
+                遇到商汤 200108/200109 风控受限时冷却该账号（首次 3/12 小时，连续命中翻倍、封顶 24 小时，
+                另加 0–30 分钟恢复错峰），<b>并立即暂停整条商汤渠道 30 分钟、本次不换号</b>，返回 429；
+                遇到商汤 200114（403「当前请求无权访问模型服务」）视为<b>账号级永久限制</b>：停用该号 +
+                整条商汤渠道永久熔断（需管理台手动启用并解除熔断），返回 429 account_restricted；
+                buddy 11140 同样只冷却账号、本次不换号。
+                上游排队（10605）则等待重试，不算失败。
+              </p>
+              <p>
+                本渠道的号都不可用或都失败，<b>才切到下一个渠道</b>。此时<b>模型会变</b>——成员指向不同模型时尤其要注意。
+              </p>
+              <p>
+                遇到不可重试的错误（如上游模板拦截）立即放弃整个渠道，不换号也不重试。
+              </p>
+
+              <h4>为什么每个账号的量不一样</h4>
+              <p>
+                权重分的是<b>渠道</b>的量，不是每个账号的量。所以账号少的渠道，每个号分到更多。
+              </p>
+              <div class="guide-code">权重 1:1，buddy 有 3 个号、raccoon 有 2 个号
+  buddy   拿到 50% 请求 ÷ 3 个号 = 每号约 16.7%
+  raccoon 拿到 50% 请求 ÷ 2 个号 = 每号约 25.0%</div>
+              <p>
+                想让所有账号完全平均，就让权重反比于账号数——上例设成 3:2 即可。
+              </p>
+
+            </div>
+          </details>
+
+        <section class="panel">
+          <div class="row toolbar">
+            <button class="primary" id="btnNewCombo">+ 新建组合</button>
+            <span class="muted" id="combosHint"></span>
+          </div>
+          <div id="combos"><div class="empty">加载中…</div></div>
+        </section>
+      </div>
+
+      <!-- 用量日志 -->
+      <div class="view" id="view-usage" hidden>
+        <div class="view-head">
+          <div>
+            <h2>用量日志</h2>
+            <p>按时间与维度聚合调用记录。延迟分位只统计成功请求。</p>
+          </div>
         </div>
         <section class="panel">
-          <div id="channelSettings"><div class="empty">加载中…</div></div>
+          <div class="row toolbar">
+            <label class="sched-time">
+              范围
+              <select id="usageRange" aria-label="时间范围">
+                <option value="1">今天</option>
+                <option value="7" selected>近 7 天</option>
+                <option value="30">近 30 天</option>
+                <option value="0">全部</option>
+              </select>
+            </label>
+            <label class="sched-time">
+              分组
+              <select id="usageGroup" aria-label="分组维度">
+                <option value="day">按天</option>
+                <option value="model" selected>按模型</option>
+                <option value="provider">按渠道</option>
+                <option value="tenant">按租户</option>
+                <option value="account">按账号</option>
+              </select>
+            </label>
+            <button id="btnUsage">查询</button>
+            <button id="btnExport">导出 CSV</button>
+          </div>
+          <div class="metric-strip" id="usageKpi"></div>
+          <div id="usageGroups"></div>
         </section>
-        <section class="panel" style="margin-top:12px">
-          <div class="view-head" style="margin-bottom:12px">
-            <h2 style="font-size:14px">会话粘性</h2>
-            <p style="font-size:12.5px">
+        <section class="panel" id="usageWindowPanel" hidden>
+          <div class="panel-head">
+            <h3>SenseNova 滚动窗口</h3>
+            <span class="muted">token 数不是积分，仅作官方上限参考</span>
+          </div>
+          <div class="metric-strip" id="usageWindowKpi"></div>
+          <div id="usageWindowBars"></div>
+          <div id="usageWindowModels"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h3>最近调用</h3></div>
+          <div id="usageRecent"></div>
+        </section>
+      </div>
+
+      <!-- 实时流转：内嵌深色画布（WORKS 天工开物，Shadow DOM 挂载） -->
+      <div class="view" id="view-flow" hidden>
+        <h2 class="sr-only">实时流转</h2>
+        <div id="worksFlowHost"></div>
+      </div>
+
+      <!-- 模型目录 -->
+      <div class="view" id="view-models" hidden>
+        <div class="view-head">
+          <div>
+            <h2>模型目录</h2>
+            <p>
+              上游可对话模型与计费倍率。<code>免费</code> 表示 0 积分消耗；有促销时显示实付倍率、划掉原价并标活动名。
+            </p>
+            <p>
+              标 <span class="tag warn sm">同名</span> 表示这个模型在多个渠道都有——
+              它们是<b>同一个模型的不同入口</b>，但 <b>ID 不同</b>，所以调用时不会互相串。
+              想让它们分摊流量，就建一个组合路由把两个 ID 都放进去。
+            </p>
+          </div>
+        </div>
+        <section class="panel">
+          <div class="row toolbar">
+            <button id="btnModels">重新拉取</button>
+            <span class="muted" id="modelsHint"></span>
+          </div>
+          <div id="models"><div class="empty">尚未加载</div></div>
+        </section>
+      </div>
+
+      <!-- 系统设置 -->
+      <div class="view" id="view-settings" hidden>
+        <div class="view-head">
+          <div>
+            <h2>系统设置</h2>
+            <p>通道参数、会话粘性参数与通知告警。</p>
+          </div>
+        </div>
+        <div class="tabs" role="tablist" aria-label="系统设置">
+          <button class="tab-btn" role="tab" id="tab-settings-params" data-tab="settings-params" aria-selected="true" aria-controls="tabpanel-settings-params">通道与会话参数</button>
+          <button class="tab-btn" role="tab" id="tab-settings-notify" data-tab="settings-notify" aria-selected="false" aria-controls="tabpanel-settings-notify">通知告警</button>
+        </div>
+        <div class="tab-panel" role="tabpanel" id="tabpanel-settings-params" aria-labelledby="tab-settings-params">
+          <section class="panel">
+            <p class="panel-desc">
+              每个渠道的账号按「槽位 + 步长」轮换：当前槽位里的号累计消耗满
+              <b>重评步长</b>，才把该渠道全部可用号按五判据（额度耗尽 → 积分包最快到期 → 余额档 → 在途数 → 最久未用）重评。改完即时生效，下一次选号就用新值。
+            </p>
+            <p class="panel-desc">
+              来源是 <span class="tag warn">环境变量</span> 的项，改这里的值不会生效——
+              环境变量优先级最高，要去掉环境变量再回这里改。
+            </p>
+            <div id="channelSettings"><div class="empty">加载中…</div></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h3>会话粘性</h3></div>
+            <p class="panel-desc">
               同一会话多轮锁定同一账号与成员；活跃窗口内其它会话会优先避开已被占用的账号。
               修改即时生效，下一次选号使用新值。
             </p>
-          </div>
-          <div id="sessionSettings"><div class="empty">加载中…</div></div>
-        </section>
-      </div>
-
-      <!-- 通知 -->
-      <div class="view" id="view-notify" hidden>
+            <div id="sessionSettings"><div class="empty">加载中…</div></div>
+          </section>
+        </div>
+        <div class="tab-panel" role="tabpanel" id="tabpanel-settings-notify" aria-labelledby="tab-settings-notify" hidden>
         <section class="panel">
-          <div class="view-head" style="margin-bottom:12px">
-            <h2 style="font-size:14px">通知</h2>
-            <p style="font-size:12.5px">
+          <div class="panel-head"><h3>企业微信告警</h3></div>
+          <p class="panel-desc">
               渠道熔断、渠道自动暂停与商汤待领取会推到企业微信。不配置也不影响其它功能。
             </p>
-          </div>
 
-          <div class="row" style="margin-bottom:12px">
+          <div class="row">
             <input type="text" id="wecomUrl" aria-label="企业微信 Webhook 地址" placeholder="粘贴企微消息推送 Webhook 地址…"
-              autocomplete="off" spellcheck="false"
-              style="flex:1;min-width:280px">
+              autocomplete="off" spellcheck="false">
             <button id="btnSaveWecom" class="primary">保存</button>
             <button id="btnTestWecom">发送测试</button>
             <button id="btnClearWecom">清除</button>
           </div>
-          <div id="wecomStatus" class="muted" style="font-size:12.5px;margin-bottom:14px"></div>
+          <div id="wecomStatus" class="muted"></div>
 
           <details class="guide">
             <summary>怎么拿到 Webhook 地址（4 步）</summary>
@@ -1333,7 +569,7 @@
 
               <div class="guide-note">
                 <b>收不到消息时依次检查</b>
-                <ul style="margin:6px 0 0;padding-left:18px">
+                <ul>
                   <li>这条消息推送是否还在群里（被删除就失效）</li>
                   <li>地址是否完整（少一个字符都不行，注意别漏掉 <code>?key=</code>）</li>
                   <li>服务器能否访问 <code>qyapi.weixin.qq.com</code>（在容器里 <code>curl</code> 一下）</li>
@@ -1343,7 +579,7 @@
 
               <div class="guide-note">
                 <b>会推送什么</b>
-                <ul style="margin:6px 0 0;padding-left:18px">
+                <ul>
                   <li><b>渠道熔断</b>：某个渠道触发高危错误、被整体停用时</li>
                   <li><b>渠道自动暂停</b>：商汤账号风控受限立即暂停整条渠道 30 分钟，或某渠道全部账号 10 分钟内陆续受限自动暂停 1 小时</li>
                   <li><b>商汤待领取</b>：定时任务发现当天积分还没领时（每天最多一条）</li>
@@ -1352,14 +588,290 @@
             </div>
           </details>
         </section>
+        </div>
       </div>
 
     </div>
   </main>
 </div>
 
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<!-- ── 抽屉：添加账号 ─────────────────────────────────── -->
+<div class="drawer-backdrop" id="drawerLogin" hidden>
+  <aside class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="drawerLoginTitle">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawerLoginTitle">添加账号</h3>
+        <p>选一个渠道，按提示完成登录。本服务接触不到你的密码，只接收最终的凭据。</p>
+      </div>
+      <button class="drawer-close" data-drawer-close aria-label="关闭添加账号抽屉">✕</button>
+    </div>
+    <div class="drawer-body">
+        <div class="view-head">
+          <h2>添加账号</h2>
+          <p>选一个渠道，按提示完成登录。本服务接触不到你的密码，只接收最终的凭据。</p>
+        </div>
 
+        <!-- 步骤一：选渠道 -->
+        <section class="panel">
+          <div class="step-label"><span class="step-num">1</span>选择渠道</div>
+          <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="登录渠道"></div>
+        </section>
+
+        <!-- 步骤二：登录 -->
+        <section class="panel" id="loginStep" hidden>
+          <div class="step-label"><span class="step-num">2</span><span id="loginStepTitle">登录</span></div>
+
+          <div id="loginIdle">
+            <p class="muted" id="loginExplanation"></p>
+            <button class="primary" id="btnStartLogin">开始登录</button>
+            <div id="loginApiKeyBox" hidden>
+              <label class="muted" for="apiKeyGroup">账号名（可选；同一个上游账号的多把 key 填同一个名字，它们共享 RPS/额度冷却）：</label>
+              <input type="text" id="apiKeyGroup" placeholder="例如：acct-A">
+              <label class="muted" for="apiKeyInput">API Key（每行一把，sk- 开头）：</label>
+              <textarea class="input-mono" id="apiKeyInput" rows="4"
+                        placeholder="sk-xxxxxxxxxxxxxxxx&#10;sk-yyyyyyyyyyyyyyyy"></textarea>
+              <div class="row">
+                <button class="primary" id="btnSubmitApiKeys">导入 Key</button>
+                <span id="apiKeyStatus" class="tag info" role="status" aria-live="polite"></span>
+              </div>
+            </div>
+          </div>
+
+          <div id="loginPending" hidden>
+            <div class="login-progress">
+              <div id="loginQr" class="login-qr"></div>
+              <div class="login-status-col">
+                <span id="loginStatus" class="tag info" role="status" aria-live="polite">等待中…</span>
+                <p class="muted" id="loginPendingHint"></p>
+                <a id="loginLink" href="#" target="_blank" rel="noopener"
+                   class="subtle-link">或在新窗口打开 →</a>
+                <div id="loginPasteBox" hidden>
+                  <label class="muted" for="loginPasteInput">授权后会跳到一个打不开的本地地址，把地址栏整段复制粘贴到这里：</label>
+                  <textarea id="loginPasteInput" rows="2"
+                            placeholder="https://codearts.huaweicloud.com/… 或 http://127.0.0.1:17389/oauth/callback?code=…"></textarea>
+                  <button class="primary" id="btnSubmitPaste">提交授权结果</button>
+                </div>
+              </div>
+            </div>
+            <button id="btnCancelLogin">取消</button>
+          </div>
+
+          <div id="loginDone" hidden>
+            <div class="tag ok login-done-tag">登录成功，账号已添加</div>
+            <div class="row">
+              <button class="primary" id="btnLoginAgain">再添加一个</button>
+              <button id="btnGoAccounts">查看账号列表</button>
+            </div>
+          </div>
+        </section>
+    </div>
+  </aside>
+</div>
+
+<!-- ── 抽屉：选号与风控规则 ───────────────────────────── -->
+<div class="drawer-backdrop" id="drawerRules" hidden>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerRulesTitle">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawerRulesTitle">选号与风控规则</h3>
+        <p>请求是怎么分到这些账号的（默认规则）</p>
+      </div>
+      <button class="drawer-close" data-drawer-close aria-label="关闭规则说明抽屉">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="guide-body">
+
+              <div class="guide-note accent">
+                <b>一句话</b>：每个请求先确定渠道（由模型决定），再在该渠道的账号里
+                排除停用 / 重登冷却 / 模型限流 / 风控受限冷却 / 额度耗尽 / 熔断渠道，然后先看这个渠道的<b>槽位账号</b>
+                能不能直接用——它没攒满重评步长（buddy 100 分、商汤 300 分）就继续用它；攒满了才重新评估，把该渠道
+                <b>全部</b>可用号放在一起比：<b>402 软排后 → 积分包最快到期 → 余额档 → 在途数 → 最久未用</b>，取第一个。
+                重新评估选出来的很可能还是原号（计数归零继续用）。失败就换下一个号。
+              </div>
+
+              <h4>第一步 · 确定渠道</h4>
+              <p>
+                <b>模型 ID 决定渠道</b>，而且基本是一对一。CodeBuddy 与商汤的模型名<b>不重合</b>：
+              </p>
+              <div class="guide-code">CodeBuddy:  deepseek-v4.1-flash   glm-5.3   kimi-k3.1-pro  …
+商汤:      sn-deepseek-v4-1-flash-1017   sn-glm-5-3   sn-kimi-k3-1-pro  …</div>
+              <p>
+                名字看着像，但是<b>不同的模型</b>，各在各的渠道。所以现在
+                <code>deepseek-v4.1-flash</code> 只会发给 CodeBuddy 账号，
+                <code>sn-deepseek-v4-1-flash-1017</code> 只会发给商汤账号——
+                <b>绝不会把商汤的模型发给 CodeBuddy 的账号</b>（模型 ID 跨渠道不通用，
+                发过去上游只会报 <code>service info not found</code>）。
+              </p>
+              <div class="guide-note">
+                注意区分：模型页标的「同名」只是<b>显示名相同、ID 不同</b>（如 <code>glm-5.3-flash</code> 与
+                <code>sn-glm-5-3-flash</code>），不会跨渠道轮换。跨渠道轮换只认同一个 ID；
+                代码里确实支持「同一个 ID 在多个渠道时按渠道轮换」，但<b>目前一个同名 ID 都没有</b>。
+              </div>
+              <p>
+                想让一个请求在多个渠道之间分流，<b>唯一的办法是建组合路由</b>——
+                那是显式声明「这几个成员可以互换」。直接指定模型 ID 时不会跨渠道。
+              </p>
+
+              <h4>第二步 · 筛选候选账号</h4>
+              <p>以下账号<b>直接排除</b>，不参与本次选号：</p>
+              <ul>
+                <li>已停用的（<span class="tag off">停用</span>）</li>
+                <li>需重新登录的、处于重新登录冷却期（30 分钟）的</li>
+                <li>所属渠道被熔断的（人工熔断需手动恢复；商汤账号首个风控受限即自动暂停 30 分钟，到期自动恢复；商汤 200114 账号级永久限制则<b>停用该号 + 整条渠道永久熔断</b>，需管理台手动启用并解除熔断；其余渠道 <b>疑似渠道级错误</b>——403、上游 5xx、网络层失败、buddy 11140——同一请求里第 2 个账号同样命中即自动暂停渠道：10 分钟起步、连续触发翻倍、封顶 6 小时，到期自动恢复，并推送企业微信告警）</li>
+                <li>该模型对它有未解禁限流标记的（限流是<b>账号 × 模型</b>二维，不是账号级）</li>
+                <li>处于<b>风控受限冷却</b>的（商汤 200108/200109：首次 200109 为 3 小时、200108 为 12 小时，连续命中翻倍、封顶 24 小时，另加 0–30 分钟恢复错峰；商汤 200114：账号级永久限制，直接停用该号 + 整条渠道永久熔断，不再按时间恢复；buddy 11140「request illegal」：先按 <code>buddyRestrictedPauseMs</code> 默认 2 小时冷却该号，同一请求再试 1 个号，第 2 个号同样受限则自动暂停整条渠道。到期前半开只放 1 个探测请求）</li>
+                <li><b>积分耗尽</b>的（上游 402：账号级 <code>quotaExhaustedUntil</code> 内不参选，buddy 到次日 0 点、商汤到下一次台账采集后恢复）</li>
+                <li>同时在途达到并发上限的（buddy 5、商汤 3）——会排队等槽位，最多等 30 秒，超时返回 429 + <code>Retry-After</code></li>
+                <li>两次请求间隔不足的（buddy 默认 500ms）——排队等到可以发，不直接失败</li>
+                <li>本次请求已经试过的</li>
+              </ul>
+              <p>
+                不在候选里的商汤账号若只是并发已满，会进入排队而不是直接失败；所有候选都不可用时才返回错误。
+              </p>
+              <p>
+                剩下里再分两组：凭据在 <code>10 分钟</code> 内会过期的排到后面。
+                有好号时不用快过期的，全快过期时才用。
+              </p>
+
+              <h4>第三步 · 重新评估时的排序</h4>
+              <p>
+                <b>字典序</b>比较：只有前一档相同才比下一档。不是加权求和。
+              </p>
+              <table>
+                <tr>
+                  <th>优先级</th>
+                  <th>判据</th>
+                  <th>为什么</th>
+                </tr>
+                <tr>
+                  <td>1</td>
+                  <td><b>额度耗尽排后</b><br>
+                    <span class="muted">撞过 402、还在恢复窗口内的排到最后</span>
+                  </td>
+                  <td>刚报过积分不足的号再用一次大概率还是 402</td>
+                </tr>
+                <tr>
+                  <td>2</td>
+                  <td><b>积分包最快到期</b><br>
+                    <span class="muted">商汤看台账批次，buddy 看余额包（<code>min(deductionEndTime, cycleEndTime)</code>——周期包按周期结束算），取不到排最后</span>
+                  </td>
+                  <td>积分是包到期的，不用就作废——先烧最快作废的那个号</td>
+                </tr>
+                <tr>
+                  <td>3</td>
+                  <td><b>余额档次</b><br>
+                    <span class="muted">有 15 天内到期的 → 长期积分 → 读不到余额</span>
+                  </td>
+                  <td>到期时刻相同或取不到时的次级判据</td>
+                </tr>
+                <tr>
+                  <td>4</td>
+                  <td><b>当前在途数</b><br>
+                    <span class="muted">正在处理请求少的优先</span>
+                  </td>
+                  <td>并发请求不压到同一个账号上</td>
+                </tr>
+                <tr>
+                  <td>5</td>
+                  <td><b>最久未用</b><br>
+                    <span class="muted">上次使用时间最早的优先</span>
+                  </td>
+                  <td>实现账号轮转，把负载摊开</td>
+                </tr>
+              </table>
+              <p>
+                余额读不到时按「未知」处理排最后——不因为查不到就把它当没余额，也不假装它有钱。
+                余额缓存在 <b>60 秒</b>有效，所以刚消耗完的账号可能还显示旧档次。
+              </p>
+
+              <h4>第四步 · 失败后怎么办</h4>
+              <table>
+                <tr>
+                  <th>上游报什么</th>
+                  <th>网关怎么做</th>
+                </tr>
+                <tr>
+                  <td>限流<br>
+                    <span class="muted">429 / 6004</span>
+                  </td>
+                  <td>给这个<b>账号 × 模型</b>打限流标记（商汤 429 <code>user_model_rate_limited</code> 冷却默认 25 分钟），<b>换下一个号</b>立即重试</td>
+                </tr>
+                <tr>
+                  <td>上游排队<br>
+                    <span class="muted">业务码 10605 / isQueued</span>
+                  </td>
+                  <td>不算失败：释放账号，等待后重试（最多 3 次，单次等待上限 10 秒，受排队超时约束）</td>
+                </tr>
+                <tr>
+                  <td>鉴权失败</td>
+                  <td>标记需重新登录，<b>换下一个号</b></td>
+                </tr>
+                <tr>
+                  <td>服务端错误</td>
+                  <td>记一次失败，<b>换下一个号</b></td>
+                </tr>
+                <tr>
+                  <td>模板拦截等</td>
+                  <td><b>不换号</b>，直接把错误返回——换号也是同样结果</td>
+                </tr>
+                <tr>
+                  <td>风控受限<br>
+                    <span class="muted">200108 / 200109</span>
+                  </td>
+                  <td>商汤（200108/200109）：账号级冷却，<b>首个即暂停整条渠道 30 分钟</b>并推企业微信告警，<b>本次不换号</b>，返回 429 + <code>Retry-After</code>。buddy（11140 <code>request illegal</code>）：账号级冷却 <code>buddyRestrictedPauseMs</code>（默认 2 小时），<b>再试 1 个号</b>，第 2 个号同样受限 → <b>自动暂停整条渠道</b>（10 分钟起步翻倍、封顶 6 小时，推企业微信告警）。403 / 上游 5xx / 网络层失败同规则：第 1 个号换号，第 2 个号同类 → 自动暂停渠道。14003 容量紧张：<b>不锁号、不换号</b>，同一账号原地等 1.5s、3s 重试，用尽返回 429 <code>upstream_capacity</code> + <code>Retry-After: 10</code></td>
+                </tr>
+                <tr>
+                  <td>账号级永久限制<br>
+                    <span class="muted">200114（403）</span>
+                  </td>
+                  <td>该号 <code>enabled=false</code> 停用，<b>整条渠道永久熔断</b>（<code>until=0</code>），推企业微信告警，<b>本次不换号</b>；返回 429 <code>account_restricted</code>（无 <code>reset_at</code>）。恢复：管理台手动「启用」该号并「解除熔断」，两步都要做</td>
+                </tr>
+                <tr>
+                  <td>高危错误<br>
+                    <span class="muted">如渠道级风控</span>
+                  </td>
+                  <td>整个<b>渠道</b>熔断，所有账号停用，<b>需手动恢复</b></td>
+                </tr>
+              </table>
+              <p>
+                最多重试 <code>3</code> 次（排队等待重试单独计数，最多 3 次，不占这 3 次）。
+                全部账号都失败时返回错误，不会偷偷换一个模型。
+              </p>
+
+              <h4>几个容易误解的点</h4>
+              <ul>
+                <li>
+                  <b>不会跨渠道换模型。</b>调用方指定 <code>glm-5.3</code>，上游收到的就是
+                  <code>glm-5.3</code>。某个模型全池限流时返回 <code>429</code> + 解禁时间，
+                  而不是换一个能跑的。唯一例外是你显式选了组合路由。
+                </li>
+                <li>
+                  <b>先看积分包什么时候到期，再谈轮转。</b>槽位账号没攒满重评步长就一直用它；攒满后重评按
+                  「积分包最快到期」选，所以最快要作废的那个号会被连续选中，直到它攒满下一个步长。这是有意的。
+                </li>
+                <li>
+                  <b>限流是账号 × 模型。</b>某账号对 <code>glm-5.3</code> 限流，不影响它对
+                  <code>deepseek-v4-flash</code> 的使用。
+                </li>
+                <li>
+                  <b>「今日消耗」不等于是这个号烧的。</b>它统计的是这个账号今天的消耗，
+                  与选号顺序无关，只看历史。
+                </li>
+                <li>
+                  <b>商汤不计 credit，消耗看账单。</b>商汤的 SSE usage 不带 credit，
+                  管理台今日消耗来自上游账单（默认 60 秒缓存；首屏超 4 秒先显示列表并后台补查）。
+                </li>
+                <li>
+                  <b>商汤推理强度。</b>推理档位通过 <code>reasoning_effort</code> 按模型目录的档位表映射为
+                  <code>raccoon_thinking_level</code>（level_1–level_5，off/none 在模型允许时删除字段），上游是否稳定生效取决于上游。
+              </li>
+              </ul>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/admin/vendor/qrcode.js"></script>
 <script src="/admin/vendor/works-flow-wall.js"></script>
@@ -1378,6 +890,7 @@
 <script src="/admin/assets/combos.js"></script>
 <script src="/admin/assets/usage.js"></script>
 <script src="/admin/assets/flow.js"></script>
+<script src="/admin/assets/overview.js"></script>
 <script src="/admin/assets/boot.js"></script>
 </body>
 </html>

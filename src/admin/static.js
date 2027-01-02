@@ -18,18 +18,24 @@ export async function serveAdminPage(res) {
   res.end(html)
 }
 
-/** 管理台 vendor 脚本：只允许白名单文件名，按内容 ETag 缓存。 */
+/** 管理台 vendor 脚本：只允许白名单文件名（.js/.css），按内容 ETag 缓存。 */
 export async function serveVendorAsset(req, res, name) {
   return serveScript(req, res, path.join(HERE, '..', 'vendor'), name)
 }
 
-/** 管理台自有脚本（P1 拆出的 src/ui/*.js）：同样白名单 + ETag。 */
+/** 管理台自有脚本与样式（src/ui/*.js、src/ui/*.css）：同样白名单 + ETag。 */
 export async function serveAdminAsset(req, res, name) {
   return serveScript(req, res, path.join(HERE, '..', 'ui'), name)
 }
 
+const ASSET_NAME_RE = /^[a-z0-9][a-z0-9._-]*\.(js|css)$/i
+const CONTENT_TYPES = {
+  js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+}
+
 async function serveScript(req, res, dir, name) {
-  if (!/^[a-z0-9][a-z0-9._-]*\.js$/i.test(name)) {
+  if (!ASSET_NAME_RE.test(name)) {
     res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
     res.end('bad asset name')
     return
@@ -41,8 +47,9 @@ async function serveScript(req, res, dir, name) {
     // 031 就出过「新 HTML 的按钮点了回退到 flow」这种新旧混搭故障。
     // no-cache 不是不缓存：命中 ETag 仍是 304，开销只有一次条件请求。
    const etag = `"${createHash('sha1').update(asset).digest('hex').slice(0, 16)}"`
+   const ext = path.extname(name).slice(1).toLowerCase()
    const headers = {
-     'content-type': 'text/javascript; charset=utf-8',
+     'content-type': CONTENT_TYPES[ext],
       'cache-control': 'no-cache',
      etag,
    }

@@ -35,17 +35,17 @@ function renderCombos() {
       // 主成员显示渠道占比——权重是给人看的，得让它看得见
       if (m.enabled !== false && m.fallbackOnly !== true && totalWeight > 0) {
         const w = Number(m.weight) > 0 ? Number(m.weight) : 1
-        tags.push(`<span class="muted" style="font-size:11px">约 ${Math.round(w / totalWeight * 100)}%</span>`)
+        tags.push(`<span class="muted member-share">约 ${Math.round(w / totalWeight * 100)}%</span>`)
       }
-      return `<div style="line-height:1.7">${tags.join(' ')}</div>`
+      return `<div class="member-line">${tags.join(' ')}</div>`
     }).join('')
     return `<tr>
       <td>
         <b class="mono">combo/${escapeHtml(c.name)}</b>
-        ${c.description ? `<div class="muted" style="font-size:11.5px">${escapeHtml(c.description)}</div>` : ''}
+        ${c.description ? `<div class="muted cell-sub">${escapeHtml(c.description)}</div>` : ''}
       </td>
-      <td style="font-size:12px">${members}</td>
-      <td style="text-align:right;white-space:nowrap">
+      <td class="cell-sub">${members}</td>
+      <td class="cell-actions">
         <button data-cact="edit" data-cname="${escapeHtml(c.name)}">编辑</button>
         <button data-cact="delete" data-cname="${escapeHtml(c.name)}" class="danger">删除</button>
       </td>
@@ -53,8 +53,8 @@ function renderCombos() {
   }).join('')
 
   host.innerHTML = `<table>
-    <tr><th>组合</th><th>成员（渠道/模型）</th><th></th></tr>
-    ${rows}</table>`
+    <thead><tr><th>组合</th><th>成员（渠道/模型）</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table>`
 
   paintNavCounts()
 
@@ -125,16 +125,15 @@ function showComboForm(existing) {
   const memberRow = (member = {}) => {
     const initialChannel = member.provider || (state.providers?.[0]?.id ?? 'buddy')
     return `
-    <div class="row" data-member style="margin-bottom:8px;gap:6px;flex-wrap:nowrap">
-      <select data-m-provider style="flex:0 0 130px;font:inherit;padding:6px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
+    <div class="member-row" data-member>
+      <select data-m-provider aria-label="渠道">
         ${providerOptions}
       </select>
-      <select data-m-model style="flex:1;min-width:0;font:inherit;padding:6px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
+      <select data-m-model aria-label="模型">
         ${modelOptions(initialChannel, member.model)}
       </select>
-      <input data-m-weight type="number" min="1" max="100" value="${member.weight ?? 1}" title="权重"
-        style="flex:0 0 62px;font:inherit;padding:6px;border-radius:6px;background:#0c0e13;color:var(--text);border:1px solid var(--line)">
-      <label style="display:flex;gap:3px;align-items:center;font-size:11.5px;white-space:nowrap">
+      <input data-m-weight type="number" min="1" max="100" value="${member.weight ?? 1}" aria-label="权重" title="权重">
+      <label class="member-fallback">
         <input data-m-fallback type="checkbox" ${member.fallbackOnly ? 'checked' : ''}>兜底
       </label>
       <button data-m-del class="icon-only" aria-label="移除这个成员">×</button>
@@ -142,22 +141,20 @@ function showComboForm(existing) {
   }
 
   m.body.innerHTML = `
-    <label style="display:block;margin-bottom:12px">
-      <div style="font-size:13px;margin-bottom:4px">组合名</div>
+    <label class="form-field">
+      <span class="form-label">组合名</span>
       <input data-name value="${escapeHtml(existing?.name ?? '')}" ${isEdit ? 'disabled' : ''}
-        placeholder="如 deepseek-flash"
-        style="font:inherit;padding:8px 11px;border-radius:7px;width:100%;border:1px solid var(--line);background:#0c0e13;color:var(--text)">
+        placeholder="如 deepseek-flash">
     </label>
-    <label style="display:block;margin-bottom:12px">
-      <div style="font-size:13px;margin-bottom:4px">说明（可选）</div>
-      <input data-desc value="${escapeHtml(existing?.description ?? '')}"
-        style="font:inherit;padding:8px 11px;border-radius:7px;width:100%;border:1px solid var(--line);background:#0c0e13;color:var(--text)">
+    <label class="form-field">
+      <span class="form-label">说明（可选）</span>
+      <input data-desc value="${escapeHtml(existing?.description ?? '')}">
     </label>
-    <div style="font-size:13px;margin-bottom:6px">成员
-      <span class="muted" style="font-size:11.5px">（渠道 / 模型 / 权重 / 兜底）</span>
+    <div class="form-label">成员
+      <span class="muted member-hint">（渠道 / 模型 / 权重 / 兜底）</span>
     </div>
     <div data-members>${(existing?.members ?? [{}]).map(memberRow).join('')}</div>
-    <button data-add style="margin-top:4px">+ 加一个成员</button>`
+    <button data-add>+ 加一个成员</button>`
 
   // 恢复每行已选的 provider，并按该 provider 重建模型下拉
   if (isEdit) {

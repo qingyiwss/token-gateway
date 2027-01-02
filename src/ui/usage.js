@@ -44,12 +44,12 @@ function renderUsage(data) {
   const totalTokens = promptTokens + Number(s.completionTokens ?? 0)
   const hitRate = promptTokens > 0 ? ((Number(s.cacheHitTokens ?? 0) / promptTokens) * 100).toFixed(0) : null
   $('usageKpi').innerHTML = `
-    <div><b>${s.requests ?? 0}</b><span>请求数</span></div>
-    <div><b>${rate}${s.requests ? '%' : ''}</b><span>成功率</span></div>
-    <div><b>${fmtTokens(totalTokens)}</b><span>tokens</span></div>
-    <div><b>${hitRate === null ? '—' : hitRate + '%'}</b><span>缓存命中率</span></div>
-    <div><b>${Number(s.credit ?? 0).toFixed(2)}</b><span>credit</span></div>
-    <div><b>${lat.p95 === null || lat.p95 === undefined ? '—' : lat.p95 + 'ms'}</b><span>P95 延迟</span></div>`
+    <div class="metric"><span class="metric-label">请求数</span><b class="metric-value">${s.requests ?? 0}</b></div>
+    <div class="metric"><span class="metric-label">成功率</span><b class="metric-value">${rate}${s.requests ? '%' : ''}</b></div>
+    <div class="metric"><span class="metric-label">tokens</span><b class="metric-value">${fmtTokens(totalTokens)}</b></div>
+    <div class="metric"><span class="metric-label">缓存命中率</span><b class="metric-value">${hitRate === null ? '—' : hitRate + '%'}</b></div>
+    <div class="metric"><span class="metric-label">credit</span><b class="metric-value">${Number(s.credit ?? 0).toFixed(2)}</b></div>
+    <div class="metric"><span class="metric-label">P95 延迟</span><b class="metric-value">${lat.p95 === null || lat.p95 === undefined ? '—' : lat.p95 + 'ms'}</b></div>`
 
   const groups = data.groups || []
   if (groups.length === 0) {
@@ -71,12 +71,12 @@ function renderUsage(data) {
       <td>${g.failed > 0 ? `<span class="tag bad">${g.failed} (${failRate.toFixed(0)}%)</span>` : '0'}</td>
       <td class="muted">${fmtTokens(tokens)}</td>
       <td class="muted">${Number(g.credit).toFixed(2)}</td>
-      <td style="width:130px"><div style="background:var(--accent);height:6px;border-radius:3px;width:${barWidth}%"></div></td>
+      <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${barWidth}%"></div></div></td>
     </tr>`
   }).join('')
   $('usageGroups').innerHTML = `<table>
-    <tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>tokens</th><th>credit</th><th></th></tr>
-    ${rows}</table>`
+    <thead><tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>tokens</th><th>credit</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table>`
 }
 
 // ── SenseNova 滚动窗口 ──────────────────────────────────
@@ -121,11 +121,9 @@ async function loadUsageWindow() {
 
 function windowBar(label, used, cap) {
   const pct = Math.min(100, (used / cap) * 100)
-  return `<div style="margin:0 0 12px">
-    <div class="muted" style="font-size:12.5px;margin-bottom:4px">${escapeHtml(label)} · 已用 ${fmtTokens(used)} / ${fmtTokens(cap)}（${pct.toFixed(1)}%）</div>
-    <div style="background:rgba(127,127,127,.18);height:8px;border-radius:4px;overflow:hidden">
-      <div style="width:${pct.toFixed(1)}%;height:8px;background:var(--accent)"></div>
-    </div>
+  return `<div class="bar-row">
+    <div class="muted bar-label">${escapeHtml(label)} · 已用 ${fmtTokens(used)} / ${fmtTokens(cap)}（${pct.toFixed(1)}%）</div>
+    <div class="bar-track bar-track-lg"><div class="bar-fill" style="width:${pct.toFixed(1)}%"></div></div>
   </div>`
 }
 
@@ -136,10 +134,10 @@ function renderUsageWindow(win, week, start) {
   const promptTokens = Number(win.summary?.promptTokens ?? 0)
   const hitRate = promptTokens > 0 ? ((Number(win.summary?.cacheHitTokens ?? 0) / promptTokens) * 100).toFixed(0) + '%' : '—'
   $('usageWindowKpi').innerHTML = `
-    <div><b>${fmtTokens(winTokens)}</b><span>本窗口 tokens</span></div>
-    <div><b>${fmtTokens(weekTokens)}</b><span>近 7 天 tokens</span></div>
-    <div><b>${hitRate}</b><span>本窗口缓存命中率</span></div>
-    <div><b>${fmt(start + WINDOW_STEP_MS)}</b><span>下次重置（北京）</span></div>`
+    <div class="metric"><span class="metric-label">本窗口 tokens</span><b class="metric-value">${fmtTokens(winTokens)}</b></div>
+    <div class="metric"><span class="metric-label">近 7 天 tokens</span><b class="metric-value">${fmtTokens(weekTokens)}</b></div>
+    <div class="metric"><span class="metric-label">本窗口缓存命中率</span><b class="metric-value">${hitRate}</b></div>
+    <div class="metric"><span class="metric-label">下次重置（北京）</span><b class="metric-value">${fmt(start + WINDOW_STEP_MS)}</b></div>`
   $('usageWindowBars').innerHTML =
     windowBar(`本 5 小时窗口（自 ${fmt(start)} 起）`, winTokens, WINDOW_5H_CAP)
     + windowBar('近 7 天（滚动近似）', weekTokens, WINDOW_7D_CAP)
@@ -156,12 +154,12 @@ function renderUsageWindow(win, week, start) {
     .sort((a, b) => (b[1].week - a[1].week) || (b[1].win - a[1].win))
     .slice(0, 8)
   $('usageWindowModels').innerHTML = rows.length === 0 ? '' : `<table>
-    <tr><th>模型</th><th>本窗口 tokens</th><th>近 7 天 tokens</th></tr>
-    ${rows.map(([model, row]) => `<tr>
+    <thead><tr><th>模型</th><th>本窗口 tokens</th><th>近 7 天 tokens</th></tr></thead>
+    <tbody>${rows.map(([model, row]) => `<tr>
       <td class="mono">${escapeHtml(model)}</td>
       <td class="muted">${fmtTokens(row.win)}</td>
       <td class="muted">${fmtTokens(row.week)}</td>
-    </tr>`).join('')}</table>`
+    </tr>`).join('')}</tbody></table>`
 }
 
 
@@ -194,10 +192,10 @@ function renderRecent(rows) {
     return
   }
   const html = rows.map(r => `<tr>
-    <td class="muted mono" style="font-size:11.5px">${new Date(r.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}</td>
+    <td class="muted mono cell-sub">${new Date(r.ts).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}</td>
     <td>${escapeHtml(r.tenantId)}</td>
     <td class="muted">${escapeHtml(r.client)}</td>
-    <td><span class="tag" style="font-size:10.5px">${escapeHtml(channelName(r.provider))}</span></td>
+    <td><span class="tag sm">${escapeHtml(channelName(r.provider))}</span></td>
     <td class="muted">${escapeHtml(r.account)}</td>
     <td class="mono">${escapeHtml(r.model)}</td>
     <td class="muted">${escapeHtml(r.reasoning ?? '—')}</td>
@@ -207,6 +205,6 @@ function renderRecent(rows) {
     <td class="muted">${Number(r.credit).toFixed(2)}</td>
   </tr>`).join('')
   $('usageRecent').innerHTML = `<table>
-    <tr><th>时间</th><th>租户</th><th>调用方</th><th>渠道</th><th>账号</th><th>模型</th><th>思考强度</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr>
-    ${html}</table>`
+    <thead><tr><th>时间</th><th>租户</th><th>调用方</th><th>渠道</th><th>账号</th><th>模型</th><th>思考强度</th><th>结果</th><th>耗时</th><th>tokens</th><th>credit</th></tr></thead>
+    <tbody>${html}</tbody></table>`
 }

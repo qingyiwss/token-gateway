@@ -20,12 +20,11 @@ function channelSettingsSection(channel) {
     const unit = item.unit === '时刻' ? '' : `<span class="muted">${escapeHtml(item.unit)}</span>`
     return `<tr>
       <th scope="row">${escapeHtml(item.label)}
-        ${item.note ? `<div class="muted" style="font-size:11.5px;font-weight:400">${escapeHtml(item.note)}</div>` : ''}
+        ${item.note ? `<div class="param-note">${escapeHtml(item.note)}</div>` : ''}
       </th>
-      <td><input type="text" inputmode="numeric" data-channel="${escapeHtml(channel.id)}" data-key="${escapeHtml(item.key)}"
-        value="${escapeHtml(item.value)}" aria-label="${escapeHtml(channel.label + ' ' + item.label)}"
-        style="width:120px"> ${unit}</td>
-      <td>${channelSourceTag(item.source)} <span class="muted" style="font-size:11.5px">默认 ${escapeHtml(item.default)}</span></td>
+      <td><input type="text" inputmode="numeric" class="input-num" data-channel="${escapeHtml(channel.id)}" data-key="${escapeHtml(item.key)}"
+        value="${escapeHtml(item.value)}" aria-label="${escapeHtml(channel.label + ' ' + item.label)}"> ${unit}</td>
+      <td>${channelSourceTag(item.source)} <span class="param-default">默认 ${escapeHtml(item.default)}</span></td>
     </tr>`
   }).join('')
   return `<div class="channel-group" data-channel-group="${escapeHtml(channel.id)}">
@@ -33,10 +32,10 @@ function channelSettingsSection(channel) {
       <b>${escapeHtml(channel.label)}</b>
       <span class="spacer"></span>
       <button data-reset-channel="${escapeHtml(channel.id)}">恢复默认</button>
-      <button data-save-channel="${escapeHtml(channel.id)}">保存</button>
+      <button class="primary" data-save-channel="${escapeHtml(channel.id)}">保存</button>
     </div>
-    <p class="muted" style="margin:0 0 8px;font-size:12.5px">${escapeHtml(channel.note)}</p>
-    <table><tr><th>参数</th><th>值</th><th>来源</th></tr>${rows}</table>
+    <p class="group-note">${escapeHtml(channel.note)}</p>
+    <table><thead><tr><th>参数</th><th>值</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>
   </div>`
 }
 
@@ -146,12 +145,11 @@ function sessionSettingsSection(snapshot) {
     const unit = item.unit === '毫秒（ms）' ? '<span class="muted">毫秒（ms）</span>' : `<span class="muted">${escapeHtml(item.unit)}</span>`
     return `<tr>
       <th scope="row">${escapeHtml(item.label)}
-        ${item.note ? `<div class="muted" style="font-size:11.5px;font-weight:400">${escapeHtml(item.note)}</div>` : ''}
+        ${item.note ? `<div class="param-note">${escapeHtml(item.note)}</div>` : ''}
       </th>
-      <td><input type="text" inputmode="numeric" data-session-key="${escapeHtml(item.key)}"
-        value="${escapeHtml(item.value)}" aria-label="${escapeHtml(item.label)}"
-        style="width:120px"> ${unit}</td>
-      <td>${escapeHtml(SESSION_SOURCE_LABEL[item.source] || item.source)} <span class="muted" style="font-size:11.5px">默认 ${escapeHtml(item.default)}</span></td>
+      <td><input type="text" inputmode="numeric" class="input-num" data-session-key="${escapeHtml(item.key)}"
+        value="${escapeHtml(item.value)}" aria-label="${escapeHtml(item.label)}"> ${unit}</td>
+      <td>${escapeHtml(SESSION_SOURCE_LABEL[item.source] || item.source)} <span class="param-default">默认 ${escapeHtml(item.default)}</span></td>
     </tr>`
   }).join('')
   return `<div class="channel-group" data-session-group="session">
@@ -159,10 +157,10 @@ function sessionSettingsSection(snapshot) {
       <b>${escapeHtml(snapshot.label)}</b>
       <span class="spacer"></span>
       <button data-reset-session>恢复默认</button>
-      <button data-save-session>保存</button>
+      <button class="primary" data-save-session>保存</button>
     </div>
-    <p class="muted" style="margin:0 0 8px;font-size:12.5px">${escapeHtml(snapshot.note)}</p>
-    <table><tr><th>参数</th><th>值</th><th>来源</th></tr>${rows}</table>
+    <p class="group-note">${escapeHtml(snapshot.note)}</p>
+    <table><thead><tr><th>参数</th><th>值</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>
   </div>`
 }
 

@@ -73,8 +73,8 @@ async function loadModels() {
           ${tripped ? '<span class="tag bad">渠道已熔断</span>' : ''}
         </div>
         <table>
-          <tr><th>模型 ID</th><th>名称</th><th>渠道</th><th>上下文</th><th>倍率</th></tr>
-          ${list.map(model => {
+          <thead><tr><th>模型 ID</th><th>名称</th><th>渠道</th><th>上下文</th><th>倍率</th></tr></thead>
+          <tbody>${list.map(model => {
             const modelName = String(model.name ?? model.id)
             const key = modelName.trim()
             const sharedWith = [...(nameToChannels.get(key) ?? [])].filter(id => id !== channelId)
@@ -83,19 +83,19 @@ async function loadModels() {
             let sharedTag = ''
             if (sharedWith.length > 0) {
               // 跨渠道：同一个模型的不同入口
-              sharedTag = `<span class="tag warn" style="font-size:10px;margin-left:6px" title="这个模型名在 ${escapeHtml(sharedWith.join('、'))} 也有">同名</span>`
+              sharedTag = `<span class="tag warn sm tag-gap" title="这个模型名在 ${escapeHtml(sharedWith.join('、'))} 也有">同名</span>`
             } else if (countInName > 1) {
               // 同渠道：两个不同模型起了同一个名字，只能靠 ID 区分
-              sharedTag = `<span class="tag warn" style="font-size:10px;margin-left:6px" title="这个渠道里有 ${countInName} 个模型都叫这个名字，靠 ID 区分">重名</span>`
+              sharedTag = `<span class="tag warn sm tag-gap" title="这个渠道里有 ${countInName} 个模型都叫这个名字，靠 ID 区分">重名</span>`
             }
             return `<tr>
               <td class="mono">${escapeHtml(model.id)}</td>
               <td>${escapeHtml(modelName)}${sharedTag}</td>
-              <td><span class="tag" style="font-size:10.5px">${escapeHtml(displayName)}</span></td>
+              <td><span class="tag sm">${escapeHtml(displayName)}</span></td>
               <td class="muted">${model.contextWindow ? Math.round(model.contextWindow / 1000) + 'k' : '—'}</td>
               <td>${rateCell(model)}</td>
             </tr>`
-          }).join('')}
+          }).join('')}</tbody>
         </table>
       </div>`
     }).join('')

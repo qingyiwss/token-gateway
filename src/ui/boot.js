@@ -4,6 +4,41 @@
 document.querySelectorAll('#nav button[data-view]').forEach(btn => {
   btn.onclick = () => showView(btn.dataset.view, { focus: true })
 })
+
+// 抽屉：打开按钮 + 关闭按钮 + 点遮罩 + ESC（统一由 core.js 的 openDrawer/closeDrawer 管）
+$('btnOpenLogin').onclick = () => openDrawer('drawerLogin')
+$('btnOpenRules').onclick = () => openDrawer('drawerRules')
+document.querySelectorAll('[data-drawer-close]').forEach(btn => {
+  btn.onclick = () => closeDrawer(btn.closest('.drawer-backdrop')?.id)
+})
+document.querySelectorAll('.drawer-backdrop').forEach(backdrop => {
+  backdrop.addEventListener('mousedown', event => {
+    if (event.target === backdrop) closeDrawer(backdrop.id)
+  })
+})
+
+// 顶部 Tab（租户与接入 / 系统设置）
+document.querySelectorAll('.tabs .tab-btn[data-tab]').forEach(btn => {
+  btn.onclick = () => openTab(btn.dataset.tab, { focus: true })
+  btn.onkeydown = event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    const siblings = [...btn.closest('.tabs').querySelectorAll('.tab-btn[data-tab]')]
+    const index = siblings.indexOf(btn)
+    const next = siblings[(index + (event.key === 'ArrowRight' ? 1 : siblings.length - 1)) % siblings.length]
+    if (!next) return
+    event.preventDefault()
+    openTab(next.dataset.tab, { focus: true })
+  }
+})
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeDrawer()
+})
+
+$('btnOvRefresh').onclick = async () => {
+  await Promise.allSettled([loadOverview(), loadChannels(), loadAccounts().catch(() => {})])
+  toast('已刷新')
+}
 $('btnAuth').onclick = () => enter($('adminKey').value.trim())
 $('adminKey').onkeydown = event => { if (event.key === 'Enter') enter($('adminKey').value.trim()) }
 
@@ -49,7 +84,10 @@ $('btnLoginAgain').onclick = () => {
   $('btnStartLogin').hidden = isApiKey
   $('loginApiKeyBox').hidden = !isApiKey
 }
-$('btnGoAccounts').onclick = () => showView('accounts')
+$('btnGoAccounts').onclick = () => {
+  closeDrawer('drawerLogin')
+  showView('accounts', { focus: true })
+}
 $('btnRefreshTenants').onclick = () => loadTenants()
 
 $('btnUsage').onclick = () => loadUsage()

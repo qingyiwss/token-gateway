@@ -13,9 +13,11 @@ async function loadChannels() {
       state.providers = state.channels.map(c => ({ id: c.id, displayName: c.displayName }))
     }
     paintChannelWarning()
+    if (typeof renderOverviewChannels === 'function') renderOverviewChannels()
   } catch (error) {
     // 渠道信息拉不到不该阻断账号列表，只记下
     state.channels = []
+    if (typeof renderOverviewChannels === 'function') renderOverviewChannels()
   }
 }
 
@@ -46,11 +48,11 @@ function paintClaimWarning(statusResults) {
   const total = pending.reduce((sum, r) => sum + (Number(r.points) || 300), 0)
   host.hidden = false
   host.innerHTML = `
-    <div class="danger-banner" style="border-left-color:var(--warn);background:#241c10" role="alert">
-      <div style="flex:1;min-width:0">
-        <b>商汤有 ${pending.length} 个账号今日积分待领取（共 ${total} 积分）</b>
-        <div style="font-size:12.5px;margin-top:4px">${names}</div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px">
+    <div class="danger-banner warn" role="alert">
+      <div class="banner-main">
+        <div class="banner-title">商汤有 ${pending.length} 个账号今日积分待领取（共 ${total} 积分）</div>
+        <div class="banner-sub">${names}</div>
+        <div class="banner-meta">
           上游已改为手动领取，需过验证码，无法自动完成。领取后可用 7 天。
         </div>
       </div>
@@ -73,12 +75,10 @@ function paintChannelWarning() {
   host.hidden = false
   host.innerHTML = tripped.map(c => `
     <div class="danger-banner" role="alert">
-      <div style="flex:1;min-width:0">
-        <b>渠道「${escapeHtml(c.displayName)}」${c.until ? `已自动暂停至 ${escapeHtml(new Date(c.until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))}` : '已停止使用'}</b>
-        <div style="font-size:12.5px;margin-top:4px">
-          ${escapeHtml(String(c.reason || '触发高危错误').slice(0, 200))}
-        </div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px">
+      <div class="banner-main">
+        <div class="banner-title">渠道「${escapeHtml(c.displayName)}」${c.until ? `已自动暂停至 ${escapeHtml(new Date(c.until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }))}` : '已停止使用'}</div>
+        <div class="banner-sub">${escapeHtml(String(c.reason || '触发高危错误').slice(0, 200))}</div>
+        <div class="banner-meta">
           ${c.errorCode ? `错误码 ${c.errorCode} · ` : ''}${channelTripWhen(c)}
           ${c.occurrences > 1 ? ` · 重复 ${c.occurrences} 次` : ''}${c.until ? ' · 到期自动恢复，也可手动解除' : ''}
         </div>

@@ -62,6 +62,13 @@ export function memberKeyOf(provider, model) {
   return `${String(provider ?? '')}\u0000${String(model ?? '')}`
 }
 
+/** 047：管理台会话列表的键展示脱敏：过长时只保留首 8 + 尾 6 字符。 */
+function previewKey(key) {
+  const value = String(key ?? '')
+  if (value.length <= 20) return value
+  return `${value.slice(0, 8)}…${value.slice(-6)}`
+}
+
 export class SessionAffinity {
   #bindings = new Map()
   #leases = new Map()
@@ -438,6 +445,39 @@ export class SessionAffinity {
       counts.set(memberKey, (counts.get(memberKey) ?? 0) + 1)
     }
     return counts
+  }
+
+  /**
+   * 047：管理台活跃会话明细。先经 #entries 清理过期绑定/租约，汇总活跃与粘性条目；
+   * 排序：active（true 在前）→ lastSeenAt 降序。字段与 stats()/bind()/unbind() 语义一致。
+   */
+  list(now = Date.now()) {
+    const rows = []
+    for (const [key, target] of this.#entries(now)) {
+      const binding = this.#bindings.get(key)
+      const lease = this.#latestLease(key, now)
+      const leaseCount = this.#leases.get(key)?.size ?? 0
+      const lastSeenAt = Math.max(binding?.lastSeenAt ?? 0, lease?.at ?? 0)
+      const expiresAt = lastSeenAt + this.#config.stickyTtlMs
+      rows.push({
+        sessionKey: key,
+        keyPreview: previewKey(key),
+        tenantId: String(lease?.meta?.tenantId || binding?.tenantId || ''),
+        routeTarget: target.routeTarget ?? '',
+        provider: target.provider ?? '',
+        model: target.model ?? '',
+        accountId: target.accountId ?? '',
+        active: target.active === true,
+        activeInFlight: leaseCount,
+        requests: binding?.requests ?? 0,
+        spend: binding?.spent ?? 0,
+        lastSeenAt,
+        expiresAt,
+        ttlRemainingMs: Math.max(0, expiresAt - now),
+      })
+    }
+    rows.sort((a, b) => (Number(b.active) - Number(a.active)) || (b.lastSeenAt - a.lastSeenAt))
+    return rows
   }
 
   stats(now = Date.now()) {

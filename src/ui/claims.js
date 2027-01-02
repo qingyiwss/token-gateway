@@ -48,17 +48,17 @@ async function raccoonClaim() {
   )
 
   const accountList = raccoonAccounts
-    .map(a => `<div class="row" style="margin-bottom:6px">
-      <span class="mono" style="font-size:12.5px">${escapeHtml(a.nickname || a.id)}</span>
+    .map(a => `<div class="claim-account">
+      <span class="mono">${escapeHtml(a.nickname || a.id)}</span>
     </div>`)
     .join('')
 
   m.body.innerHTML = `
-    <div style="margin-bottom:14px">
-      <div style="font-size:13px;margin-bottom:6px">涉及账号</div>
+    <div class="claim-block">
+      <div class="claim-title">涉及账号</div>
       ${accountList}
     </div>
-    <div style="background:#12151b;border:1px solid var(--line);border-radius:7px;padding:12px;font-size:12.5px;line-height:1.7">
+    <div class="callout">
       <b>步骤</b><br>
       1. 点下面的按钮打开商汤积分页（用同一个账号登录）<br>
       2. 点页面里的「领取积分」，验证通过后即到账<br>
@@ -71,7 +71,6 @@ async function raccoonClaim() {
   open.target = '_blank'
   open.rel = 'noopener'
   open.textContent = '打开商汤积分页 →'
-  open.style.cssText = 'display:inline-block;padding:7px 13px;border-radius:7px;text-decoration:none;background:var(--accent);color:#fff;font-size:13px'
 
   const verify = document.createElement('button')
   verify.textContent = '我已领取，去核实'
@@ -249,13 +248,13 @@ function showResultModal(title, results, describe) {
     const tone = r.ok ? 'ok' : 'bad'
     return `<tr>
       <td>${escapeHtml(String(name))}</td>
-      <td class="muted mono" style="font-size:11.5px">${escapeHtml(String(r.provider ?? ''))}</td>
+      <td class="muted mono cell-sub">${escapeHtml(String(r.provider ?? ''))}</td>
       <td><span class="tag ${tone}">${escapeHtml(String(detail))}</span></td>
     </tr>`
   }).join('')
   m.body.innerHTML = rows === ''
     ? '<div class="empty">没有结果</div>'
-    : `<table><tr><th>账号</th><th>渠道</th><th>结果</th></tr>${rows}</table>`
+    : `<table><thead><tr><th>账号</th><th>渠道</th><th>结果</th></tr></thead><tbody>${rows}</tbody></table>`
   const close = document.createElement('button')
   close.className = 'primary'
   close.textContent = '关闭'

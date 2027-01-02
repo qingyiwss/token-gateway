@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * 管理台冒烟测试：真浏览器 + 假接口，验证 9 个视图都能切换、参数页/账号页/通知页的关键元素在位。
+ * 管理台冒烟测试：真浏览器 + 假接口，验证 8 个视图都能切换，并走一遍 047 改版后的关键交互：
+ * 总览（KPI / 渠道健康 / 活跃会话解绑）、账号池（规则抽屉 / 添加账号抽屉）、
+ * 租户与接入（Tab）、系统设置（通道参数 + 通知 Tab）。
  *
  * 为什么要有这个：ui-lint 只做静态检查，抓不到「元素在但 JS 崩了」这类问题；
  * 之前每次改动都得临时写 Playwright 脚本点一遍，用完就丢。这里把它固化下来。
@@ -57,6 +59,12 @@ const channels = [
 ]
 // 039：记录 /accounts/import 请求体，验证 API Key 表单把 keys 正确拼好。
 let importBody = null
+// 047：总览页活跃会话粘性/占槽表 —— GET /sessions 返回 2 条，DELETE 从列表移除。
+const sessionList = [
+  { sessionKey: 't1|combo/sn-test|sess-alpha', keyPreview: 't1|combo…alpha', tenantId: 't1', routeTarget: 'combo/sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-a', active: true, activeInFlight: 1, requests: 3, spend: 12.5, lastSeenAt: now - 1000, expiresAt: now + 7200000, ttlRemainingMs: 7200000 },
+  { sessionKey: 't1|sn-test|sess-beta', keyPreview: 't1|sn-tes…-beta', tenantId: 't1', routeTarget: 'sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-b', active: false, activeInFlight: 0, requests: 1, spend: 0, lastSeenAt: now - 600000, expiresAt: now + 3600000, ttlRemainingMs: 3600000 },
+]
+let sessionDeleteCount = 0
 // 桩不能手写形状：直接走服务端同一个 readChannelSettings()，否则真实响应加了字段
 // （note/unit/条数）而桩没跟上，页面崩了冒烟也看不出来。
 const channelSettings = await readChannelSettings({
@@ -90,6 +98,18 @@ const server = http.createServer((req, res) => {
   if (!p.startsWith('/admin/api/')) { res.writeHead(404); res.end('not found'); return }
   const sub = p.slice('/admin/api'.length)
   if (sub === '/accounts') return json({ accounts: accountSet, today: '2026-12-23', shiftReasons: { buddy: { reason: 'quota', at: now }, raccoon: null } })
+  if (sub === '/sessions' && req.method === 'GET') {
+    return json({ stats: { activeSessions: sessionList.filter(x => x.active).length, stickySessions: sessionList.length }, sessions: sessionList })
+  }
+  if (sub.startsWith('/sessions/') && req.method === 'DELETE') {
+    const key = decodeURIComponent(sub.slice('/sessions/'.length))
+    const before = sessionList.length
+    for (let i = sessionList.length - 1; i >= 0; i -= 1) {
+      if (sessionList[i].sessionKey === key) sessionList.splice(i, 1)
+    }
+    sessionDeleteCount += 1
+    return json({ ok: true, key, removed: before - sessionList.length })
+  }
   if (sub === '/channels') return json({ channels })
   if (sub === '/settings/channels') return json(channelSettings)
   if (sub === '/settings/session') return json(sessionSettings)
@@ -221,7 +241,7 @@ async function waitFor(expression, timeoutMs = 4000) {
 
 await send('Page.enable')
 await send('Runtime.enable')
-await send('Page.navigate', { url: base + '/admin#accounts' })
+await send('Page.navigate', { url: base + '/admin' })
 
 const ready = await waitFor("typeof enter === 'function' && !!document.getElementById('adminKey')")
 check('页面加载出登录入口', ready)
@@ -231,15 +251,37 @@ check('用假 key 登录进入管理台', loggedIn)
 
 const views = await evaluate('JSON.stringify(VIEWS)')
 const viewIds = views.value ? JSON.parse(views.value) : []
-check('读到视图注册表', viewIds.length >= 9, 'VIEWS=' + views.value)
+check('读到视图注册表', viewIds.length >= 8, 'VIEWS=' + views.value)
+const defaultView = await evaluate("typeof DEFAULT_VIEW === 'string' && DEFAULT_VIEW === 'overview'")
+check('默认视图是总览', defaultView.value === true, String(defaultView.value))
+const overviewShown = await waitFor("document.getElementById('view-overview').hidden === false", 3000)
+check('登录后落在总览视图', overviewShown)
 for (const view of viewIds) {
-  if (view === 'flow') continue // 需要活的事件流，打桩没有意义
   // 走真实的导航点击，顺带验证 boot.js 里的事件委托仍然是通的（而不是直接调 showView）
+  // flow 也切一遍：内嵌深色画布在浅色外壳里要能挂载、离开时能销毁（桩接口下无事件流）。
   await evaluate(`document.querySelector('#nav button[data-view="${view}"]').click(); 1`)
   const shown = await waitFor(`document.getElementById('view-${view}') && document.getElementById('view-${view}').hidden === false`, 3000)
   const current = await evaluate("document.querySelector('#nav button[aria-current=\"page\"]')?.dataset.view || ''")
   check('视图可切换：' + view, shown && current.value === view, shown ? '导航高亮=' + current.value : '没有显示')
 }
+
+
+// ── 047：总览页（默认首页）——KPI 条、渠道健康条、活跃会话表与解绑 ──
+await evaluate("document.querySelector('#nav button[data-view=\"overview\"]').click(); 1")
+const ovReady = await waitFor("document.querySelectorAll('#ovKpis .metric').length === 4 && document.querySelectorAll('#ovChannels .health-item').length >= 3", 4000)
+check('总览页渲染 KPI 条与渠道健康条', ovReady)
+const ovKpiText = await evaluate("Array.from(document.querySelectorAll('#ovKpis .metric')).map(m => m.textContent).join(' | ')")
+check('总览 KPI 含可用账号与到期积分', String(ovKpiText.value).includes('可用账号') && String(ovKpiText.value).includes('到期积分'), String(ovKpiText.value).slice(0, 200))
+const ovHealthText = await evaluate("document.querySelector('#ovChannels').textContent")
+check('渠道健康条显示在线状态与账号数', String(ovHealthText.value).includes('在线') && String(ovHealthText.value).includes('个账号'), String(ovHealthText.value).slice(0, 120))
+const ovSessionsReady = await waitFor("document.querySelectorAll('#ovSessions tbody tr').length === 2", 4000)
+check('总览页活跃会话表渲染 2 条绑定', ovSessionsReady)
+const ovSessionTags = await evaluate("JSON.stringify(Array.from(document.querySelectorAll('#ovSessions tbody tr')).map(tr => tr.textContent))")
+check('会话行带活跃/粘性状态与剩余 TTL', String(ovSessionTags.value).includes('活跃') && String(ovSessionTags.value).includes('粘性') && String(ovSessionTags.value).includes('小时'), String(ovSessionTags.value).slice(0, 200))
+const ovBeforeRows = await evaluate("document.querySelectorAll('#ovSessions tbody tr').length")
+await evaluate("document.querySelector('#ovSessions button[data-session-unbind]').click(); 1")
+const ovUnbound = await waitFor("document.querySelectorAll('#ovSessions tbody tr').length === 1", 4000)
+check('点击解绑：发起 DELETE /sessions/:key 且行数减少', ovUnbound && sessionDeleteCount === 1 && ovBeforeRows.value === 2, 'rows=' + ovBeforeRows.value + ' deletes=' + sessionDeleteCount)
 
 await evaluate("document.querySelector('#nav button[data-view=\"usage\"]').click(); 1")
 const usageDetail = await waitFor("document.querySelectorAll('#usageRecent details.err-detail').length >= 2")
@@ -262,6 +304,44 @@ const sessionInputs = await waitFor(`document.querySelectorAll('#sessionSettings
 check('参数页渲染出会话粘性输入框', sessionInputs, '期望 ' + sessionItemCount + ' 个')
 const sessionActions = await evaluate("Array.from(document.querySelectorAll('#sessionSettings button')).map(b => b.hasAttribute('data-save-session') ? 'save' : b.hasAttribute('data-reset-session') ? 'reset' : '?').join(',')")
 check('会话粘性分组有保存与恢复默认按钮', sessionActions.value === 'reset,save', String(sessionActions.value))
+await evaluate("document.querySelector('#view-settings .tab-btn[data-tab=\"settings-notify\"]').click(); 1")
+const notifyOk = await waitFor("!!document.querySelector('#view-settings #wecomUrl') && document.getElementById('tabpanel-settings-notify').hidden === false", 3000)
+check('设置页切到「通知告警」Tab 可见 #wecomUrl', notifyOk)
+const notifyDetached = await evaluate("!!document.querySelector('#view-accounts #wecomUrl')")
+check('账号页不再包含通知表单', notifyDetached.value === false)
+const settingsTabSelected = await evaluate("document.querySelector('#view-settings .tab-btn[data-tab=\"settings-notify\"]').getAttribute('aria-selected')")
+check('通知告警 Tab 的 aria-selected=true', settingsTabSelected.value === 'true', String(settingsTabSelected.value))
+await evaluate("document.querySelector('#view-settings .tab-btn[data-tab=\"settings-params\"]').click(); 1")
+
+// ── 规则说明抽屉（原账号页顶部大段 rules 搬进 #drawerRules）──
+const rulesBefore = await evaluate("document.getElementById('drawerRules').hidden")
+check('规则抽屉默认隐藏', rulesBefore.value === true)
+await evaluate("document.getElementById('btnOpenRules').click(); 1")
+const rulesOpen = await waitFor("document.getElementById('drawerRules').hidden === false", 2000)
+check('点「? 规则说明」打开规则抽屉', rulesOpen)
+const rulesText = await evaluate("document.getElementById('drawerRules').textContent")
+check('规则抽屉含选号与风控说明', String(rulesText.value).includes('选号') && String(rulesText.value).includes('重评步长'), String(rulesText.value).slice(0, 120))
+await evaluate("document.querySelector('#drawerRules [data-drawer-close]').click(); 1")
+const rulesClosed = await waitFor("document.getElementById('drawerRules').hidden === true", 2000)
+check('规则抽屉关闭按钮可关闭', rulesClosed)
+
+// ── 添加账号抽屉（承接原 login 视图全部交互）──
+const loginBefore = await evaluate("document.getElementById('drawerLogin').hidden")
+check('添加账号抽屉默认隐藏', loginBefore.value === true)
+await evaluate("document.getElementById('btnOpenLogin').click(); 1")
+const loginOpen = await waitFor("document.getElementById('drawerLogin').hidden === false", 2000)
+check('点「+ 添加账号」打开添加账号抽屉', loginOpen)
+const providerCards = await evaluate("Array.from(document.querySelectorAll('#providerGrid [data-provider]')).map(c => c.dataset.provider)")
+check('添加账号抽屉出现 SenseNova 卡片', Array.isArray(providerCards.value) && providerCards.value.includes('sensenova'), JSON.stringify(providerCards.value))
+await evaluate("document.querySelector('#providerGrid [data-provider=\"sensenova\"]').click(); 1")
+const apiKeyForm = await evaluate("(() => { const box = document.getElementById('loginApiKeyBox'); const btn = document.getElementById('btnStartLogin'); return { box: box ? !box.hidden : false, btnHidden: btn ? btn.hidden : null } })()")
+check('选中 SenseNova 后显示 Key 表单并隐藏开始登录', apiKeyForm.value.box === true && apiKeyForm.value.btnHidden === true, JSON.stringify(apiKeyForm.value))
+await evaluate("document.getElementById('apiKeyGroup').value = 'acct-A'; document.getElementById('apiKeyInput').value = ' sk-1 \\n\\nsk-2\\n sk-1 '; document.getElementById('btnSubmitApiKeys').click(); 1")
+const imported = await waitFor("document.getElementById('apiKeyStatus').textContent.includes('已添加')", 3000)
+check('导入 Key：去空行去重后提交给导入接口', imported && importBody?.provider === 'sensenova' && importBody?.group === 'acct-A' && JSON.stringify(importBody?.keys) === JSON.stringify(['sk-1', 'sk-2']), JSON.stringify(importBody))
+await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); 1")
+const loginClosed = await waitFor("document.getElementById('drawerLogin').hidden === true", 2000)
+check('ESC 可关闭添加账号抽屉', loginClosed)
 
 accountSet = buddyAccounts
 await evaluate("document.querySelector('#nav button[data-view=\"accounts\"]').click(); 1")
@@ -295,22 +375,27 @@ check('只有商汤号时反过来显示领取按钮', raccoonButtons.value === 
 const restrictedDetail = await evaluate("(() => { const d = document.querySelector('#accounts details.err-detail'); return d ? { text: d.textContent, summary: d.querySelector('summary').textContent } : null })()")
 check('账号页 200114 停用号可展开看错误码与描述', !!restrictedDetail.value && restrictedDetail.value.text.includes('200114') && restrictedDetail.value.text.includes('当前请求无权访问模型服务'), JSON.stringify(restrictedDetail.value))
 
-await evaluate("document.querySelector('#nav button[data-view=\"notify\"]').click(); 1")
-const notifyOk = await waitFor("!!document.querySelector('#view-notify #wecomUrl')")
-check('通知是独立视图', notifyOk)
-const notifyDetached = await evaluate("!!document.querySelector('#view-accounts #wecomUrl')")
-check('账号页不再包含通知表单', notifyDetached.value === false)
+// ── 租户与接入：Tab 切换 ──
+await evaluate("document.querySelector('#nav button[data-view=\"tenants\"]').click(); 1")
+await waitFor("document.getElementById('view-tenants').hidden === false", 3000)
+const accessBefore = await evaluate("document.getElementById('tabpanel-tenants-access').hidden")
+check('租户页默认显示「租户管理」Tab', accessBefore.value === true)
+await evaluate("document.querySelector('#view-tenants .tab-btn[data-tab=\"tenants-access\"]').click(); 1")
+const accessOk = await waitFor("document.getElementById('tabpanel-tenants-access').hidden === false && !!document.querySelector('#tabpanel-tenants-access #baseUrl')", 3000)
+check('租户页切到「接入方式」Tab 可见接入配置', accessOk)
+const accessText = await evaluate("document.getElementById('tabpanel-tenants-access').textContent")
+check('接入方式含 Base URL 与调用示例', String(accessText.value).includes('Base URL') && String(accessText.value).includes('combo/'), String(accessText.value).slice(0, 120))
 
-// 039：添加账号页出现 SenseNova 卡片（来自已注册渠道），点击后显示 API Key 表单，提交把 keys 正确拼好。
-await evaluate("document.querySelector('#nav button[data-view=\"login\"]').click(); 1")
-const providerCards = await evaluate("Array.from(document.querySelectorAll('#providerGrid [data-provider]')).map(c => c.dataset.provider)")
-check('添加账号页出现 SenseNova 卡片', providerCards.value.includes('sensenova'), JSON.stringify(providerCards.value))
-await evaluate("document.querySelector('#providerGrid [data-provider=\"sensenova\"]').click(); 1")
-const apiKeyForm = await evaluate("(() => { const box = document.getElementById('loginApiKeyBox'); const btn = document.getElementById('btnStartLogin'); return { box: box ? !box.hidden : false, btnHidden: btn ? btn.hidden : null } })()")
-check('选中 SenseNova 后显示 Key 表单并隐藏开始登录', apiKeyForm.value.box === true && apiKeyForm.value.btnHidden === true, JSON.stringify(apiKeyForm.value))
-await evaluate("document.getElementById('apiKeyGroup').value = 'acct-A'; document.getElementById('apiKeyInput').value = ' sk-1 \\n\\nsk-2\\n sk-1 '; document.getElementById('btnSubmitApiKeys').click(); 1")
-const imported = await waitFor("document.getElementById('apiKeyStatus').textContent.includes('已添加')", 3000)
-check('导入 Key：去空行去重后提交给导入接口', imported && importBody?.provider === 'sensenova' && importBody?.group === 'acct-A' && JSON.stringify(importBody?.keys) === JSON.stringify(['sk-1', 'sk-2']), JSON.stringify(importBody))
+// ── 047：旧 hash 兼容（#login → 账号池 + 添加账号抽屉；#access → 租户 + 接入方式 Tab；#notify → 设置 + 通知告警 Tab）──
+await evaluate("location.hash = '#login'; enter('smoke'); 1")
+const legacyLogin = await waitFor("document.getElementById('drawerLogin').hidden === false && document.getElementById('view-accounts').hidden === false", 4000)
+check('旧 hash #login 落到账号池并打开添加账号抽屉', legacyLogin)
+await evaluate("closeDrawer('drawerLogin'); location.hash = '#access'; enter('smoke'); 1")
+const legacyAccess = await waitFor("document.getElementById('tabpanel-tenants-access').hidden === false && document.getElementById('view-tenants').hidden === false", 4000)
+check('旧 hash #access 落到租户并切到接入方式 Tab', legacyAccess)
+await evaluate("location.hash = '#notify'; enter('smoke'); 1")
+const legacyNotify = await waitFor("document.getElementById('tabpanel-settings-notify').hidden === false && document.getElementById('view-settings').hidden === false", 4000)
+check('旧 hash #notify 落到系统设置并切到通知告警 Tab', legacyNotify)
 
 check('没有未捕获的页面错误', pageErrors.length === 0, pageErrors.join(' / '))
 
