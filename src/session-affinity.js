@@ -1,10 +1,11 @@
 import crypto from 'node:crypto'
+import { SESSION_DEFAULTS } from './settings/session-schema.js'
 
 const DEFAULTS = Object.freeze({
-  activeWindowMs: 5 * 60 * 1000,
-  stickyTtlMs: 30 * 60 * 1000,
-  maxSpend: 0,
-  maxRequests: 0,
+  activeWindowMs: SESSION_DEFAULTS.sessionActiveMs,
+  stickyTtlMs: SESSION_DEFAULTS.sessionTtlMs,
+  maxSpend: SESSION_DEFAULTS.sessionMaxSpend,
+  maxRequests: SESSION_DEFAULTS.sessionMaxRequests,
   maxSessions: 2000,
 })
 
@@ -208,6 +209,14 @@ export class SessionAffinity {
     if (now - entry.lastSeenAt > this.#config.stickyTtlMs) {
       this.#bindings.delete(key)
       return null
+    }
+    // 同会话旧请求仍在途时可能已超限改绑到新账号；旧请求的消耗只记给实际服务它的账号。
+    if (token !== null && token !== undefined) {
+      const lease = this.#leases.get(key)?.get(token)
+      if (lease === undefined
+        || lease.provider !== entry.provider
+        || lease.model !== entry.model
+        || lease.accountId !== entry.accountId) return entry
     }
     const delta = finiteNonNegative(creditDelta, 0)
     const next = { ...entry, spent: entry.spent + delta, lastSeenAt: now }

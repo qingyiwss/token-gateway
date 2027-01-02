@@ -19,6 +19,7 @@ import { openUsageDb, closeUsageDb } from '../src/usage.js'
 import { createTenant } from '../src/tenant.js'
 import { registerProvider, __clearProviders } from '../src/providers/registry.js'
 import { createServer } from '../src/server.js'
+import { createSessionTracker } from '../src/chat/session-lifecycle.js'
 import { SessionAffinity, deriveSessionKey, memberKeyOf } from '../src/session-affinity.js'
 import { orderPrimaryMembers } from '../src/chat/combo.js'
 import { planComboAttempts } from '../src/combo.js'
@@ -217,6 +218,7 @@ function entriesToken(ctx, accountId) {
 test('044 活跃窗：单会话并发只排队不跳号', async () => {
   const ctx = await setup({
     accounts: 3,
+    extraSettings: { raccoonMaxConcurrency: 1 },
     providerChat: async (credential, body) => {
       ctx.calls.push({ token: credential.access_token, model: body.model })
       await new Promise(resolve => setTimeout(resolve, 60))
@@ -232,6 +234,40 @@ test('044 活跃窗：单会话并发只排队不跳号', async () => {
     assert.equal(ctx.calls.length, 2)
     assert.ok(ctx.calls.every(c => c.token === entriesToken(ctx, bound.accountId)), '同会话并发应等待原账号而不是跳号')
   } finally { await ctx.close() }
+})
+
+test('044 商汤粘性首选遇最小间隔：等待原账号，超时 429 不跳号', async () => {
+  const ctx = await setup({
+    accounts: 3,
+    extraSettings: { raccoonMaxConcurrency: 3, raccoonMinIntervalMs: 150, raccoonQueueTimeoutMs: 2000 },
+  })
+  try {
+    const first = await chat(ctx, { session: 's1' })
+    assert.equal(first.status, 200)
+    await first.text()
+    const bound = ctx.srv.affinity.get(keyOf('s1'))
+    const waited = await chat(ctx, { session: 's1' })
+    const waitedText = await waited.text()
+    assert.equal(waited.status, 200, waitedText)
+    assert.equal(ctx.calls.length, 2)
+    assert.equal(ctx.calls[1].token, entriesToken(ctx, bound.accountId), '等待最小间隔后仍打原账号')
+  } finally { await ctx.close() }
+
+  const timeout = await setup({
+    accounts: 3,
+    extraSettings: { raccoonMaxConcurrency: 3, raccoonMinIntervalMs: 1000, raccoonQueueTimeoutMs: 25 },
+  })
+  try {
+    const first = await chat(timeout, { session: 's1' })
+    assert.equal(first.status, 200)
+    await first.text()
+    const bound = timeout.srv.affinity.get(keyOf('s1'))
+    const rejected = await chat(timeout, { session: 's1' })
+    assert.equal(rejected.status, 429)
+    await rejected.text()
+    assert.equal(timeout.calls.length, 1, '等待超时不能换到其它账号')
+    assert.equal(timeout.srv.affinity.get(keyOf('s1')).accountId, bound.accountId)
+  } finally { await timeout.close() }
 })
 
 test('044 超限解绑：同一会话达到最大轮数后换新号并清零计数', async () => {
@@ -513,6 +549,80 @@ test('044 请求级租约：同会话并发只释放自己的 token，兄弟请�
   assert.equal(affinity.get(firstKey, 1303), null)
 })
 
+test('044 请求级租约：旧请求的消耗不记到兄弟超限改绑后的新账号', () => {
+  const affinity = new SessionAffinity({ stickyTtlMs: 5000 })
+  const key = 't|m|s'
+  const a = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const b = { provider: 'p', model: 'm', accountId: 'B', tenantId: 't', routeTarget: 'm' }
+  const t1 = affinity.reserve(key, a, 1000)
+  const t2 = affinity.reserve(key, b, 1001)
+  affinity.bind(key, { ...a, token: t1 }, 1010)
+  affinity.bind(key, { ...b, token: t2 }, 1020)
+  const stale = affinity.addSpend(key, 42, 1030, t1)
+  assert.equal(stale.accountId, 'B')
+  assert.equal(stale.spent, 0, 'A 的在途请求完成不能把消耗记到新绑定的 B')
+  assert.equal(affinity.addSpend(key, 5, 1040, t2).spent, 5, 'B 自己的消耗照常记')
+  assert.equal(affinity.addSpend(key, 7, 1050, 'unknown-token').spent, 5, '已释放的旧 token 不再记账')
+})
+
+test('044 并发同会话：旧流完成后不会把消耗记到超限改绑的新账号', async () => {
+  let releaseFirst
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  let firstChunkSent
+  const firstStarted = new Promise(resolve => { firstChunkSent = resolve })
+  const ctx = await setup({
+    accounts: 3,
+    extraSettings: { sessionMaxRequests: 1 },
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (ctx.calls.length !== 1) return sseResponse(body.model, 'ok', 0)
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream({
+        async start(controller) {
+          const send = payload => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+          send({ id: 'chatcmpl-test', model: body.model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] })
+          firstChunkSent()
+          await firstGate
+          send({ id: 'chatcmpl-test', model: body.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, credit: 42 } })
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+          controller.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  try {
+    const first = await chat(ctx, { session: 's1', stream: true })
+    assert.equal(first.status, 200)
+    const firstDone = first.text()
+    await firstStarted
+    const second = await chat(ctx, { session: 's1' })
+    const secondText = await second.text()
+    assert.equal(second.status, 200, secondText)
+    assert.equal(ctx.calls.length, 2)
+    const tokenA = ctx.calls[0].token
+    const tokenB = ctx.calls[1].token
+    assert.notEqual(tokenB, tokenA, '达到上限后新请求避开旧账号')
+    const idA = ctx.entries.find(item => item.credential.access_token === tokenA).id
+    const idB = ctx.entries.find(item => item.credential.access_token === tokenB).id
+    for (let i = 0; i < 100; i += 1) {
+      if (ctx.srv.affinity.get(keyOf('s1'))?.accountId === idB) break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    releaseFirst()
+    const firstText = await firstDone
+    assert.match(firstText, /"ok"/)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.equal(entry.accountId, idB)
+    assert.equal(entry.requests, 1)
+    assert.equal(entry.spent, 0, 'A 的旧流完成后的 42 积分不能记到改绑后的 B')
+  } finally {
+    releaseFirst()
+    await ctx.close()
+  }
+})
+
 test('044 并发同会话：一条流中断不清掉另一条在途请求的绑定与真实消耗', async () => {
   let openGate
   const gate = new Promise(resolve => { openGate = resolve })
@@ -658,6 +768,56 @@ test('044 单槽位回归：单会话优先最快到期；全部会话过活跃�
     pool.release(idA)
     assert.equal(affinity.activeAccountCounts(null, Date.now(), null).size, 0)
   } finally {
+    await pool.flushSlots?.()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('044 实时占位：并发新会话预建选号参数后，后选者仍看到先选者刚登记的活跃占用', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-affinity-live-'))
+  const store = new Store(path.join(dir, 'accounts.json'))
+  const entries = []
+  for (let i = 0; i < 2; i += 1) {
+    entries.push(toAccountEntry(
+      { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 6 * 3600_000), nickname: i === 0 ? 'A' : 'B', user_id: `uid-${i}` },
+      { nickname: i === 0 ? 'A' : 'B', provider: 'buddy' },
+    ))
+  }
+  await store.mutate(state => ({ ...state, accounts: entries }))
+  const early = Date.now() + 2 * 86400_000
+  const late = Date.now() + 9 * 86400_000
+  const balanceWith = expireAt => ({
+    total: 500, expiring: 500, permanent: 0, expiredTotal: 0, packageCount: 1, activePackageCount: 1,
+    packages: [{ remaining: 500, active: true, deductionEndTime: expireAt }],
+  })
+  const pool = new Pool({
+    store,
+    config: {
+      load: async () => ({
+        buddySpendStep: 100, buddyMaxConcurrency: 3, buddyMinIntervalMs: 0,
+        sessionActiveMs: 60000, sessionTtlMs: 120000,
+      }),
+    },
+    balanceOf: account => balanceWith(account.nickname === 'A' ? early : late),
+  })
+  await pool.warmBalances()
+  await pool.prepareExpiryCache(['buddy'])
+  const affinity = new SessionAffinity({ activeWindowMs: 60000, stickyTtlMs: 120000 })
+  const first = createSessionTracker(affinity, { sessionKey: 't|buddy|s1', routeTarget: 'buddy' })
+  const second = createSessionTracker(affinity, { sessionKey: 't|buddy|s2', routeTarget: 'buddy' })
+  try {
+    const options1 = first.pickOptions({ provider: 'buddy' })
+    const options2 = second.pickOptions({ provider: 'buddy' })
+    const [p1, p2] = await Promise.all([
+      pool.pick('flash', new Set(), 'buddy', { sessionAffinity: options1 }),
+      pool.pick('flash', new Set(), 'buddy', { sessionAffinity: options2 }),
+    ])
+    assert.ok(p1 !== null && p2 !== null)
+    assert.equal(p1.account.id, entries[0].id, '先选者优先最快到期 A')
+    assert.equal(p2.account.id, entries[1].id, '后选者看到 A 已被占槽，错峰到 B')
+  } finally {
+    pool.release(entries[0].id)
+    pool.release(entries[1].id)
     await pool.flushSlots?.()
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -9,6 +9,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { SESSION_DEFAULTS } from './settings/session-schema.js'
 
 const FILE_MODE = 0o600
 
@@ -86,10 +87,10 @@ export class Config {
       buddyRestrictedPauseMs: numberOr(env.CBG_BUDDY_RESTRICTED_PAUSE_MS, stored?.buddyRestrictedPauseMs, 2 * 3600 * 1000),
       buddySpendStep: numberOr(env.CBG_BUDDY_SPEND_STEP, stored?.buddySpendStep, 100),
       // 044：会话级粘性路由与活跃会话错峰占槽（纯内存，重启清零）。
-      sessionActiveMs: numberOr(env.CBG_SESSION_ACTIVE_MS, stored?.sessionActiveMs, 5 * 60 * 1000),
-      sessionTtlMs: numberOr(env.CBG_SESSION_TTL_MS, stored?.sessionTtlMs, 30 * 60 * 1000),
-      sessionMaxSpend: numberOr(env.CBG_SESSION_MAX_SPEND, stored?.sessionMaxSpend, 0),
-      sessionMaxRequests: numberOr(env.CBG_SESSION_MAX_REQUESTS, stored?.sessionMaxRequests, 0),
+      sessionActiveMs: numberOr(env.CBG_SESSION_ACTIVE_MS, stored?.sessionActiveMs, SESSION_DEFAULTS.sessionActiveMs),
+      sessionTtlMs: numberOr(env.CBG_SESSION_TTL_MS, stored?.sessionTtlMs, SESSION_DEFAULTS.sessionTtlMs),
+      sessionMaxSpend: numberOr(env.CBG_SESSION_MAX_SPEND, stored?.sessionMaxSpend, SESSION_DEFAULTS.sessionMaxSpend),
+      sessionMaxRequests: numberOr(env.CBG_SESSION_MAX_REQUESTS, stored?.sessionMaxRequests, SESSION_DEFAULTS.sessionMaxRequests),
       raccoonLedgerEnabled: env.CBG_RACCOON_LEDGER === undefined
         ? stored?.raccoonLedgerEnabled !== false
         : env.CBG_RACCOON_LEDGER !== '0' && env.CBG_RACCOON_LEDGER !== 'false',

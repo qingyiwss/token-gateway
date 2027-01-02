@@ -21,7 +21,7 @@ export function createSessionTracker(affinity, { sessionKey = null, tenantId = '
       return {
         preferredAccountId,
         avoidAccountId,
-        activeAccountCounts: affinity.activeAccountCounts(provider, Date.now(), sessionKey),
+        activeAccountCounts: (now = Date.now()) => affinity.activeAccountCounts(provider, now, sessionKey),
         onReserve: (target) => {
           activeToken = affinity.reserve(sessionKey, {
             tenantId,

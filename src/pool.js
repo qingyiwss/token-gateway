@@ -832,9 +832,15 @@ export class Pool {
     return earliest
   }
 
+  #activeCountsOf(affinity, now) {
+    const counts = affinity?.activeAccountCounts
+    return typeof counts === 'function' ? counts(now) : counts ?? null
+  }
+
   /** 031/044：重评排序 = 402 软排后 → 规避号 → 活跃会话占用升 → 到期升 → 余额档升 → 在途升 → 最久未用升。 */
   #orderForSlot(settings, accounts, now, affinity = null) {
-    const activeOf = account => Number(affinity?.activeAccountCounts?.get(account.id) ?? 0)
+    const activeCounts = this.#activeCountsOf(affinity, now)
+    const activeOf = account => Number(activeCounts?.get(account.id) ?? 0)
     return [...accounts].sort((a, b) => {
       const quotaA = this.#quotaExhausted(a, now) ? 1 : 0
       const quotaB = this.#quotaExhausted(b, now) ? 1 : 0
@@ -917,7 +923,7 @@ export class Pool {
     const holder = entry?.holderId ? usable.find(account => account.id === entry.holderId) ?? null : null
     // persist=true：选号路径观察到的账单消耗要推进基线（否则 spent 永远停在旧值）。
     if (holder !== null && this.#slotSpent(settings, entry, holder, now, true) < settings.spendStep) {
-      const activeCounts = affinity?.activeAccountCounts ?? null
+      const activeCounts = this.#activeCountsOf(affinity, now)
       const holderActive = activeCounts === null ? 0 : Number(activeCounts.get(holder.id) ?? 0)
       const minActive = activeCounts === null
         ? 0
@@ -1155,6 +1161,10 @@ export class Pool {
       const holderId = slotActive
         ? this.#resolveSlot(slotSettings, base, now, model, state.accounts, exclude, affinityOpts)
         : null
+      const preferredAccountId = affinityOpts?.preferredAccountId
+      const stickyPreferredId = preferredAccountId !== undefined && preferredAccountId !== null
+        ? String(preferredAccountId)
+        : null
       // 非槽位渠道（如 CodeArts）的粘性首选：账号可用就只考虑它；满载/节流走下方排队。
       let preferredUsable = null
       if (!slotActive && affinityOpts?.preferredAccountId !== undefined && affinityOpts?.preferredAccountId !== null) {
@@ -1186,7 +1196,8 @@ export class Pool {
         if (throttledAt !== null) {
           // 只有「间隔是节奏」的渠道（buddy）排队等；商汤沿用 027 的语义：被节流即让位。
           // 混合选号（未指定渠道）时 slotSettings 为 null，按商汤语义处理。
-          if (preferredUsable !== null || (slotSettings !== null && slotSettings.throttle === 'queue')) {
+          const stickyPreferred = stickyPreferredId !== null && account.id === stickyPreferredId
+          if (preferredUsable !== null || stickyPreferred || (slotSettings !== null && slotSettings.throttle === 'queue')) {
             busy.push({ account, wakeAt: throttledAt.resetAt })
           }
           continue
@@ -1251,6 +1262,7 @@ export class Pool {
       // 关键在顺序：如果先 await #ensureFresh 再占位，9 个并发都会在 await 让出
       // 控制权之前算出同一个顺序——占位就白做了。所以这里同步选出目标并立即记账。
       // 余额分级：只用**已缓存**的余额，不在这里查上游。
+      const affinityCounts = affinityOpts === null ? null : this.#activeCountsOf(affinityOpts, now)
       const ordered = [...pool].sort((a, b) => {
         if (affinityOpts !== null) {
           const quotaA = this.#quotaExhausted(a, now) ? 1 : 0
@@ -1259,8 +1271,8 @@ export class Pool {
           const avoidA = affinityOpts.avoidAccountId !== undefined && affinityOpts.avoidAccountId !== null && a.id === affinityOpts.avoidAccountId ? 1 : 0
           const avoidB = affinityOpts.avoidAccountId !== undefined && affinityOpts.avoidAccountId !== null && b.id === affinityOpts.avoidAccountId ? 1 : 0
           if (avoidA !== avoidB) return avoidA - avoidB
-          const activeA = Number(affinityOpts.activeAccountCounts?.get(a.id) ?? 0)
-          const activeB = Number(affinityOpts.activeAccountCounts?.get(b.id) ?? 0)
+          const activeA = Number(affinityCounts?.get(a.id) ?? 0)
+          const activeB = Number(affinityCounts?.get(b.id) ?? 0)
           if (activeA !== activeB) return activeA - activeB
           const settingsA = settingsOf(a.provider)
           const settingsB = settingsOf(b.provider)

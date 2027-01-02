@@ -1,14 +1,21 @@
-/** 044：会话粘性路由参数（/admin/api/settings/session 的单一真源，与 config.js 默认值对齐）。 */
+/** 044：会话粘性路由参数与默认值（/admin/api/settings/session、config.js、SessionAffinity 共用）。 */
+
+export const SESSION_DEFAULTS = Object.freeze({
+  sessionActiveMs: 5 * 60 * 1000,
+  sessionTtlMs: 30 * 60 * 1000,
+  sessionMaxSpend: 0,
+  sessionMaxRequests: 0,
+})
 
 export const SESSION_SETTINGS = {
   id: 'session',
   label: '会话粘性路由',
   note: '纯内存：重启清零。活跃窗内多会话错峰占槽；粘性期回来自动粘回原账号/渠道。',
   items: [
-    { key: 'sessionActiveMs', env: 'CBG_SESSION_ACTIVE_MS', label: '活跃占槽窗口', unit: 'ms', min: 0, max: 24 * 3600 * 1000, fallback: 5 * 60 * 1000, note: '最近多久内有请求的会话视为活跃，新会话会避开其占用账号' },
-    { key: 'sessionTtlMs', env: 'CBG_SESSION_TTL_MS', label: '会话粘性时长', unit: 'ms', min: 0, max: 24 * 3600 * 1000, fallback: 30 * 60 * 1000, note: '多久内回来的老会话仍优先粘回原账号/渠道' },
-    { key: 'sessionMaxSpend', env: 'CBG_SESSION_MAX_SPEND', label: '单会话积分上限', unit: '积分', min: 0, max: 1_000_000, fallback: 0, note: '0 = 不限；达到后自动解绑换号并重置计数' },
-    { key: 'sessionMaxRequests', env: 'CBG_SESSION_MAX_REQUESTS', label: '单会话请求上限', unit: '轮', min: 0, max: 100_000, fallback: 0, note: '0 = 不限；达到后自动解绑换号并重置计数' },
+    { key: 'sessionActiveMs', env: 'CBG_SESSION_ACTIVE_MS', label: '活跃占槽窗口', unit: 'ms', min: 0, max: 24 * 3600 * 1000, fallback: SESSION_DEFAULTS.sessionActiveMs, note: '最近多久内有请求的会话视为活跃，新会话会避开其占用账号' },
+    { key: 'sessionTtlMs', env: 'CBG_SESSION_TTL_MS', label: '会话粘性时长', unit: 'ms', min: 0, max: 24 * 3600 * 1000, fallback: SESSION_DEFAULTS.sessionTtlMs, note: '多久内回来的老会话仍优先粘回原账号/渠道' },
+    { key: 'sessionMaxSpend', env: 'CBG_SESSION_MAX_SPEND', label: '单会话积分上限', unit: '积分', min: 0, max: 1_000_000, fallback: SESSION_DEFAULTS.sessionMaxSpend, note: '0 = 不限；达到后自动解绑换号并重置计数' },
+    { key: 'sessionMaxRequests', env: 'CBG_SESSION_MAX_REQUESTS', label: '单会话请求上限', unit: '轮', min: 0, max: 100_000, fallback: SESSION_DEFAULTS.sessionMaxRequests, note: '0 = 不限；达到后自动解绑换号并重置计数' },
   ],
 }
 
