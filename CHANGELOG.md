@@ -1,3 +1,11 @@
+## [1.21.0] - 2027-01-02
+
+### Added / 新增
+
+- Windows 托盘动态悬浮提示（048）：托盘图标悬停与右键菜单首行直接显示在线账号数与当前活跃会话数（复用每 5 秒 `/health` 探活，零新增请求，内置 63 字符安全截断）。 · Dynamic Windows tray tooltip (048): tray hover text and top status menu item now show live enabled/total accounts and active sessions by reusing the 5-second `/health` poll (zero extra requests, capped at 63 chars).
+- 积分包 T-2 天到期企微提醒与总览告警横幅（048）：复用本地余额与商汤台账缓存（零新增上游探测），在每日台账/启动预热后将 48 小时内到期的启用账号汇总为单条企业微信提醒并按北京时间按日去重；管理台总览页顶部新增条件渲染的告警横幅，发现临期积分、需重登/受限账号或熔断渠道时置顶提示并一键跳转账号池。 · T-2 day credit-expiry WeCom alert and Overview alert banner (048): reuses cached buddy balances and raccoon ledgers (no extra upstream probes) to send one deduplicated daily WeCom summary for enabled accounts expiring within 48 hours; adds a conditional alert banner above Overview KPIs surfacing expiring points, relogin/restricted accounts, or tripped channels with a one-click jump to Accounts.
+- 用量分组表「缓存命中」列（048）：按模型 / 渠道 / 租户 / 按天分组时直接展示 `cacheHitTokens / promptTokens` 命中率（0 分母显示 `—`）。 · Usage grouped table cache-hit column (048): displays `cacheHitTokens / promptTokens` hit rate across model, provider, tenant, and day groupings (`—` when zero).
+
 ## [1.20.0] - 2027-01-02
 
 ### Added / 新增
