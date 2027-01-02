@@ -1,3 +1,13 @@
+## [1.19.0] - 2027-01-02
+
+### Added / 新增
+
+- 推理档位可见可调（045）：`/v1/models` 为各渠道与 Combo 输出推理档位——商汤小浣熊按模型 thinking 档位表推导 `efforts`（`canDisable` 含 `off`，`level_1..5` → `minimal/low/medium/high/max`），CodeBuddy 对支持推理的模型输出 `low/medium/high/max`（`/v3/config` 若下发档位字段则优先采用），SenseNova 按上游 `supports_reasoning` 或兜底规则标注并输出 `low/medium/high`，Combo 取启用主成员 `efforts` 交集（规范顺序，空交集退回三档，含不支持推理成员时不挂）。 · Reasoning efforts surfaced (045): `/v1/models` now reports `efforts` per channel and Combo — Raccoon derives them from the model's `thinking` table (`canDisable` adds `off`, `level_1..5` → `minimal/low/medium/high/max`), CodeBuddy reports `low/medium/high/max` for reasoning models (or the upstream-declared list when `/v3/config` provides one), SenseNova follows `supports_reasoning` or a fallback list with `low/medium/high`, and Combos take the intersection of enabled primary members' efforts (canonical order, empty intersection falls back to three tiers, none when a primary member doesn't reason).
+
+### Fixed / 修复
+
+- 极端档位归一与 Responses 回显（045）：CodeArts 将 `minimal` 归一为 `low` 再查档位表，CodeBuddy 下发前把 `minimal→low`、`xhigh→max`；`/v1/responses` 的 `response.reasoning.effort` 改为回显本次实际生效的对外标准档位名（商汤私有 `level_N` 折算标准名，`on`/未知值回显 `null`，模型不支持推理时不再硬填 `medium`），用量表 reasoning 列照旧记渠道真实值；CodeBuddy 关闭思考（`thinking: { type: 'disabled' }` / `enable_thinking: false`）恢复记 `off`。 · Extreme-effort normalization and Responses echo (045): CodeArts maps `minimal` to `low` before consulting its per-model table, CodeBuddy normalizes `minimal→low` and `xhigh→max` before sending upstream; `/v1/responses` now echoes the effective standard effort name in `response.reasoning.effort` (Raccoon's private `level_N` is mapped to the standard name, `on`/unknown become `null`, and `medium` is no longer forced when the model doesn't reason), while the usage table keeps the channel's real value; CodeBuddy's thinking-off forms (`thinking: { type: 'disabled' }` / `enable_thinking: false`) are recorded as `off` again.
+
 ## [1.18.0] - 2027-01-02
 
 ### Added / 新增
