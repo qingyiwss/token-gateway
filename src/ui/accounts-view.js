@@ -27,6 +27,7 @@ async function loadAccounts() {
   void refreshActiveSessions()
   // 总览页 KPI 里的「可用账号」也来自这份账号列表，数据到了要重绘一次
   if (typeof renderOverviewKpis === 'function') renderOverviewKpis()
+  if (typeof renderOverviewSessions === 'function') renderOverviewSessions()
   if (payload.billsPending === true) {
     scheduleBillsRecheck()
   } else {

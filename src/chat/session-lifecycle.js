@@ -76,9 +76,9 @@ export function createSessionTracker(affinity, { sessionKey = null, tenantId = '
       })
       return binding
     },
-    succeed(creditDelta = 0) {
+    succeed(creditDelta = 0, tokensDelta = 0) {
       if (activeToken === null) return null
-      binding = affinity.addSpend(sessionKey, creditDelta, Date.now(), activeToken)
+      binding = affinity.addSpend(sessionKey, creditDelta, Date.now(), activeToken, tokensDelta)
       return binding
     },
     abandon() {

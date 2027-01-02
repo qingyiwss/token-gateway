@@ -6,6 +6,12 @@
 const OVERVIEW_EXPIRING_WINDOW_MS = 3 * 86400000
 const OVERVIEW_ALERT_EXPIRING_WINDOW_MS = 2 * 86400000
 
+/** 会话 token 千分位格式化（不依赖 locale）。 */
+function ovFmtTokens(n) {
+  const value = Math.max(0, Math.round(Number(n) || 0))
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
 /** 北京时间 YYYY-MM-DD。 */
 function ovDayKey(ms = Date.now()) {
   return new Date(ms + 8 * 3600000).toISOString().slice(0, 10)
@@ -233,6 +239,7 @@ function renderOverviewSessions() {
   const host = $('ovSessions')
   if (!host) return
   const sessions = state.overview.sessions || []
+  const accounts = Array.isArray(state.accounts) ? state.accounts : []
   const hint = $('ovSessionsHint')
   if (hint) {
     hint.textContent = sessions.length > 0
@@ -255,14 +262,18 @@ function renderOverviewSessions() {
     const target = String(s.routeTarget || s.model || '—')
     const provider = String(s.provider || '—')
     const model = String(s.model || '—')
+    const acc = accounts.find(item => String(item?.id ?? '') === String(s.accountId ?? ''))
+    const nickname = String(acc?.nickname ?? '').trim()
+    const accountLabel = nickname ? `${s.provider || acc?.provider || 'buddy'} · ${nickname}` : String(s.accountId || '—')
+    const requestCells = Number(s.requests ?? 0) + ' 次 / ' + Number(s.spend ?? 0).toFixed(2) + ' 分' + (Number(s.tokens ?? 0) > 0 ? ' · ' + ovFmtTokens(s.tokens) + ' tok' : '')
     return `<tr>
       <td><span class="mono" title="${escapeHtml(String(s.sessionKey || ''))}">${escapeHtml(String(s.keyPreview || s.sessionKey || ''))}</span></td>
       <td><span class="mono">${escapeHtml(target)}</span></td>
       <td>${escapeHtml(provider)}<div class="muted cell-sub mono">${escapeHtml(model)}</div></td>
-      <td class="muted mono">${escapeHtml(String(s.accountId || '—'))}</td>
+      <td class="muted" title="${escapeHtml(String(s.accountId || ''))}"><span class="mono">${escapeHtml(accountLabel)}</span></td>
       <td>${badges.join(' ')}</td>
       <td class="num" title="${s.expiresAt ? escapeHtml(new Date(s.expiresAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })) : ''}">${escapeHtml(fmtTtl(s.ttlRemainingMs))}</td>
-      <td class="num">${Number(s.requests ?? 0)} 次<div class="muted cell-sub">${Number(s.spend ?? 0).toFixed(2)}</div></td>
+      <td class="num">${escapeHtml(requestCells)}</td>
       <td class="cell-actions"><button data-session-unbind="${escapeHtml(String(s.sessionKey || ''))}">解绑</button></td>
     </tr>`
   }).join('')

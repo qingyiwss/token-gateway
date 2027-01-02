@@ -25,7 +25,7 @@ import { createServer } from '../src/server.js'
 
 const SESSION_ROW_KEYS = [
   'sessionKey', 'keyPreview', 'tenantId', 'routeTarget', 'provider', 'model', 'accountId',
-  'active', 'activeInFlight', 'requests', 'spend', 'lastSeenAt', 'expiresAt', 'ttlRemainingMs',
+  'active', 'activeInFlight', 'requests', 'spend', 'tokens', 'lastSeenAt', 'expiresAt', 'ttlRemainingMs',
 ]
 
 function fakeProvider(id) {
@@ -177,6 +177,19 @@ test('list(now)：只有在途租约（尚无绑定）的新会话也出现在�
   assert.deepEqual(affinity.list(1050), [], '租约释放且无绑定后消失')
 })
 
+test('addSpend(tokensDelta) 累加会话 tokens（list 返回）', () => {
+  const affinity = new SessionAffinity({ activeWindowMs: 100, stickyTtlMs: 60000 })
+  const key = 't050|m|tok-session'
+  affinity.bind(key, { provider: 'buddy', model: 'm', accountId: 'acc-1' }, 1000)
+  affinity.addSpend(key, 1.5, 1100, null, 1200)
+  affinity.addSpend(key, 0.5, 1200, null, 800)
+  const row = affinity.list(1300).find(item => item.sessionKey === key)
+  assert.ok(row !== undefined)
+  assert.equal(row.tokens, 2000, 'tokens 累加')
+  assert.equal(row.spend, 2, 'spend 不受影响')
+  assert.equal(row.requests, 1)
+})
+
 test('GET /admin/api/sessions：返回 stats 与 sessions；DELETE 支持 URL 编码键（含冒号/斜杠）', async () => {
   const ctx = await setupServer()
   try {
@@ -184,6 +197,8 @@ test('GET /admin/api/sessions：返回 stats 与 sessions；DELETE 支持 URL �
     const plainKey = 't047|flash|plain-key'
     const trickyKey = 'tenant:1|combo/团队/a b|c:sess/1'
     affinity.bind(plainKey, { provider: 'raccoon', model: 'flash', accountId: 'acc-1', tenantId: 'tenant:1', routeTarget: 'combo/团队/a b' }, Date.now())
+    affinity.addSpend(plainKey, 0, Date.now(), null, 3456)
+    affinity.addSpend(plainKey, 0, Date.now(), null, 1000)
     affinity.bind(trickyKey, { provider: 'raccoon', model: 'flash', accountId: 'acc-2', tenantId: 'tenant:1', routeTarget: 'combo/团队/a b' }, Date.now())
 
     const listResponse = await fetch(`${ctx.base}/admin/api/sessions`, ctx.admin)
@@ -193,9 +208,12 @@ test('GET /admin/api/sessions：返回 stats 与 sessions；DELETE 支持 URL �
     assert.equal(payload.stats.activeSessions, 2)
     assert.equal(payload.stats.stickySessions, 2)
     assert.equal(payload.sessions.length, 2)
-    assert.ok(payload.sessions.some(s => s.sessionKey === plainKey))
+    const plainRow = payload.sessions.find(s => s.sessionKey === plainKey)
+    assert.ok(plainRow !== undefined)
+    assert.equal(plainRow.tokens, 4456, 'addSpend(tokensDelta) 累加后由接口返回')
     const trickyRow = payload.sessions.find(s => s.sessionKey === trickyKey)
     assert.ok(trickyRow !== undefined, '特殊字符 key 原样可查')
+    assert.equal(trickyRow.tokens, 0, '未记账的会话 tokens 默认 0')
     assert.equal(trickyRow.tenantId, 'tenant:1')
     assert.equal(trickyRow.routeTarget, 'combo/团队/a b')
     assert.equal(trickyRow.accountId, 'acc-2')

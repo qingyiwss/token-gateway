@@ -145,6 +145,7 @@ export class SessionAffinity {
       lastSeenAt: lease.at,
       spent: 0,
       requests: 0,
+      tokens: 0,
       tenantId: lease.meta?.tenantId ?? '',
       routeTarget: lease.meta?.routeTarget ?? '',
     }
@@ -236,6 +237,7 @@ export class SessionAffinity {
           lastSeenAt: now,
           spent: delta,
           requests: 1,
+          tokens: 0,
           tenantId: String(tenantId || existing?.tenantId || previousMeta?.tenantId || ''),
           routeTarget: String(routeTarget || existing?.routeTarget || previousMeta?.routeTarget || ''),
         }
@@ -289,7 +291,7 @@ export class SessionAffinity {
   }
 
   /** 请求结束时补记真实消耗，不重复计一次请求轮数。 */
-  addSpend(key, creditDelta = 0, now = Date.now(), token = null) {
+  addSpend(key, creditDelta = 0, now = Date.now(), token = null, tokensDelta = 0) {
     const entry = this.#bindings.get(key)
     if (entry === undefined) return null
     if (now - entry.lastSeenAt > this.#config.stickyTtlMs) {
@@ -304,7 +306,13 @@ export class SessionAffinity {
         || !sameTarget(lease, entry)) return entry
     }
     const delta = finiteNonNegative(creditDelta, 0)
-    const next = { ...entry, spent: entry.spent + delta, lastSeenAt: now }
+    const tokenIncrement = finiteNonNegative(tokensDelta, 0)
+    const next = {
+      ...entry,
+      spent: entry.spent + delta,
+      tokens: (entry.tokens ?? 0) + tokenIncrement,
+      lastSeenAt: now,
+    }
     this.#bindings.delete(key)
     this.#bindings.set(key, next)
     this.#bindingCommitted.set(key, (this.#bindingCommitted.get(key) ?? 0) + 1)
@@ -471,6 +479,7 @@ export class SessionAffinity {
         activeInFlight: leaseCount,
         requests: binding?.requests ?? 0,
         spend: binding?.spent ?? 0,
+        tokens: binding?.tokens ?? 0,
         lastSeenAt,
         expiresAt,
         ttlRemainingMs: Math.max(0, expiresAt - now),

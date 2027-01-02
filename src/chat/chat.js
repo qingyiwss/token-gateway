@@ -340,7 +340,10 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
       // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
       pool.noteSpend(picked.account.id, outcome.credit ?? 0)
       if (tracker !== null) {
-        if (outcome.ok === true) tracker.succeed(outcome.credit ?? 0)
+        if (outcome.ok === true) {
+          const totalTokens = (Number(outcome.promptTokens ?? 0) || 0) + (Number(outcome.completionTokens ?? 0) || 0)
+          tracker.succeed(outcome.credit ?? 0, totalTokens)
+        }
         else if (outcome.clientAborted !== true) tracker.abandon()
       }
       log(`[chat] model=${model} account=${picked.account.nickname} stream=${wantsStream}`)

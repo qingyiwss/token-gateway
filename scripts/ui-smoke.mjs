@@ -45,7 +45,9 @@ const raccoonAccounts = [
   // 036：200114 账号级永久限制 → 已停用 + 可展开看错误码与描述
   { id: 'raccoon-b', nickname: '商汤乙', provider: 'raccoon', enabled: false, restrictedUntil: 0, restrictedErrorCode: 200114, restrictedReason: '当前请求无权访问模型服务', restrictedAt: now - 60000, balance: null },
 ]
-let accountSet = buddyAccounts
+// 050：总览页活跃会话按 accountId 查昵称，默认账号桩同时含 buddy 与 raccoon 两组。
+const allAccounts = [...buddyAccounts, ...raccoonAccounts]
+let accountSet = allAccounts
 // 036：明细行的错误码/描述要能展开看到；client_aborted 用中性 info 标签。
 const usageRows = [
   { ts: now - 2000, tenantId: 't1', client: 'smoke', provider: 'raccoon', account: '商汤甲', model: 'sn-test', reasoning: null, ok: true, status: 200, errorKind: null, errorCode: null, errorMessage: null, ms: 120, promptTokens: 3, completionTokens: 2, credit: 0 },
@@ -67,8 +69,8 @@ const usageSummary = { requests: 3, ok: 2, failed: 1, credit: 1.75, promptTokens
 let importBody = null
 // 047：总览页活跃会话粘性/占槽表 —— GET /sessions 返回 2 条，DELETE 从列表移除。
 const sessionList = [
-  { sessionKey: 't1|combo/sn-test|sess-alpha', keyPreview: 't1|combo…alpha', tenantId: 't1', routeTarget: 'combo/sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-a', active: true, activeInFlight: 1, requests: 3, spend: 12.5, lastSeenAt: now - 1000, expiresAt: now + 7200000, ttlRemainingMs: 7200000 },
-  { sessionKey: 't1|sn-test|sess-beta', keyPreview: 't1|sn-tes…-beta', tenantId: 't1', routeTarget: 'sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-b', active: false, activeInFlight: 0, requests: 1, spend: 0, lastSeenAt: now - 600000, expiresAt: now + 3600000, ttlRemainingMs: 3600000 },
+  { sessionKey: 't1|combo/sn-test|sess-alpha', keyPreview: 't1|combo…alpha', tenantId: 't1', routeTarget: 'combo/sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-a', active: true, activeInFlight: 1, requests: 3, spend: 12.5, tokens: 12450, lastSeenAt: now - 1000, expiresAt: now + 7200000, ttlRemainingMs: 7200000 },
+  { sessionKey: 't1|sn-test|sess-beta', keyPreview: 't1|sn-tes…-beta', tenantId: 't1', routeTarget: 'sn-test', provider: 'raccoon', model: 'sn-test', accountId: 'raccoon-z', active: false, activeInFlight: 0, requests: 1, spend: 0, lastSeenAt: now - 600000, expiresAt: now + 3600000, ttlRemainingMs: 3600000 },
 ]
 let sessionDeleteCount = 0
 // 桩不能手写形状：直接走服务端同一个 readChannelSettings()，否则真实响应加了字段
@@ -303,6 +305,13 @@ await evaluate("document.querySelector('#nav button[data-view=\"overview\"]').cl
 await waitFor("document.querySelectorAll('#ovChannels .health-item').length >= 3", 4000)
 const ovSessionsReady = await waitFor("document.querySelectorAll('#ovSessions tbody tr').length === 2", 4000)
 check('总览页活跃会话表渲染 2 条绑定', ovSessionsReady)
+const ovSessionRows = await evaluate("JSON.stringify(Array.from(document.querySelectorAll('#ovSessions tbody tr')).map(tr => ({ text: tr.textContent, account: tr.children[3]?.textContent || '', accountTitle: tr.children[3]?.getAttribute('title') || '', usage: tr.children[6]?.textContent || '' })))")
+const ovSessionRowValues = JSON.parse(String(ovSessionRows.value || '[]'))
+const ovFriendlyRow = ovSessionRowValues.find(row => row.account.includes('raccoon · 商汤甲'))
+check('活跃会话绑定账号列显示「渠道 · 昵称」并在 title 保留原始 ID', !!ovFriendlyRow && ovFriendlyRow.accountTitle === 'raccoon-a', String(ovSessionRows.value).slice(0, 300))
+check('活跃会话「请求 / 消耗」列展示会话累计 tokens', !!ovFriendlyRow && ovFriendlyRow.usage.includes('3 次 / 12.50 分') && ovFriendlyRow.usage.includes('12,450 tok'), ovFriendlyRow ? ovFriendlyRow.usage : 'row missing')
+const ovFallbackRow = ovSessionRowValues.find(row => row.account.includes('raccoon-z'))
+check('找不到账号昵称时回退显示原始 accountId', !!ovFallbackRow && ovFallbackRow.accountTitle === 'raccoon-z', String(ovSessionRows.value).slice(0, 300))
 const ovSessionTags = await evaluate("JSON.stringify(Array.from(document.querySelectorAll('#ovSessions tbody tr')).map(tr => tr.textContent))")
 check('会话行带活跃/粘性状态与剩余 TTL', String(ovSessionTags.value).includes('活跃') && String(ovSessionTags.value).includes('粘性') && String(ovSessionTags.value).includes('小时'), String(ovSessionTags.value).slice(0, 200))
 const ovBeforeRows = await evaluate("document.querySelectorAll('#ovSessions tbody tr').length")
@@ -380,6 +389,8 @@ check('ESC 可关闭添加账号抽屉', loginClosed)
 // 验证账号行「N 活跃会话」徽章与点击跳回总览（结束后再移除，避免影响后续断言）。
 sessionList.push({ sessionKey: 't1|glm-5.3|sess-gamma', keyPreview: 't1|glm-5…gamma', tenantId: 't1', routeTarget: 'glm-5.3', provider: 'buddy', model: 'glm-5.3', accountId: 'buddy-a', active: true, activeInFlight: 1, requests: 2, spend: 3.5, lastSeenAt: now - 500, expiresAt: now + 7200000, ttlRemainingMs: 7200000 })
 accountSet = buddyAccounts
+await evaluate('void loadAccounts()')
+await sleep(200)
 await evaluate("document.querySelector('#nav button[data-view=\"accounts\"]').click(); 1")
 await waitFor("document.querySelectorAll('#accounts tr').length > 3")
 const sessBadgeReady = await waitFor("!!document.querySelector('#accounts tr td') && String(state.overview.sessions || []).length > 0", 4000)
