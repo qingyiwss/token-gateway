@@ -7,6 +7,12 @@ function channelName(id) {
     ?? pid
 }
 
+/** 千分位格式化。手写而不用 toLocaleString：数字分组不该依赖运行环境的 locale。 */
+function fmtTokens(n) {
+  const value = Math.max(0, Math.round(Number(n) || 0))
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
 function usageRangeMs() {
   const days = Number($('usageRange').value)
   if (days === 0) return {}
@@ -23,6 +29,7 @@ async function loadUsage() {
   const [summaryResult, recentResult] = await Promise.allSettled([
     api(`/usage?${params}`),
     api('/usage/recent?limit=20'),
+    loadUsageWindow(),
   ])
   if (summaryResult.status === 'fulfilled') renderUsage(summaryResult.value)
   else $('usageGroups').innerHTML = `<div class="empty">查询失败：${escapeHtml(summaryResult.reason?.message ?? summaryResult.reason)}</div>`
@@ -33,9 +40,14 @@ function renderUsage(data) {
   const s = data.summary || {}
   const lat = data.latency || {}
   const rate = s.requests > 0 ? ((s.ok / s.requests) * 100).toFixed(1) : '—'
+  const promptTokens = Number(s.promptTokens ?? 0)
+  const totalTokens = promptTokens + Number(s.completionTokens ?? 0)
+  const hitRate = promptTokens > 0 ? ((Number(s.cacheHitTokens ?? 0) / promptTokens) * 100).toFixed(0) : null
   $('usageKpi').innerHTML = `
     <div><b>${s.requests ?? 0}</b><span>请求数</span></div>
     <div><b>${rate}${s.requests ? '%' : ''}</b><span>成功率</span></div>
+    <div><b>${fmtTokens(totalTokens)}</b><span>tokens</span></div>
+    <div><b>${hitRate === null ? '—' : hitRate + '%'}</b><span>缓存命中率</span></div>
     <div><b>${Number(s.credit ?? 0).toFixed(2)}</b><span>credit</span></div>
     <div><b>${lat.p95 === null || lat.p95 === undefined ? '—' : lat.p95 + 'ms'}</b><span>P95 延迟</span></div>`
 
@@ -51,19 +63,107 @@ function renderUsage(data) {
     const barWidth = Math.round((g.requests / max) * 100)
     // 按渠道分组时把 provider id 换成人能看懂的渠道名
     const label = groupBy === 'provider' ? channelName(g.key) : (g.key || '(空)')
+    const tokens = Number(g.promptTokens ?? 0) + Number(g.completionTokens ?? 0)
     return `<tr>
       <td class="mono">${escapeHtml(label)}</td>
       <td>${g.requests}</td>
       <td>${g.ok}</td>
       <td>${g.failed > 0 ? `<span class="tag bad">${g.failed} (${failRate.toFixed(0)}%)</span>` : '0'}</td>
+      <td class="muted">${fmtTokens(tokens)}</td>
       <td class="muted">${Number(g.credit).toFixed(2)}</td>
       <td style="width:130px"><div style="background:var(--accent);height:6px;border-radius:3px;width:${barWidth}%"></div></td>
     </tr>`
   }).join('')
   $('usageGroups').innerHTML = `<table>
-    <tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>credit</th><th></th></tr>
+    <tr><th>分组</th><th>请求</th><th>成功</th><th>失败</th><th>tokens</th><th>credit</th><th></th></tr>
     ${rows}</table>`
 }
+
+// ── SenseNova 滚动窗口 ──────────────────────────────────
+// 官方「每 5 小时刷新」不是滑动窗口：按固定时刻切换，锚点 08:47（用户实测）。
+// 边界 = 08:47 + k×5h，本窗口从「最近一个边界」算起，到下次边界重置。
+const WINDOW_5H_CAP = 120000
+const WINDOW_7D_CAP = 1200000
+const WINDOW_ANCHOR_MINUTES = 8 * 60 + 47
+const WINDOW_STEP_MS = 5 * 3600_000
+
+function windowStartMs(now = Date.now()) {
+  const MS = 3600_000
+  // 北京时间当天零点（+08:00，无夏令时）
+  const dayStart = Math.floor((now + 8 * MS) / 86400000) * 86400000 - 8 * MS
+  let anchor = dayStart + WINDOW_ANCHOR_MINUTES * 60_000
+  while (anchor + WINDOW_STEP_MS <= now) anchor += WINDOW_STEP_MS
+  while (anchor > now) anchor -= WINDOW_STEP_MS
+  return anchor
+}
+
+function tokensOfSummary(summary) {
+  return Number(summary?.promptTokens ?? 0) + Number(summary?.completionTokens ?? 0)
+}
+
+async function loadUsageWindow() {
+  const panel = $('usageWindowPanel')
+  if (!panel) return
+  const now = Date.now()
+  const start = windowStartMs(now)
+  // 两个窗口各查一次：不从「范围」下拉继承，窗口口径是固定的。
+  const [winRes, weekRes] = await Promise.allSettled([
+    api(`/usage?provider=sensenova&from=${start}&to=${now}&groupBy=model`),
+    api(`/usage?provider=sensenova&from=${now - 7 * 86400000}&to=${now}&groupBy=model`),
+  ])
+  if (winRes.status !== 'fulfilled' || weekRes.status !== 'fulfilled') { panel.hidden = true; return }
+  const win = winRes.value
+  const week = weekRes.value
+  if ((win.summary?.requests ?? 0) === 0 && (week.summary?.requests ?? 0) === 0) { panel.hidden = true; return }
+  panel.hidden = false
+  renderUsageWindow(win, week, start)
+}
+
+function windowBar(label, used, cap) {
+  const pct = Math.min(100, (used / cap) * 100)
+  return `<div style="margin:0 0 12px">
+    <div class="muted" style="font-size:12.5px;margin-bottom:4px">${escapeHtml(label)} · 已用 ${fmtTokens(used)} / ${fmtTokens(cap)}（${pct.toFixed(1)}%）</div>
+    <div style="background:rgba(127,127,127,.18);height:8px;border-radius:4px;overflow:hidden">
+      <div style="width:${pct.toFixed(1)}%;height:8px;background:var(--accent)"></div>
+    </div>
+  </div>`
+}
+
+function renderUsageWindow(win, week, start) {
+  const fmt = ms => new Date(ms).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+  const winTokens = tokensOfSummary(win.summary)
+  const weekTokens = tokensOfSummary(week.summary)
+  const promptTokens = Number(win.summary?.promptTokens ?? 0)
+  const hitRate = promptTokens > 0 ? ((Number(win.summary?.cacheHitTokens ?? 0) / promptTokens) * 100).toFixed(0) + '%' : '—'
+  $('usageWindowKpi').innerHTML = `
+    <div><b>${fmtTokens(winTokens)}</b><span>本窗口 tokens</span></div>
+    <div><b>${fmtTokens(weekTokens)}</b><span>近 7 天 tokens</span></div>
+    <div><b>${hitRate}</b><span>本窗口缓存命中率</span></div>
+    <div><b>${fmt(start + WINDOW_STEP_MS)}</b><span>下次重置（北京）</span></div>`
+  $('usageWindowBars').innerHTML =
+    windowBar(`本 5 小时窗口（自 ${fmt(start)} 起）`, winTokens, WINDOW_5H_CAP)
+    + windowBar('近 7 天（滚动近似）', weekTokens, WINDOW_7D_CAP)
+
+  // 模型贡献：两次查询按模型合并。
+  const models = new Map()
+  for (const g of win.groups ?? []) models.set(g.key, { win: tokensOfSummary(g), week: 0 })
+  for (const g of week.groups ?? []) {
+    const row = models.get(g.key) ?? { win: 0, week: 0 }
+    row.week = tokensOfSummary(g)
+    models.set(g.key, row)
+  }
+  const rows = [...models.entries()]
+    .sort((a, b) => (b[1].week - a[1].week) || (b[1].win - a[1].win))
+    .slice(0, 8)
+  $('usageWindowModels').innerHTML = rows.length === 0 ? '' : `<table>
+    <tr><th>模型</th><th>本窗口 tokens</th><th>近 7 天 tokens</th></tr>
+    ${rows.map(([model, row]) => `<tr>
+      <td class="mono">${escapeHtml(model)}</td>
+      <td class="muted">${fmtTokens(row.win)}</td>
+      <td class="muted">${fmtTokens(row.week)}</td>
+    </tr>`).join('')}</table>`
+}
+
 
 /**
  * 036：明细结果列。失败时标签本身保持原样（点开才看详情）：

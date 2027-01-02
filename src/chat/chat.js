@@ -423,7 +423,12 @@ export async function handleChat(ctx, req, res, body, tenant) {
         break
       }
 
-      const risk = classifyHighRisk(Number(error?.status ?? 0), String(error?.rawBody ?? error?.message ?? ''))
+      // 041：适配器已判定为「滚动窗口软限流」（SensenovaError.softRate）时，不能走
+      // classifyHighRisk 的「429 无重置时间 → 渠道级永久熔断」兜底——那条规则是给
+      // 「说不清多久的硬限制」用的，软限流交给下面的 rate_limited 分支做组级冷却。
+      const risk = error?.softRate === true
+        ? { highRisk: false, reason: '', code: Number(error?.code ?? 0) }
+        : classifyHighRisk(Number(error?.status ?? 0), String(error?.rawBody ?? error?.message ?? ''))
       if (risk.highRisk && channelStore !== null) {
         const channelId = String(picked.account.provider ?? 'buddy')
         await channelStore.trip(channelId, {

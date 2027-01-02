@@ -103,6 +103,8 @@ export function classifySensenovaError(status, bodyText) {
         resetAtMs: Date.now() + RPS_COOLDOWN_MS, scope: 'group', rawBody: raw,
       })
       error.accountRateLimited = true
+      // 041：滚动窗口软限流——不是渠道级故障，上层不要走「429 无重置时间→永久熔断」兜底。
+      error.softRate = true
       return error
     }
     if (TPM_PATTERN.test(message) || RPM_PATTERN.test(message)) {
@@ -111,12 +113,18 @@ export function classifySensenovaError(status, bodyText) {
         resetAtMs: Date.now() + TPM_COOLDOWN_MS, scope: 'group', rawBody: raw,
       })
       error.modelRateLimited = true
+      // 041：`resource pool tpm exhausted` 属 B 类滚动窗口 429（429-analysis 314 条样本），
+      // 几秒~几十秒恢复；标 softRate 让 chat.js 跳过渠道级高危兜底。
+      error.softRate = true
       return error
     }
-    return new SensenovaError(message || 'HTTP 429', {
+    const error = new SensenovaError(message || 'HTTP 429', {
       status, code, kind: 'rate_limited', retryable: true,
       resetAtMs: Date.now() + UNKNOWN_429_COOLDOWN_MS, scope: 'group', rawBody: raw,
     })
+    // 041：未识别的 429 也按软限流处理（30 秒冷却 + 换号），不永久熔断渠道。
+    error.softRate = true
+    return error
   }
 
   if (status >= 500) {
@@ -129,18 +137,31 @@ export function classifySensenovaError(status, bodyText) {
   })
 }
 
-/** 发一次对话请求。OpenAI 兼容，请求体直传；返回原始 Response 交给 relay。 */
+/**
+ * 发一次对话请求。OpenAI 兼容，请求体直传；返回原始 Response 交给 relay。
+ *
+ * 上游的用量（usage）只在流式最后一帧下发，所以这里强制 `stream:true`；
+ * 客户端要不要流式由 relay 决定（非流式时它会把 SSE 聚合成一个 JSON）。
+ * `include_usage` 官方默认已开，但显式写出来——上游哪天改默认值，
+ * 用量不能跟着悄悄变成 0。
+ */
 export async function sensenovaChat(credential, body, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const controller = signal !== undefined && signal !== null
     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs)
+
+  const wire = {
+    ...(body ?? {}),
+    stream: true,
+    stream_options: { ...(body?.stream_options ?? {}), include_usage: true },
+  }
 
   let response
   try {
     response = await fetch(`${SENSENOVA_BASE}/chat/completions`, {
       method: 'POST',
       headers: apiHeaders(credential),
-      body: JSON.stringify(body ?? {}),
+      body: JSON.stringify(wire),
       signal: controller,
     })
   } catch (error) {

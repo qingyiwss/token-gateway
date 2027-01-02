@@ -539,6 +539,7 @@ export function queryUsage(db, filter = {}) {
   const params = []
 
   if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (filter.provider) { where.push('provider = ?'); params.push(String(filter.provider)) }
   if (filter.model) { where.push('model = ?'); params.push(String(filter.model)) }
   if (filter.account) { where.push('account = ?'); params.push(String(filter.account)) }
   if (filter.client) { where.push('client = ?'); params.push(String(filter.client)) }
@@ -588,7 +589,12 @@ export function queryUsage(db, filter = {}) {
   `).all(...params)
 
   const summary = db.prepare(`
-    SELECT COUNT(*) n, SUM(ok) ok_count, SUM(credit) credit
+    SELECT COUNT(*) n,
+           SUM(ok) ok_count,
+           SUM(credit) credit,
+           SUM(prompt_tokens) pt,
+           SUM(completion_tokens) ct,
+           SUM(cache_hit_tokens) hit
     FROM usage ${whereSql}
   `).get(...params)
 
@@ -598,6 +604,9 @@ export function queryUsage(db, filter = {}) {
       ok: Number(summary?.ok_count ?? 0),
       failed: Number(summary?.n ?? 0) - Number(summary?.ok_count ?? 0),
       credit: Number(summary?.credit ?? 0),
+      promptTokens: Number(summary?.pt ?? 0),
+      completionTokens: Number(summary?.ct ?? 0),
+      cacheHitTokens: Number(summary?.hit ?? 0),
     },
     groups: rows.map(row => ({
       key: String(row.grp ?? ''),
@@ -621,6 +630,7 @@ export function latencyPercentiles(db, filter = {}) {
   const where = []
   const params = []
   if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (filter.provider) { where.push('provider = ?'); params.push(String(filter.provider)) }
   if (Number.isFinite(filter.from)) { where.push('ts >= ?'); params.push(Number(filter.from)) }
   if (Number.isFinite(filter.to)) { where.push('ts <= ?'); params.push(Number(filter.to)) }
   if (filter.okOnly !== false) where.push('ok = 1')
@@ -655,6 +665,7 @@ export function listRecent(db, { limit = 50, beforeId = null, filter = {} } = {}
   const params = []
   if (beforeId !== null && Number.isFinite(beforeId)) { where.push('id < ?'); params.push(Number(beforeId)) }
   if (filter.tenantId) { where.push('tenant_id = ?'); params.push(String(filter.tenantId)) }
+  if (filter.provider) { where.push('provider = ?'); params.push(String(filter.provider)) }
   if (filter.model) { where.push('model = ?'); params.push(String(filter.model)) }
   if (filter.account) { where.push('account = ?'); params.push(String(filter.account)) }
   if (Number.isFinite(filter.from)) { where.push('ts >= ?'); params.push(Number(filter.from)) }

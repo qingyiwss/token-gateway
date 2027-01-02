@@ -79,7 +79,7 @@ function paintChannelWarning() {
           ${escapeHtml(String(c.reason || '触发高危错误').slice(0, 200))}
         </div>
         <div class="muted" style="font-size:11.5px;margin-top:4px">
-          ${c.errorCode ? `错误码 ${c.errorCode} · ` : ''}${c.triggeredAt ? '触发于 ' + fmtAgo(c.triggeredAt) : ''}
+          ${c.errorCode ? `错误码 ${c.errorCode} · ` : ''}${channelTripWhen(c)}
           ${c.occurrences > 1 ? ` · 重复 ${c.occurrences} 次` : ''}${c.until ? ' · 到期自动恢复，也可手动解除' : ''}
         </div>
       </div>
@@ -89,6 +89,18 @@ function paintChannelWarning() {
   host.querySelectorAll('button[data-clear-channel]').forEach(button => {
     button.onclick = () => clearChannelTrip(button.dataset.clearChannel, button)
   })
+}
+
+/**
+ * 熔断时间文案：triggeredAt 是首次触发（重复触发不刷新），lastSeenAt 是最近一次。
+ * 只有一次时显示「触发于 X」；重复触发时以最近一次为主，括号里保留首次。
+ */
+function channelTripWhen(c) {
+  const seen = Number(c.lastSeenAt ?? 0)
+  const first = Number(c.triggeredAt ?? 0)
+  if (!(first > 0)) return ''
+  if (!(seen > 0) || seen === first) return '触发于 ' + fmtAgo(first)
+  return `最近触发 ${fmtAgo(seen)}（首次 ${fmtAgo(first)}）`
 }
 
 /** 相对时间：1796879000000 -> "2 小时前"。 */

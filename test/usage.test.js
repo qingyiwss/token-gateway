@@ -181,6 +181,29 @@ test('聚合：不接受调用方直接传列名（防注入）', () => {
   closeUsageDb(db)
 })
 
+test('用量按渠道过滤：只统计指定 provider', () => {
+  const { db } = freshDb()
+  const now = Date.now()
+  recordUsage(db, { ts: now, rid: 'a1', tenantId: 't', provider: 'buddy', model: 'auto', account: 'x', ok: true, status: 200, ms: 1, promptTokens: 10, completionTokens: 5 })
+  recordUsage(db, { ts: now, rid: 'a2', tenantId: 't', provider: 'sensenova', model: 'deepseek-flash', account: 'y', ok: true, status: 200, ms: 1, promptTokens: 100, completionTokens: 50 })
+  recordUsage(db, { ts: now, rid: 'a3', tenantId: 't', provider: 'sensenova', model: 'glm-5.3', account: 'y', ok: true, status: 200, ms: 1, promptTokens: 200, completionTokens: 100 })
+
+  const only = queryUsage(db, { provider: 'sensenova' })
+  assert.equal(only.summary.requests, 2)
+  assert.equal(only.summary.promptTokens, 300)
+  assert.equal(only.summary.completionTokens, 150)
+
+  const grouped = queryUsage(db, { provider: 'sensenova', groupBy: 'model' })
+  assert.equal(grouped.groups.length, 2)
+  const byKey = Object.fromEntries(grouped.groups.map(g => [g.key, g]))
+  assert.equal(byKey['deepseek-flash'].promptTokens, 100)
+  // 分组汇总也要带 token 与缓存命中（面板 KPI/百分比直接从 summary 取）
+  assert.equal(grouped.summary.promptTokens, 300)
+  assert.equal(grouped.summary.completionTokens, 150)
+  assert.equal(grouped.summary.cacheHitTokens, 0)
+  closeUsageDb(db)
+})
+
 test('延迟分位只统计成功请求', () => {
   const { db } = freshDb()
   const now = Date.now()

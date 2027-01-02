@@ -441,6 +441,7 @@ if (tenantMatch !== null) {
 if (sub === '/usage' && method === 'GET') {
   const filter = {
     tenantId: url.searchParams.get('tenant') ?? undefined,
+    provider: url.searchParams.get('provider') ?? undefined,
     model: url.searchParams.get('model') ?? undefined,
     account: url.searchParams.get('account') ?? undefined,
     client: url.searchParams.get('client') ?? undefined,
@@ -464,6 +465,7 @@ if (sub === '/usage/recent' && method === 'GET') {
     beforeId: url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null,
     filter: {
       tenantId: url.searchParams.get('tenant') ?? undefined,
+      provider: url.searchParams.get('provider') ?? undefined,
       model: url.searchParams.get('model') ?? undefined,
       failOnly: url.searchParams.get('failOnly') === '1',
     },
@@ -754,6 +756,7 @@ if (sub === '/channels' && method === 'GET') {
         reason: hit?.reason ?? null,
         errorCode: hit?.errorCode ?? null,
         triggeredAt: hit?.triggeredAt ?? null,
+        lastSeenAt: hit?.lastSeenAt ?? null,
         sample: hit?.sample ?? null,
         occurrences: hit?.occurrences ?? 0,
         until: Number(hit?.until ?? 0) || null,

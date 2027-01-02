@@ -213,6 +213,8 @@ test('015 直连：全渠道账号都在窗口内受限 → 自动暂停并返�
     assert.equal(raccoon.disabled, true)
     assert.equal(raccoon.autoPaused, true)
     assert.equal(raccoon.until, hit.until)
+    assert.equal(raccoon.triggeredAt, hit.triggeredAt)
+    assert.equal(raccoon.lastSeenAt, hit.lastSeenAt, '管理台能拿到最近一次触发时刻（首次 triggeredAt 不刷新）')
   } finally {
     await ctx.close()
   }

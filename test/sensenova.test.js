@@ -38,6 +38,7 @@ test('429 rps：账号级冷却，1 秒，同组共享', () => {
   assert.equal(error.kind, 'rate_limited')
   assert.equal(error.scope, 'group')
   assert.equal(error.accountRateLimited, true)
+  assert.equal(error.softRate, true, '041：滚动窗口软限流，不参与渠道永久熔断')
   assert.ok(error.resetAtMs - Date.now() <= 1_100)
   assert.equal(error.retryable, true)
 })
@@ -48,12 +49,14 @@ test('429 tpm：只锁当前模型，5 秒起', () => {
   assert.equal(error.scope, 'group')
   assert.equal(error.modelRateLimited, true)
   assert.equal(error.accountRateLimited, undefined)
+  assert.equal(error.softRate, true, '041：滚动窗口软限流，不参与渠道永久熔断')
   assert.ok(error.resetAtMs - Date.now() <= 5_100)
 })
 
 test('429 额度墙：标 quota，按结算时刻恢复', () => {
   const error = classifySensenovaError(429, JSON.stringify({ error: { message: '额度不足，请充值后再试' } }))
   assert.equal(error.quota, true)
+  assert.equal(error.softRate, undefined, '额度墙走 quota 语义，不是软限流')
   assert.equal(error.scope, 'group')
   assert.equal(error.kind, 'rate_limited')
 })
@@ -62,7 +65,20 @@ test('429 未识别：30 秒冷却 + 换号', () => {
   const error = classifySensenovaError(429, 'too many requests')
   assert.equal(error.kind, 'rate_limited')
   assert.equal(error.scope, 'group')
+  assert.equal(error.softRate, true)
   assert.ok(error.resetAtMs - Date.now() <= 30_100)
+})
+
+test('041 真实 429 文案：resource pool tpm exhausted 是软限流，不是额度墙', () => {
+  // 2026-12-29 线上/本地实测：type 里带 quota_exceeded_error，但语义是滚动窗口 TPM。
+  const error = classifySensenovaError(429, JSON.stringify({
+    error: { message: 'resource pool tpm exhausted', type: 'quota_exceeded_error', code: '8' },
+  }))
+  assert.equal(error.kind, 'rate_limited')
+  assert.equal(error.softRate, true)
+  assert.equal(error.quota, undefined, '不能被当成额度墙')
+  assert.equal(error.modelRateLimited, true)
+  assert.ok(error.resetAtMs - Date.now() <= 5_100)
 })
 
 test('401/403 归为 auth（可换号并记失败）；4xx 不重试；5xx 可重试', () => {
@@ -78,7 +94,7 @@ test('401/403 归为 auth（可换号并记失败）；4xx 不重试；5xx 可�
 
 // ── 请求构造 ────────────────────────────────────────────────
 
-test('chat：Bearer + OpenAI 兼容直传，返回原始 Response', async () => {
+test('chat：Bearer + OpenAI 兼容直传；强制 stream + include_usage', async () => {
   const seen = {}
   const restore = stubFetch(async (url, init) => {
     seen.url = String(url)
@@ -91,7 +107,29 @@ test('chat：Bearer + OpenAI 兼容直传，返回原始 Response', async () => 
     assert.equal(response.status, 200)
     assert.equal(seen.url, 'https://token.sensenova.cn/v1/chat/completions')
     assert.equal(seen.headers.Authorization, 'Bearer sk-test')
-    assert.deepEqual(seen.body, { model: 'deepseek-flash', messages: [], stream: true })
+    assert.deepEqual(seen.body, {
+      model: 'deepseek-flash',
+      messages: [],
+      stream: true,
+      stream_options: { include_usage: true },
+    })
+  } finally { restore() }
+})
+
+test('chat：客户端非流式也强制流式，stream_options 已有键不丢', async () => {
+  const seen = {}
+  const restore = stubFetch(async (url, init) => {
+    seen.body = JSON.parse(init.body)
+    return new Response('data: {}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  })
+  try {
+    await sensenovaChat(
+      { api_key: 'sk-test' },
+      { model: 'glm-5.3', messages: [], stream: false, stream_options: { foo: 1, include_usage: false } },
+    )
+    // 用量是网关自己的账本：客户端关掉 include_usage 也必须是 true，否则统计不到。
+    assert.equal(seen.body.stream, true)
+    assert.deepEqual(seen.body.stream_options, { foo: 1, include_usage: true })
   } finally { restore() }
 })
 

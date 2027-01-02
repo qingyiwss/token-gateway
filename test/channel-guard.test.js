@@ -474,3 +474,55 @@ test('034 R5 combo：raccoon 403 第 2 个号暂停渠道，回落 buddy 成员�
     await ctx.close()
   }
 })
+
+test('041 软限流：适配器标 softRate 的 429 只冷账号/模型，不熔渠道', async () => {
+  const ctx = await setup({
+    accountsPerProvider: 2,
+    providers: ['sensenova'],
+    providerChat: async () => {
+      const error = upstreamError({
+        status: 429,
+        kind: 'rate_limited',
+        retryable: true,
+        message: 'resource pool tpm exhausted',
+        rawBody: JSON.stringify({ error: { message: 'resource pool tpm exhausted', type: 'quota_exceeded_error', code: '8' } }),
+      })
+      error.softRate = true
+      error.resetAtMs = Date.now() + 5_000
+      error.scope = 'group'
+      throw error
+    },
+  })
+  try {
+    const { status, body } = await chat(ctx, 'sensenova-model')
+    assert.equal(status, 429, JSON.stringify(body))
+    assert.notEqual(body.error.code, 'channel_tripped', '软限流不能熔渠道')
+    assert.equal((await ctx.channelStore.list()).length, 0, '不写渠道熔断状态')
+    const state = await ctx.store.read()
+    for (const account of state.accounts) {
+      assert.ok((account.limits?.['sensenova-model'] ?? 0) > Date.now(), '账号模型冷却已写')
+    }
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('041 对照组：同样 429 但未标 softRate → 仍按无重置时间高危兜底熔断渠道', async () => {
+  const ctx = await setup({
+    accountsPerProvider: 1,
+    providers: ['sensenova'],
+    providerChat: async () => {
+      throw upstreamError({ status: 429, kind: 'rate_limited', retryable: true, message: 'resource pool tpm exhausted' })
+    },
+  })
+  try {
+    const { status, body } = await chat(ctx, 'sensenova-model')
+    assert.equal(status, 502, JSON.stringify(body))
+    assert.equal(body.error.code, 'channel_tripped')
+    const channels = await ctx.channelStore.list()
+    assert.equal(channels.length, 1)
+    assert.equal(channels[0].id, 'sensenova')
+  } finally {
+    await ctx.close()
+  }
+})

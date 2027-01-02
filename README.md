@@ -159,6 +159,9 @@ key 无效           → 401（不记录，无法归属）
 
 **不记录** prompt 正文与响应正文。
 
+SenseNova（日日新）渠道对上游强制流式并显式带 `stream_options.include_usage`：上游只在流式最后一帧给 usage，不这么做这条渠道的 token 数永远是 0。用量页因此多一块「SenseNova 滚动窗口」：5 小时窗口（官方按固定时刻切换，锚点在 08:47）对照 120,000 上限，近 7 天滚动对照 1,200,000 上限。**token 数不是积分**，块里只是上限参考。
+
+
 调用方可以带 `X-Client-Name` 头标记来源（如同一租户下的不同 agent）；
 响应头会返回 `X-Request-Id`，与记录里的 `rid` 对应。
 
@@ -173,6 +176,9 @@ GET /admin/api/usage?tenant=agent-a
 
 # 最近的失败请求
 GET /admin/api/usage/recent?failOnly=1&limit=50
+
+# 只看某个渠道（如 sensenova）的用量
+GET /admin/api/usage?provider=sensenova&groupBy=model
 
 # 导出 CSV
 GET /admin/api/usage/export
