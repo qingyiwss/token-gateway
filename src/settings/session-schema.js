@@ -15,9 +15,11 @@ export const SESSION_SETTINGS = {
 const BY_KEY = new Map(SESSION_SETTINGS.items.map(item => [item.key, item]))
 
 function sourceOf(item, stored) {
-  if (item.env !== null && process.env[item.env] !== undefined && process.env[item.env] !== '') return 'env'
-  if (stored?.[item.key] === undefined) return 'default'
-  return stored[item.key] === item.fallback ? 'default' : 'config'
+  const envValue = item.env !== null ? process.env[item.env] : undefined
+  if (envValue !== undefined && envValue !== '' && Number.isFinite(Number(envValue)) && Number(envValue) >= 0) return 'env'
+  const storedValue = stored?.[item.key]
+  if (storedValue === undefined || storedValue === null || storedValue === '' || !Number.isFinite(Number(storedValue)) || Number(storedValue) < 0) return 'default'
+  return Number(storedValue) === item.fallback ? 'default' : 'config'
 }
 
 export async function readSessionSettings(config) {

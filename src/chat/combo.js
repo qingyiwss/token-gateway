@@ -21,6 +21,7 @@ import { notifyWebhook } from '../breaker.js'
 import { isClientAbort, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
 import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
+import { createSessionTracker } from './session-lifecycle.js'
 import {
   capacityRetryDelaysOf,
   observeSuspect,
@@ -53,8 +54,8 @@ export function orderPrimaryMembers(combo, catalog, pool, options = {}) {
       : Infinity
     return {
       member,
-      freeRank: free && usable ? 0 : (free ? 2 : 1),
-      expireAt: Number.isFinite(expireAt) ? expireAt : Infinity,
+      freeRank: free && usable ? 0 : 1,
+      expireAt: usable && Number.isFinite(expireAt) ? expireAt : Infinity,
       active: Number(activeCounts?.get?.(memberKeyOf(member.provider, member.model)) ?? 0),
     }
   })
@@ -216,13 +217,9 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const catalog = await models?.listModels?.().catch(() => []) ?? []
   // 044：频控之外的会话粘性。老会话把绑定成员排最前；新会话按
   // 免费可用 → 最快过期 → 活跃占用少 → 权重排序主通道。
-  let binding = affinity !== null && sessionKey !== null ? affinity.get(sessionKey) : null
-  let overLimitAvoidId = null
-  if (binding !== null && affinity.isOverLimit(binding)) {
-    overLimitAvoidId = binding.accountId
-    affinity.unbind(sessionKey)
-    binding = null
-  }
+  const tracker = createSessionTracker(affinity, { sessionKey, tenantId: tenant.id, routeTarget: model })
+  let binding = tracker?.binding ?? null
+  const overLimitAvoidId = tracker?.avoidAccountId ?? null
   let planOptions = {}
   if (binding === null) {
     // 044：Combo 新会话排序只读缓存；先异步预热渠道设置/账号快照，排序本身仍同步。
@@ -319,12 +316,12 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
       }
 
       const pickOpts = { signal }
-      if (affinity !== null && sessionKey !== null) {
-        pickOpts.sessionAffinity = {
+      if (tracker !== null) {
+        pickOpts.sessionAffinity = tracker.pickOptions({
           preferredAccountId: boundHere !== null && !tried.has(boundHere.accountId) ? boundHere.accountId : null,
           avoidAccountId: boundHere === null ? overLimitAvoidId : null,
-          activeAccountCounts: affinity.activeAccountCounts(step.provider, Date.now(), sessionKey),
-        }
+          provider: step.provider,
+        })
       }
       const picked = await pool.pick(step.model, tried, step.provider, pickOpts)
       if (picked === null) {
@@ -349,19 +346,10 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         }
         break
       }
+      if (tracker !== null) tracker.adopt(picked)
       tried.add(picked.account.id)
       lastProvider = step.provider
       lastAccount = picked.account.nickname
-      if (affinity !== null && sessionKey !== null) {
-        affinity.reserve(sessionKey, {
-          tenantId: tenant.id,
-          routeTarget: model,
-          provider: step.provider,
-          model: step.model,
-          accountId: picked.account.id,
-        })
-      }
-
       try {
         // ⚠️ 必须把 body.model 换成成员的真实模型 ID。
         //
@@ -398,15 +386,8 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
         }
         // 上游已接受请求：在向下游输出前先落粘性绑定，避免客户端收到响应后
         // 立刻发下一轮时早于 bind。真实消耗结束后补记。
-        if (affinity !== null && sessionKey !== null) {
-          affinity.bind(sessionKey, {
-            provider: step.provider,
-            model: step.model,
-            accountId: picked.account.id,
-            creditDelta: 0,
-            tenantId: tenant.id,
-            routeTarget: model,
-          })
+        if (tracker !== null) {
+          tracker.bind({ provider: step.provider, model: step.model, accountId: picked.account.id })
         }
         let outcome
         try {
@@ -420,16 +401,16 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             } : {}),
           })
         } catch (error) {
-          if (affinity !== null && sessionKey !== null) affinity.unbind(sessionKey)
+          if (tracker !== null) tracker.abandon()
           throw error
         }
         await pool.reportSuccess(picked.account.id, step.model).catch(() => null)
 
         // 031：把这次真实消耗记进槽位的 spent（buddy 的 SSE 带 usage.credit）。
         pool.noteSpend(picked.account.id, outcome.credit ?? 0)
-        if (affinity !== null && sessionKey !== null) {
-          if (outcome.ok === true) affinity.addSpend(sessionKey, outcome.credit ?? 0)
-          else if (outcome.clientAborted !== true) affinity.unbind(sessionKey)
+        if (tracker !== null) {
+          if (outcome.ok === true) tracker.succeed(outcome.credit ?? 0)
+          else if (outcome.clientAborted !== true) tracker.abandon()
         }
         log(`[combo] ${name} -> ${step.provider}/${step.model} account=${picked.account.nickname}`)
         // 036：客户端主动断开记 client_aborted（ok=1、status 499），不算上游失败。
@@ -454,11 +435,11 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
           reasoning: effectiveReasoning(provider, memberBody),
         })
         pool.release(picked.account.id)
-        if (affinity !== null && sessionKey !== null) affinity.release(sessionKey)
+        if (tracker !== null) tracker.finish()
         return
       } catch (error) {
         pool.release(picked.account.id)
-        if (affinity !== null && sessionKey !== null) affinity.release(sessionKey)
+        if (tracker !== null) tracker.finish()
         // 036：客户端在上游返回响应头之前断开（provider.chat 的 fetch 被 abort，抛裸 AbortError）
         // → client_aborted，不进 restricted / observeSuspect / classifyHighRisk。
         if (isClientAbort(signal, error)) {

@@ -59,7 +59,8 @@ export function memberKeyOf(provider, model) {
 
 export class SessionAffinity {
   #bindings = new Map()
-  #pending = new Map()
+  #leases = new Map()
+  #nextLease = 0
   #config = { ...DEFAULTS }
 
   constructor(options = {}) {
@@ -77,6 +78,12 @@ export class SessionAffinity {
     for (const [key, entry] of this.#bindings) {
       if (entry.lastSeenAt + this.#config.stickyTtlMs < Date.now()) this.#bindings.delete(key)
     }
+    for (const [key, leases] of this.#leases) {
+      for (const [token, lease] of leases) {
+        if (lease.at + this.#config.stickyTtlMs < Date.now()) leases.delete(token)
+      }
+      if (leases.size === 0) this.#leases.delete(key)
+    }
     return this
   }
 
@@ -89,34 +96,46 @@ export class SessionAffinity {
     })
   }
 
+  /** 取该会话最新的、未过粘性期的在途租约；顺带清理过期租约。 */
+  #latestLease(key, now) {
+    const leases = this.#leases.get(key)
+    if (leases === undefined) return null
+    let latest = null
+    for (const [token, lease] of leases) {
+      if (now - lease.at > this.#config.stickyTtlMs) {
+        leases.delete(token)
+        continue
+      }
+      if (latest === null || lease.at >= latest.at) latest = lease
+    }
+    if (leases.size === 0) this.#leases.delete(key)
+    return latest
+  }
+
+  #viewOfLease(lease) {
+    return {
+      accountId: lease.accountId,
+      provider: lease.provider,
+      model: lease.model,
+      lastSeenAt: lease.at,
+      spent: 0,
+      requests: 0,
+      tenantId: lease.meta?.tenantId ?? '',
+      routeTarget: lease.meta?.routeTarget ?? '',
+    }
+  }
+
   get(key, now = Date.now()) {
     if (key === null || key === undefined) return null
     const entry = this.#bindings.get(key)
-    if (entry === undefined) {
-      // 同一会话的首轮请求尚在等待上游时，用 pending 占位视图保证并发的
-      // 第二轮仍首选同一账号（满载时排队），而不是立刻跳到别的账号。
-      const pending = this.#pending.get(key)
-      if (pending === undefined) return null
-      if (now - pending.at > this.#config.stickyTtlMs) {
-        this.#pending.delete(key)
-        return null
-      }
-      return {
-        accountId: pending.accountId,
-        provider: pending.provider,
-        model: pending.model,
-        lastSeenAt: pending.at,
-        spent: 0,
-        requests: 0,
-        tenantId: pending.meta?.tenantId ?? '',
-        routeTarget: pending.meta?.routeTarget ?? '',
-      }
-    }
-    if (now - entry.lastSeenAt > this.#config.stickyTtlMs) {
+    if (entry !== undefined) {
+      if (now - entry.lastSeenAt <= this.#config.stickyTtlMs) return entry
       this.#bindings.delete(key)
-      return null
     }
-    return entry
+    // 同一会话的首轮请求尚在等待上游时，用请求级租约视图保证并发的
+    // 第二轮仍首选同一账号（满载时排队），而不是立刻跳到别的账号。
+    const lease = this.#latestLease(key, now)
+    return lease === null ? null : this.#viewOfLease(lease)
   }
 
   isOverLimit(entry) {
@@ -127,16 +146,17 @@ export class SessionAffinity {
     return false
   }
 
-  bind(key, { provider, model, accountId, creditDelta = 0, tenantId = '', routeTarget = '' } = {}, now = Date.now()) {
+  bind(key, { provider, model, accountId, creditDelta = 0, tenantId = '', routeTarget = '', token = null } = {}, now = Date.now()) {
     if (key === null || key === undefined) return null
     const delta = finiteNonNegative(creditDelta, 0)
     const target = { provider: String(provider ?? ''), model: String(model ?? ''), accountId: String(accountId ?? '') }
+    const lease = token === null || token === undefined ? null : this.#leases.get(key)?.get(token) ?? null
     const existing = this.get(key, now)
     const same = existing !== null
       && existing.provider === target.provider
       && existing.model === target.model
       && existing.accountId === target.accountId
-    const previousMeta = this.#pending.get(key)?.meta ?? null
+    const previousMeta = lease?.meta ?? this.#latestLease(key, now)?.meta ?? null
     const entry = same
       ? { ...existing, lastSeenAt: now, requests: existing.requests + 1, spent: existing.spent + delta }
       : {
@@ -149,7 +169,10 @@ export class SessionAffinity {
         }
     this.#bindings.delete(key)
     this.#bindings.set(key, entry)
-    this.#pending.delete(key)
+    if (lease !== null) {
+      lease.bound = true
+      lease.at = now
+    }
     while (this.#bindings.size > this.#config.maxSessions) {
       const oldest = this.#bindings.keys().next().value
       this.#bindings.delete(oldest)
@@ -157,47 +180,108 @@ export class SessionAffinity {
     return entry
   }
 
-  unbind(key) {
+  /** 强制解绑（测试/管理用）；带 token 时走单请求失败清理，不动兄弟请求的绑定。 */
+  unbind(key, token = null) {
     if (key === null || key === undefined) return
+    if (token !== null && token !== undefined) {
+      this.fail(key, token)
+      return
+    }
     this.#bindings.delete(key)
-    this.#pending.delete(key)
+    this.#leases.delete(key)
+  }
+
+  /**
+   * 触发上限解绑时调用：还有同会话请求在途就保留原绑定，避免抹掉兄弟请求的记账；
+   * 本次请求仍由调用方在本地避开旧账号。
+   */
+  dropBinding(key, now = Date.now()) {
+    if (key === null || key === undefined) return
+    if (this.#latestLease(key, now) !== null) return
+    this.#bindings.delete(key)
   }
 
   /** 请求结束时补记真实消耗，不重复计一次请求轮数。 */
-  addSpend(key, creditDelta = 0, now = Date.now()) {
-    const entry = this.get(key, now)
-    if (entry === null) return null
+  addSpend(key, creditDelta = 0, now = Date.now(), token = null) {
+    const entry = this.#bindings.get(key)
+    if (entry === undefined) return null
+    if (now - entry.lastSeenAt > this.#config.stickyTtlMs) {
+      this.#bindings.delete(key)
+      return null
+    }
     const delta = finiteNonNegative(creditDelta, 0)
     const next = { ...entry, spent: entry.spent + delta, lastSeenAt: now }
     this.#bindings.delete(key)
     this.#bindings.set(key, next)
+    if (token !== null && token !== undefined) {
+      const lease = this.#leases.get(key)?.get(token)
+      if (lease !== undefined) lease.at = now
+    }
     return next
   }
 
+  /** 为一个在途请求登记租约，返回请求级 token（由调用方在原 finally 中释放）。 */
   reserve(key, { tenantId = '', routeTarget = '', provider, model, accountId } = {}, now = Date.now()) {
-    if (key === null || key === undefined) return
-    this.#pending.set(key, {
+    if (key === null || key === undefined) return null
+    const token = `lease-${++this.#nextLease}`
+    let leases = this.#leases.get(key)
+    if (leases === undefined) {
+      leases = new Map()
+      this.#leases.set(key, leases)
+    }
+    leases.set(token, {
       accountId: String(accountId ?? ''),
       provider: String(provider ?? ''),
       model: String(model ?? ''),
       at: now,
       meta: { tenantId: String(tenantId ?? ''), routeTarget: String(routeTarget ?? '') },
+      bound: false,
     })
+    return token
   }
 
-  release(key) {
+  /** 只释放指定请求的租约；未给 token 时清空该会话所有租约（兼容旧调用）。 */
+  release(key, token = null) {
     if (key === null || key === undefined) return
-    this.#pending.delete(key)
+    const leases = this.#leases.get(key)
+    if (leases === undefined) return
+    if (token === null || token === undefined) {
+      this.#leases.delete(key)
+      return
+    }
+    leases.delete(token)
+    if (leases.size === 0) this.#leases.delete(key)
+  }
+
+  /**
+   * 单个请求失败：只清自己的租约；仅当没有同会话其它在途请求、且绑定仍是
+   * 该失败请求的目标时才清绑定（并发兄弟请求的粘性与记账不被抹掉）。
+   */
+  fail(key, token) {
+    if (key === null || key === undefined || token === null || token === undefined) return
+    const leases = this.#leases.get(key)
+    const lease = leases?.get(token) ?? null
+    if (lease !== null) {
+      leases.delete(token)
+      if (leases.size === 0) this.#leases.delete(key)
+    }
+    const binding = this.#bindings.get(key)
+    if (binding === undefined) return
+    if (lease === null) return
+    if (binding.provider !== lease.provider || binding.model !== lease.model || binding.accountId !== lease.accountId) return
+    const remaining = this.#leases.get(key)
+    if (remaining !== undefined && remaining.size > 0) return
+    this.#bindings.delete(key)
   }
 
   #targetOf(key, entry, now) {
-    const pending = this.#pending.get(key)
-    if (pending !== undefined && now - pending.at <= this.#config.activeWindowMs) {
+    const lease = this.#latestLease(key, now)
+    if (lease !== null && now - lease.at <= this.#config.activeWindowMs) {
       return {
-        accountId: pending.accountId,
-        provider: pending.provider,
-        model: pending.model,
-        routeTarget: pending.meta?.routeTarget ?? entry.routeTarget ?? '',
+        accountId: lease.accountId,
+        provider: lease.provider,
+        model: lease.model,
+        routeTarget: lease.meta?.routeTarget ?? entry.routeTarget ?? '',
         active: true,
       }
     }
@@ -211,22 +295,27 @@ export class SessionAffinity {
   }
 
   #entries(now) {
-    const keys = new Set([...this.#bindings.keys(), ...this.#pending.keys()])
+    const keys = new Set([...this.#bindings.keys(), ...this.#leases.keys()])
     const entries = []
     for (const key of keys) {
-      const entry = this.#bindings.get(key)
-      if (entry !== undefined) entries.push([key, this.#targetOf(key, entry, now)])
-      else {
-        const pending = this.#pending.get(key)
-        if (pending !== undefined && now - pending.at <= this.#config.activeWindowMs) {
-          entries.push([key, {
-            accountId: pending.accountId,
-            provider: pending.provider,
-            model: pending.model,
-            routeTarget: pending.meta?.routeTarget ?? '',
-            active: true,
-          }])
-        }
+      let entry = this.#bindings.get(key)
+      if (entry !== undefined && now - entry.lastSeenAt > this.#config.stickyTtlMs) {
+        this.#bindings.delete(key)
+        entry = undefined
+      }
+      if (entry !== undefined) {
+        entries.push([key, this.#targetOf(key, entry, now)])
+        continue
+      }
+      const lease = this.#latestLease(key, now)
+      if (lease !== null && now - lease.at <= this.#config.activeWindowMs) {
+        entries.push([key, {
+          accountId: lease.accountId,
+          provider: lease.provider,
+          model: lease.model,
+          routeTarget: lease.meta?.routeTarget ?? '',
+          active: true,
+        }])
       }
     }
     return entries

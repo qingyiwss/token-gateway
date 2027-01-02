@@ -1297,11 +1297,27 @@ export class Pool {
         if (!internal && settingsOf(provider) !== null) this.#recordPick(account.id, Date.now())
         this.#inflight.set(account.id, inflightNow + 1)
         triedFresh = true
-        const credential = await this.#ensureFresh(account)
+        // 044：会话租约必须与 inflight 同一 tick 写入（在 await 凭据续期之前），
+        // 否则并发新会话会拿到同一份 activeCounts 快照而挤到同一账号。
+        let sessionToken = null
+        if (!internal && typeof affinityOpts?.onReserve === 'function') {
+          sessionToken = affinityOpts.onReserve({ provider, model, accountId: account.id })
+        }
+        let credential = null
+        try {
+          credential = await this.#ensureFresh(account)
+        } catch (error) {
+          if (sessionToken !== null && sessionToken !== undefined) affinityOpts?.onCancel?.(sessionToken)
+          this.release(account.id)
+          throw error
+        }
         if (credential !== null) {
-          return { account, credential }
+          return sessionToken === null || sessionToken === undefined
+            ? { account, credential }
+            : { account, credential, sessionToken }
         }
         // 这个账号这次用不了，把占位还回去再试下一个。
+        if (sessionToken !== null && sessionToken !== undefined) affinityOpts?.onCancel?.(sessionToken)
         this.release(account.id)
       }
       // 试过凭据但全不可用：换号重试由上层做（tried 集合），这里不能死循环。

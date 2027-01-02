@@ -22,6 +22,7 @@ import { createServer } from '../src/server.js'
 import { SessionAffinity, deriveSessionKey, memberKeyOf } from '../src/session-affinity.js'
 import { orderPrimaryMembers } from '../src/chat/combo.js'
 import { planComboAttempts } from '../src/combo.js'
+import { readSessionSettings } from '../src/settings/session-schema.js'
 
 function sseResponse(model, text = 'ok', credit = 0) {
   const chunks = [
@@ -35,9 +36,16 @@ function sseResponse(model, text = 'ok', credit = 0) {
   })
 }
 
-function fakeProvider(providerChat, getModels) {
+function brokenSseResponse() {
+  return new Response(`data: ${JSON.stringify({ error: { message: 'stream interrupted' } })}\n\n`, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function fakeProvider(providerId, providerChat, getModels) {
   return {
-    id: 'raccoon', displayName: 'fake-raccoon', modelPrefixes: [],
+    id: providerId, displayName: `fake-${providerId}`, modelPrefixes: [],
     chat: providerChat,
     fetchModels: async () => getModels().map(m => ({ ...m })),
     fetchBalance: async () => null,
@@ -53,7 +61,7 @@ const DEFAULT_MODELS = [
   { id: 'pro', name: 'pro', object: 'model', free: false, supportsReasoning: false },
 ]
 
-async function setup({ accounts = 3, extraSettings = {}, combos = null, models = DEFAULT_MODELS, providerChat = null } = {}) {
+async function setup({ accounts = 3, providerId = 'raccoon', extraSettings = {}, combos = null, models = DEFAULT_MODELS, providerChat = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-session-'))
   const store = new Store(path.join(dir, 'accounts.json'))
   const letters = 'ABCDEFGH'
@@ -61,7 +69,7 @@ async function setup({ accounts = 3, extraSettings = {}, combos = null, models =
   for (let i = 0; i < accounts; i += 1) {
     entries.push(toAccountEntry(
       { access_token: `tok-${i}`, refresh_token: '', expires_at: String(Date.now() + 6 * 3600_000), nickname: letters[i], user_id: `uid-${i}` },
-      { nickname: letters[i], provider: 'raccoon' },
+      { nickname: letters[i], provider: providerId },
     ))
   }
   await store.mutate(state => ({ ...state, accounts: entries }))
@@ -91,7 +99,7 @@ async function setup({ accounts = 3, extraSettings = {}, combos = null, models =
     return sseResponse(body.model, 'ok')
   })
   __clearProviders()
-  registerProvider(fakeProvider(async (credential, body, opts) => chat(credential, body, opts), () => models))
+  registerProvider(fakeProvider(providerId, async (credential, body, opts) => chat(credential, body, opts), () => models))
   const srv = createServer({ config, pool, store, usageDb, comboStore, channelStore, log: () => {} })
   srv.primeKeys(settings)
   await srv.listen()
@@ -108,12 +116,12 @@ async function setup({ accounts = 3, extraSettings = {}, combos = null, models =
   }
 }
 
-async function chat(ctx, { model = 'flash', session = null, text = 'hi' } = {}) {
+async function chat(ctx, { model = 'flash', session = null, text = 'hi', stream = false } = {}) {
   const headers = { authorization: `Bearer ${ctx.key}`, 'content-type': 'application/json' }
   if (session !== null) headers['x-session-id'] = session
   return fetch(`${ctx.base}/v1/chat/completions`, {
     method: 'POST', headers,
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: text }] }),
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: text }], ...(stream ? { stream: true } : {}) }),
   })
 }
 
@@ -209,7 +217,6 @@ function entriesToken(ctx, accountId) {
 test('044 活跃窗：单会话并发只排队不跳号', async () => {
   const ctx = await setup({
     accounts: 3,
-    extraSettings: { raccoonMaxConcurrency: 1 },
     providerChat: async (credential, body) => {
       ctx.calls.push({ token: credential.access_token, model: body.model })
       await new Promise(resolve => setTimeout(resolve, 60))
@@ -267,6 +274,45 @@ test('044 失败改绑：绑定账号 429 后立刻换号并把新账号写回�
     const entry = ctx.srv.affinity.get(keyOf('s1'))
     assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[2].token).id)
   } finally { await ctx.close() }
+})
+
+test('044 失败改绑：402 额度耗尽与 buddy 风控受限后都换号并写回绑定', async () => {
+  for (const failure of ['quota', 'restricted']) {
+    const ctx = await setup({
+      accounts: 3,
+      providerId: failure === 'restricted' ? 'buddy' : 'raccoon',
+      providerChat: async (credential, body) => {
+        const n = ctx.calls.length
+        ctx.calls.push({ token: credential.access_token, model: body.model })
+        if (n === 1) {
+          const error = new Error(failure === 'quota' ? 'insufficient credit' : 'restricted account')
+          if (failure === 'quota') {
+            error.kind = 'rate_limited'
+            error.status = 402
+            error.retryable = true
+            error.quota = true
+            error.resetAtMs = Date.now() + 24 * 3600_000
+          } else {
+            error.kind = 'restricted'
+            error.status = 403
+            error.retryable = false
+            error.code = 11140
+          }
+          throw error
+        }
+        return sseResponse(body.model, 'ok')
+      },
+    })
+    try {
+      assert.equal((await chat(ctx, { session: 's1' })).status, 200, `${failure}：首轮落在账号 A`)
+      assert.equal((await chat(ctx, { session: 's1' })).status, 200, `${failure}：失败后换号成功`)
+      assert.equal(ctx.calls.length, 3)
+      assert.equal(ctx.calls[0].token, ctx.calls[1].token, `${failure}：第二轮先尝试原绑定账号`)
+      assert.notEqual(ctx.calls[0].token, ctx.calls[2].token, `${failure}：失败后换号`)
+      const entry = ctx.srv.affinity.get(keyOf('s1'))
+      assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[2].token).id)
+    } finally { await ctx.close() }
+  }
 })
 
 test('044 模型切换：同一会话切到另一模型立即启用新绑定，不被旧模型锁死', async () => {
@@ -333,7 +379,10 @@ test('044 Combo 主成员：免费优先 → 最快过期优先 → 兜底计划
   let freeUsable = true
   const pool = {
     hasUsableAccount: provider => provider !== 'pfree' || freeUsable,
-    earliestExpireAt: provider => provider === 'p7' ? now + 7 * 86400_000 : provider === 'p2' ? now + 2 * 86400_000 : now + 30 * 86400_000,
+    earliestExpireAt: provider => {
+      if (provider === 'pfree' && !freeUsable) return Infinity
+      return provider === 'p7' ? now + 7 * 86400_000 : provider === 'p2' ? now + 2 * 86400_000 : now + 30 * 86400_000
+    },
   }
   const order = orderPrimaryMembers(combo, catalog, pool, { now, activeCounts: new Map(), random: () => 0 })
   assert.deepEqual(order.map(m => m.provider), ['pfree', 'p2', 'p7'], '免费可用时最优先，其余最快过期优先；不包含备用')
@@ -405,6 +454,160 @@ test('044 会话参数：管理接口读写、校验、环境变量只读与恢�
     assert.equal(invalid.status, 400)
     assert.ok((await invalid.json()).errors.length > 0)
   } finally { await ctx.close() }
+})
+
+test('044 会话参数来源：非法环境变量不冒充 env，按实际生效的 stored/default 显示', async () => {
+  const previous = process.env.CBG_SESSION_ACTIVE_MS
+  process.env.CBG_SESSION_ACTIVE_MS = 'abc'
+  try {
+    const snapshot = await readSessionSettings({
+      load: async () => ({ sessionActiveMs: 300000 }),
+      stored: async () => ({}),
+    })
+    assert.equal(snapshot.items.find(item => item.key === 'sessionActiveMs').source, 'default')
+    process.env.CBG_SESSION_ACTIVE_MS = '600000'
+    const fromEnv = await readSessionSettings({
+      load: async () => ({ sessionActiveMs: 600000 }),
+      stored: async () => ({}),
+    })
+    assert.equal(fromEnv.items.find(item => item.key === 'sessionActiveMs').source, 'env')
+  } finally {
+    if (previous === undefined) delete process.env.CBG_SESSION_ACTIVE_MS
+    else process.env.CBG_SESSION_ACTIVE_MS = previous
+  }
+})
+
+test('044 请求级租约：同会话并发只释放自己的 token，兄弟请求的绑定、计数与占用保留', () => {
+  const affinity = new SessionAffinity({ activeWindowMs: 1000, stickyTtlMs: 5000 })
+  const key = 't|m|s'
+  const target = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const t1 = affinity.reserve(key, target, 1000)
+  const t2 = affinity.reserve(key, target, 1001)
+  assert.notEqual(t1, t2)
+  assert.equal(affinity.get(key, 1002).accountId, 'A')
+  assert.equal(affinity.activeAccountCounts('p', 1002, key).get('A'), undefined)
+  assert.equal(affinity.activeAccountCounts('p', 1002, null).get('A'), 1, '同一会话两个并发只占一个活跃槽')
+  affinity.bind(key, { ...target, creditDelta: 0, token: t1 }, 1100)
+  affinity.bind(key, { ...target, creditDelta: 0, token: t2 }, 1110)
+  assert.equal(affinity.addSpend(key, 3, 1120, t2).spent, 3)
+  affinity.fail(key, t1)
+  const kept = affinity.get(key, 1130)
+  assert.equal(kept.accountId, 'A', '兄弟在途时一条失败不清绑定')
+  assert.equal(kept.requests, 2)
+  assert.equal(kept.spent, 3)
+  affinity.release(key, t2)
+  assert.equal(affinity.get(key, 1140).accountId, 'A', '成功请求结束只释放租约，绑定保留')
+
+  const singleKey = 't|m|single'
+  const t3 = affinity.reserve(singleKey, target, 1200)
+  affinity.bind(singleKey, { ...target, token: t3 }, 1210)
+  affinity.fail(singleKey, t3)
+  assert.equal(affinity.get(singleKey, 1220), null, '唯一在途请求失败才清绑定')
+
+  const firstKey = 't|m|first'
+  const u1 = affinity.reserve(firstKey, target, 1300)
+  const u2 = affinity.reserve(firstKey, target, 1301)
+  affinity.release(firstKey, u1)
+  assert.equal(affinity.get(firstKey, 1302).accountId, 'A', '绑定前失败只释放自己的 pending 租约')
+  affinity.release(firstKey, u2)
+  assert.equal(affinity.get(firstKey, 1303), null)
+})
+
+test('044 并发同会话：一条流中断不清掉另一条在途请求的绑定与真实消耗', async () => {
+  let openGate
+  const gate = new Promise(resolve => { openGate = resolve })
+  let arrivals = 0
+  const ctx = await setup({
+    accounts: 3,
+    providerChat: async (credential, body) => {
+      const callNo = ctx.calls.length + 1
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (callNo === 1) return sseResponse(body.model, 'ok', 0)
+      arrivals += 1
+      if (arrivals === 2) openGate()
+      await gate
+      return callNo === 2 ? brokenSseResponse() : sseResponse(body.model, 'ok', 5)
+    },
+  })
+  try {
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    const boundToken = ctx.calls[0].token
+    const [failed, succeeded] = await Promise.all([
+      chat(ctx, { session: 's1', stream: true }),
+      chat(ctx, { session: 's1', stream: true }),
+    ])
+    const failedText = await failed.text()
+    const succeededText = await succeeded.text()
+    assert.equal(failed.status, 200, failedText)
+    assert.equal(succeeded.status, 200, succeededText)
+    assert.match(failedText, /"error"/)
+    assert.match(succeededText, /"ok"/)
+    for (let i = 0; i < 50 && (ctx.srv.affinity.get(keyOf('s1'))?.spent ?? 0) !== 5; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.ok(entry, '兄弟请求成功后绑定仍在')
+    assert.equal(entry.accountId, ctx.entries.find(item => item.credential.access_token === boundToken).id)
+    assert.equal(entry.requests, 3, '首轮 + 两条并发各计一次请求，中断不抹计数')
+    assert.equal(entry.spent, 5, '成功兄弟的真实消耗不丢失')
+    assert.equal((await chat(ctx, { session: 's1' })).status, 200)
+    assert.equal(ctx.calls.at(-1).token, boundToken, '后续轮次继续粘原账号')
+  } finally { await ctx.close() }
+})
+
+test('044 并发同会话：一条绑定前失败不清兄弟 pending，后续请求继续等待并粘同号', async () => {
+  let openGate
+  const gate = new Promise(resolve => { openGate = resolve })
+  let releaseSecond
+  const secondGate = new Promise(resolve => { releaseSecond = resolve })
+  let arrivals = 0
+  const ctx = await setup({
+    accounts: 3,
+    providerChat: async (credential, body) => {
+      const callNo = ctx.calls.length + 1
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      if (callNo === 1) {
+        arrivals += 1
+        if (arrivals === 2) openGate()
+        await gate
+        const error = new Error('bad request before bind')
+        error.kind = 'invalid'
+        error.status = 400
+        error.retryable = false
+        throw error
+      }
+      if (callNo === 2) {
+        arrivals += 1
+        if (arrivals === 2) openGate()
+        await gate
+        await secondGate
+        return sseResponse(body.model, 'ok')
+      }
+      return sseResponse(body.model, 'ok')
+    },
+  })
+  try {
+    const first = chat(ctx, { session: 's1' })
+    const second = chat(ctx, { session: 's1' })
+    const firstResponse = await first
+    await firstResponse.text()
+    const third = chat(ctx, { session: 's1' })
+    await new Promise(resolve => setTimeout(resolve, 80))
+    releaseSecond()
+    const [secondResponse, thirdResponse] = await Promise.all([second, third])
+    assert.equal(secondResponse.status, 200)
+    assert.equal(thirdResponse.status, 200)
+    await secondResponse.text()
+    await thirdResponse.text()
+    assert.equal(ctx.calls.length, 3)
+    assert.equal(ctx.calls[1].token, ctx.calls[2].token, '兄弟与后续请求都粘同一账号，不因首次失败散开')
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.ok(entry)
+    assert.equal(entry.requests, 2)
+  } finally {
+    releaseSecond()
+    await ctx.close()
+  }
 })
 
 test('044 单槽位回归：单会话优先最快到期；全部会话过活跃窗后新会话回到最快到期账号', async () => {
