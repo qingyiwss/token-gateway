@@ -1,5 +1,13 @@
 import { getProvider, hasProvider } from '../providers/registry.js'
 
+const DEFAULT_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high'])
+/** 规范档位顺序（交集结果按此排序）。 */
+const REASONING_EFFORT_ORDER = Object.freeze(['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+function effortsOfEntry(entry) {
+  return Array.isArray(entry?.efforts) && entry.efforts.length > 0 ? entry.efforts : DEFAULT_REASONING_EFFORTS
+}
+
 /**
  * 模型目录：按 TTL 缓存，**聚合所有已注册渠道**。
  *
@@ -37,6 +45,29 @@ export function createModelCatalog(ctx) {
   }
 
   /**
+   * 组合实际支持的档位：全部启用主成员 efforts 的交集；交集为空退回默认三档。
+   * 按规范档位顺序输出，供 /v1/models 的 reasoning.efforts 透出。
+   */
+  function comboEfforts(combo, catalog) {
+    const primary = (combo.members ?? [])
+      .filter(m => m !== null && typeof m === 'object' && m.enabled !== false && m.fallbackOnly !== true)
+    if (primary.length === 0) return [...DEFAULT_REASONING_EFFORTS]
+    let intersection = null
+    for (const member of primary) {
+      const row = catalog.find(entry =>
+        String(entry.id) === String(member.model)
+        && String(entry.provider ?? '') === String(member.provider))
+      const own = new Set(effortsOfEntry(row).map(effort => String(effort).toLowerCase()))
+      intersection = intersection === null ? own : new Set([...intersection].filter(e => own.has(e)))
+    }
+    const ordered = REASONING_EFFORT_ORDER.filter(e => intersection.has(e))
+    // 规范档位按规范顺序在前；不在规范顺序表里的自定义档位按出现顺序追加在后。
+    const extras = [...intersection].filter(e => !REASONING_EFFORT_ORDER.includes(e))
+    const merged = [...ordered, ...extras]
+    return merged.length > 0 ? merged : [...DEFAULT_REASONING_EFFORTS]
+  }
+
+  /**
    * 把组合拼进模型列表。
    *
    * **不进缓存**：组合是本地数据，读它不发上游请求；而缓存会让刚建好的组合
@@ -58,6 +89,7 @@ export function createModelCatalog(ctx) {
           .filter(m => m.enabled !== false)
           .map(m => `${m.provider}/${m.model}`)
           .join(' → ')
+        const supportsReasoning = comboSupportsReasoning(combo, list)
         list.push({
           id: `combo/${combo.name}`,
           name: combo.description || combo.name,
@@ -69,7 +101,8 @@ export function createModelCatalog(ctx) {
           // 组合也要声明推理档位，否则在客户端里选不了强度。
           // 判据是「全部主成员都支持」——混一个不支持的进来，抽到它时
           // reasoning_effort 会被忽略，用户以为选了强度实际没生效。
-          supportsReasoning: comboSupportsReasoning(combo, list),
+          supportsReasoning,
+          ...(supportsReasoning ? { efforts: comboEfforts(combo, list) } : {}),
         })
       }
     } catch (error) {

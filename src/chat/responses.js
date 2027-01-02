@@ -245,13 +245,21 @@ export async function handleResponses(ctx, req, res, body, tenant) {
     createdAt: Math.floor(Date.now() / 1000),
     instructions: typeof body.instructions === 'string' && body.instructions.trim() !== '' ? body.instructions : null,
     maxOutputTokens: chat.max_tokens ?? null,
-    reasoningEffort: chat.reasoning_effort ?? 'medium',
+    // 实际生效档位由 handleChat 通过 relay opts 的 reasoningEffort 传入（来自 effectiveReasoning）；
+    // 这里先留 null，模型不支持思考时不要硬填 medium。
+    reasoningEffort: null,
     temperature: chat.temperature ?? 1,
     topP: chat.top_p ?? 1,
     user: chat.user ?? null,
   }
+  // meta.reasoningEffort 只是兜底 null；handleChat/handleComboChat 通过 opts.reasoningEffort
+  // 传入本次实际生效档位，必须优先于 meta 里的初始值。
   const relayFn = (response, targetRes, wantsStream, model, opts = {}) =>
-    relayResponses(response, targetRes, wantsStream, model, { ...opts, ...meta })
+    relayResponses(response, targetRes, wantsStream, model, {
+      ...meta,
+      ...opts,
+      reasoningEffort: opts.reasoningEffort ?? meta.reasoningEffort,
+    })
   // 044：prompt_cache_key 在协议转换时会被丢弃，必须从原始 Responses body 取会话键；
   // 原始 body 只有 input（没有 messages），取不到时交给 handleChat 用转换后的首条 user 兜底。
   const rawModel = typeof body.model === 'string' ? body.model.trim() : ''
@@ -278,6 +286,12 @@ function responsesUsage(captured, totalTokens, reasoningTokens) {
   }
 }
 
+/** 响应体的 reasoning.effort：只有本次实际生效了档位才回显；不支持思考时保持 null。 */
+function reasoningField(effort) {
+  const name = typeof effort === 'string' ? effort.trim() : ''
+  return { effort: name !== '' ? name : null, summary: null }
+}
+
 function responseObject(meta, model, status, output, usage, error, extra = {}) {
   const response = {
     id: meta.responseId,
@@ -295,7 +309,7 @@ function responseObject(meta, model, status, output, usage, error, extra = {}) {
     previous_response_id: null,
     prompt_cache_key: null,
     prompt_cache_retention: null,
-    reasoning: { effort: meta.reasoningEffort || 'medium', summary: null },
+    reasoning: reasoningField(meta.reasoningEffort),
     safety_identifier: null,
     service_tier: 'default',
     store: false,
@@ -338,6 +352,8 @@ function completedFunctionCall(state) {
 /**
  * 专用 Responses relay：直接读上游 Chat SSE，输出 Responses 对象或 SSE。
  * 与旧 relay 同签名，可被 handleChat 的 options.relay 注入。
+ * opts.reasoningEffort 不传即为 null（不默认 medium）：调用方应传本次实际生效的对外档位名
+ * （见 displayReasoningEffort），模型不支持思考时回显 null。
  */
 export async function relayResponses(response, res, wantsStream, model, opts = {}) {
   if (response === null || response === undefined || response.body === null
@@ -349,7 +365,7 @@ export async function relayResponses(response, res, wantsStream, model, opts = {
     createdAt: Number.isFinite(opts.createdAt) ? opts.createdAt : Math.floor(Date.now() / 1000),
     instructions: opts.instructions ?? null,
     maxOutputTokens: opts.maxOutputTokens ?? null,
-    reasoningEffort: opts.reasoningEffort ?? 'medium',
+    reasoningEffort: opts.reasoningEffort ?? null,
     temperature: opts.temperature ?? 1,
     topP: opts.topP ?? 1,
     user: opts.user ?? null,

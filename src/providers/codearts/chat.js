@@ -161,9 +161,12 @@ export function buildChatBody(body) {
   out.temperature = Number.isFinite(Number(raw.temperature)) ? Number(raw.temperature) : 0
   const maxTokens = Number(raw.max_tokens)
   out.max_tokens = Number.isFinite(maxTokens) && maxTokens > 0 ? Math.min(Math.floor(maxTokens), MAX_MAX_TOKENS) : DEFAULT_MAX_TOKENS
-  const spoken = typeof raw.reasoning_effort === 'string' ? raw.reasoning_effort.trim().toLowerCase() : ''
+  const rawSpoken = typeof raw.reasoning_effort === 'string' ? raw.reasoning_effort.trim().toLowerCase() : ''
+  // Codex 会发 minimal；华为白名单表没有这一档，不在白名单会被丢弃变成默认思考，
+  // 因此先归一映射为 low 再查表（xhigh / max 等表内档位不受影响）。
+  const spoken = rawSpoken === 'minimal' ? 'low' : rawSpoken
   const levels = reasoningLevelsOf(raw.model)
-  const noThinking = spoken !== '' && NO_THINKING.has(spoken)
+  const noThinking = rawSpoken !== '' && NO_THINKING.has(rawSpoken)
   let reasoningEffort = ''
   if (spoken !== '' && !noThinking && (levels.length === 0 || levels.includes(spoken))) {
     reasoningEffort = spoken

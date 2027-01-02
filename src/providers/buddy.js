@@ -16,6 +16,7 @@ import {
   pollLogin,
   refreshCredential,
   classifyError,
+  normalizeCodebuddyReasoningEffort,
   UpstreamError,
   ENDPOINT,
   API_DOMAIN,
@@ -100,6 +101,28 @@ export const buddyProvider = {
 
   classifyError(status, bodyText) {
     return classifyError(status, bodyText)
+  },
+
+  // 用量记录与 Responses 回显：记实际下发到上游的档位（minimal→low、xhigh→max）。
+  reasoningOf(body) {
+    if (body === null || typeof body !== 'object') return null
+    if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim() !== '') {
+      return normalizeCodebuddyReasoningEffort(body.reasoning_effort.trim().toLowerCase())
+    }
+    // 没有档位时按开关态记录（与网关无 reasoningOf 渠道的默认判定一致）：
+    // thinking: { type: 'disabled' } / thinking: false / enable_thinking: false → 'off'。
+    const offWords = ['off', 'none', 'disabled']
+    if (typeof body.enable_thinking === 'boolean') return body.enable_thinking ? 'on' : 'off'
+    const thinking = body.thinking
+    if (typeof thinking === 'string' && thinking.trim() !== '') {
+      return offWords.includes(thinking.trim().toLowerCase()) ? 'off' : thinking.trim().toLowerCase()
+    }
+    if (thinking !== null && typeof thinking === 'object') {
+      const type = String(thinking.type ?? '').trim().toLowerCase()
+      if (type !== '') return offWords.includes(type) ? 'off' : type
+      if (typeof thinking.enabled === 'boolean') return thinking.enabled ? 'on' : 'off'
+    }
+    return null
   },
 
   // 供 provider 层做错误判断用

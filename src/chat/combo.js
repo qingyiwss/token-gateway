@@ -20,7 +20,7 @@ import { capabilitiesOf } from '../settings/channel-capabilities.js'
 import { notifyWebhook } from '../breaker.js'
 import { isClientAbort, openAiError, sleepAbortable } from '../shared/http.js'
 import { relay } from './relay.js'
-import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
+import { withDefaultReasoning, effectiveReasoning, displayReasoningEffort } from './reasoning.js'
 import { createSessionTracker } from './session-lifecycle.js'
 import { memberKeyOf } from '../session-affinity.js'
 import {
@@ -433,6 +433,7 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
             startedAt,
             // 036：客户端断开时 relay 记 client_aborted，不再写 502 upstream_error。
             signal,
+            reasoningEffort: displayReasoningEffort(provider, memberBody),
             ...(step.provider === 'raccoon' ? {
               firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
               chunkTimeoutMs: settings.raccoonChunkTimeoutMs,

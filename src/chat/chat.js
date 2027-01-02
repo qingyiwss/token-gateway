@@ -22,7 +22,7 @@ import {
   capacityRetryDelaysOf,
   observeSuspect,
 } from './channel-guard.js'
-import { withDefaultReasoning, effectiveReasoning } from './reasoning.js'
+import { withDefaultReasoning, effectiveReasoning, displayReasoningEffort } from './reasoning.js'
 import { deriveSessionKey } from '../session-affinity.js'
 import { createSessionTracker } from './session-lifecycle.js'
 
@@ -324,6 +324,7 @@ export async function handleChat(ctx, req, res, body, tenant, options = {}) {
           startedAt,
           // 036：客户端断开（res close）要让 relay 知道，才能记 client_aborted 而不是 502。
           signal,
+          reasoningEffort: displayReasoningEffort(accountProvider, wireBody),
           ...(accountProviderId === 'raccoon' ? {
             firstTokenTimeoutMs: settings.raccoonFirstTokenTimeoutMs,
             chunkTimeoutMs: settings.raccoonChunkTimeoutMs,

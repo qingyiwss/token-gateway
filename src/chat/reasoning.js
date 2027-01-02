@@ -64,3 +64,24 @@ export function effectiveReasoning(provider, wireBody) {
   }
   return null
 }
+
+/** 对外可见的标准推理档位名（与 /v1/models 宣告的 efforts 同一套值域）。 */
+const STANDARD_REASONING_EFFORTS = new Set(['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const LEVEL_TO_STANDARD_EFFORT = { 1: 'minimal', 2: 'low', 3: 'medium', 4: 'high', 5: 'max' }
+
+/**
+ * Responses 响应 `reasoning.effort` 回显用的档位名。
+ *
+ * 与 effectiveReasoning 分开：后者是「用量列的真实值」（渠道私有口径，如 raccoon 的
+ * level_N、codearts 的 on），不能直接回给 Responses 客户端。这里把实际生效值折算成
+ * 对外标准档位名：未指定/模型不支持思考/无法折算（如 'on'）时返回 null。
+ */
+export function displayReasoningEffort(provider, wireBody) {
+  const raw = effectiveReasoning(provider, wireBody)
+  if (typeof raw !== 'string') return null
+  const name = raw.trim().toLowerCase()
+  if (name === '') return null
+  const level = /^level[_-]?(\d+)$/.exec(name)
+  if (level !== null) return LEVEL_TO_STANDARD_EFFORT[Number(level[1])] ?? null
+  return STANDARD_REASONING_EFFORTS.has(name) ? name : null
+}

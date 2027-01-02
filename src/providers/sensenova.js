@@ -17,15 +17,38 @@ import { createHash } from 'node:crypto'
 export const SENSENOVA_BASE = 'https://token.sensenova.cn/v1'
 export const SENSENOVA_PROVIDER_ID = 'sensenova'
 
+/** 标准 OpenAI /models 不带 supports_reasoning 时的默认档位。 */
+export const SENSENOVA_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high'])
+
+/** 已知不支持推理的模型清单（兜底用；上游显式返回布尔 supports_reasoning 时以上游为准）。 */
+const SENSENOVA_NON_REASONING_MODELS = Object.freeze(new Set(['sensenova-u1.6-lite']))
+
+/** 缺失 supports_reasoning 字段时按已知清单判断：除明确非推理模型外，其余均按推理模型处理。 */
+function sensenovaSupportsReasoning(id, raw) {
+  if (typeof raw === 'boolean') return raw
+  return !SENSENOVA_NON_REASONING_MODELS.has(String(id ?? '').trim().toLowerCase())
+}
+
+function sensenovaModelEntry(id, name, contextWindow) {
+  const supportsReasoning = sensenovaSupportsReasoning(id, undefined)
+  return {
+    id,
+    name,
+    contextWindow,
+    supportsReasoning,
+    ...(supportsReasoning ? { efforts: [...SENSENOVA_REASONING_EFFORTS] } : {}),
+  }
+}
+
 /** /models 不可用时的兜底目录：Token Plan 页面上列出的模型，键位名以 /models 为准。 */
 export const DEFAULT_MODELS = [
-  { id: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash Lite', contextWindow: 131072 },
-  { id: 'kimi-k3', name: 'Kimi K3', contextWindow: 131072 },
-  { id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 131072 },
-  { id: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', contextWindow: 131072 },
-  { id: 'glm-5.3', name: 'GLM 5.3', contextWindow: 131072 },
-  { id: 'sensenova-u1.6-lite', name: 'SenseNova U1.6 Lite', contextWindow: 131072 },
-  { id: 'sensenova-6.9-flash', name: 'SenseNova 6.9 Flash', contextWindow: 131072 },
+  sensenovaModelEntry('sensenova-6.8-flash-lite', 'SenseNova 6.8 Flash Lite', 131072),
+  sensenovaModelEntry('kimi-k3', 'Kimi K3', 131072),
+  sensenovaModelEntry('deepseek-flash', 'DeepSeek Flash', 131072),
+  sensenovaModelEntry('sensenova-6.8-flash', 'SenseNova 6.8 Flash', 131072),
+  sensenovaModelEntry('glm-5.3', 'GLM 5.3', 131072),
+  sensenovaModelEntry('sensenova-u1.6-lite', 'SenseNova U1.6 Lite', 131072),
+  sensenovaModelEntry('sensenova-6.9-flash', 'SenseNova 6.9 Flash', 131072),
 ]
 
 const REQUEST_TIMEOUT_MS = 300_000
@@ -196,15 +219,19 @@ export async function sensenovaFetchModels(credential) {
   if (rows.length === 0) return DEFAULT_MODELS.map(model => ({ ...model }))
   return rows
     .filter(row => typeof row?.id === 'string' && row.id !== '')
-    .map(row => ({
-      id: row.id,
-      name: typeof row.name === 'string' && row.name !== '' ? row.name : row.id,
-      contextWindow: Number.isFinite(row.context_window) ? row.context_window : undefined,
-      maxOutputTokens: Number.isFinite(row.max_output_tokens) ? row.max_output_tokens : undefined,
-      supportsImages: row.supports_images === true,
-      supportsToolCall: row.supports_tool_call !== false,
-      supportsReasoning: row.supports_reasoning === true,
-    }))
+    .map(row => {
+      const supportsReasoning = sensenovaSupportsReasoning(row.id, row.supports_reasoning)
+      return {
+        id: row.id,
+        name: typeof row.name === 'string' && row.name !== '' ? row.name : row.id,
+        contextWindow: Number.isFinite(row.context_window) ? row.context_window : undefined,
+        maxOutputTokens: Number.isFinite(row.max_output_tokens) ? row.max_output_tokens : undefined,
+        supportsImages: row.supports_images === true,
+        supportsToolCall: row.supports_tool_call !== false,
+        supportsReasoning,
+        ...(supportsReasoning ? { efforts: [...SENSENOVA_REASONING_EFFORTS] } : {}),
+      }
+    })
 }
 
 /** Token Plan 没有余额接口（P2 再补）；返回 null 让管理台显示「未知」。 */

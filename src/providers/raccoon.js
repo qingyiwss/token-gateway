@@ -448,6 +448,9 @@ export function queuedDelayMs(parsed) {
  */
 const EFFORT_LEVEL = { minimal: 1, low: 2, medium: 3, high: 4, max: 5, xhigh: 5 }
 
+/** level_N → 对外标准档位名（供 /v1/models 的 efforts 列表）。 */
+const EFFORT_NAME_BY_LEVEL = { 1: 'minimal', 2: 'low', 3: 'medium', 4: 'high', 5: 'max' }
+
 function levelNumber(value) {
   const m = /^level[_-]?(\d+)$/i.exec(String(value ?? '').trim())
   return m ? Number(m[1]) : NaN
@@ -474,6 +477,21 @@ function levelsOf(thinking) {
   return [...(thinking?.levels ?? [])].sort(
     (a, b) => (levelNumber(a.value) || 0) - (levelNumber(b.value) || 0),
   )
+}
+
+/**
+ * 模型目录声明的 thinking → 客户端可见的 effort 档位列表（升序）。
+ * 仅 supported === true 时输出；canDisable === true 时把 off 放在最前。
+ */
+export function effortsForRaccoonThinking(thinking) {
+  if (!thinking || thinking.supported !== true) return undefined
+  const names = []
+  for (const level of levelsOf(thinking)) {
+    const mapped = EFFORT_NAME_BY_LEVEL[levelNumber(level.value)]
+    if (mapped && !names.includes(mapped)) names.push(mapped)
+  }
+  if (names.length === 0) return undefined
+  return thinking.canDisable === true ? ['off', ...names] : names
 }
 
 /**
@@ -794,6 +812,7 @@ function normalizeCatalogRow(row) {
   const rawThinking = params.raccoon_thinking
   const thinking = normalizeRaccoonThinking(rawThinking)
   const declaresThinking = !!rawThinking && typeof rawThinking === 'object' && !Array.isArray(rawThinking)
+  const efforts = effortsForRaccoonThinking(thinking)
 
   return {
     id,
@@ -805,6 +824,7 @@ function normalizeCatalogRow(row) {
     supportsToolCall: true,
     supportsReasoning: declaresThinking ? thinking?.supported === true : true,
     ...(thinking ? { thinking } : {}),
+    ...(efforts ? { efforts } : {}),
     creditsRate: rate === undefined ? undefined : `x${rate}`,
     vendor: 'sensenova',
   }

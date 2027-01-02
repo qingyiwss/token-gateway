@@ -306,6 +306,62 @@ export function classifyError(status, bodyText, requestModel) {
 
 const MAX_TOKENS_CAP = 64_000
 
+/** CodeBuddy 上游实测接受的推理档位；/v3/config 未声明时的默认值。 */
+export const CODEBUDDY_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'max'])
+
+/** 档位归一化（大小写不敏感）：Codex 新档位名 → 上游认的档位名；未命中返回小写去空白后的规范名。 */
+export function normalizeCodebuddyReasoningEffort(effort) {
+  if (typeof effort !== 'string') return effort
+  const name = effort.trim().toLowerCase()
+  if (name === 'minimal') return 'low'
+  if (name === 'xhigh') return 'max'
+  return name
+}
+
+/** 档位规范顺序；未知的自定义档位名排在已知档位之后，保持出现顺序。 */
+function sortReasoningEfforts(names) {
+  const known = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const rank = name => {
+    const index = known.indexOf(name)
+    return index === -1 ? known.length : index
+  }
+  return names
+    .map((name, index) => ({ name, index }))
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.index - b.index)
+    .map(entry => entry.name)
+}
+
+/**
+ * 解析 /v3/config 模型条目里可能下发的推理档位字段。
+ * 兼容字符串数组与对象数组（取 id/value/canonical），去重后按规范档位顺序输出；
+ * 无有效值时返回 undefined。
+ */
+export function parseCodebuddyReasoningEfforts(model) {
+  if (model === null || typeof model !== 'object') return undefined
+  const candidates = [
+    model.efforts,
+    model.reasoningEfforts,
+    model.reasoning_efforts,
+    model.supportedReasoningEfforts,
+    model.supported_reasoning_efforts,
+  ]
+  for (const raw of candidates) {
+    if (!Array.isArray(raw)) continue
+    const names = raw
+      .map(entry => {
+        if (typeof entry === 'string') return entry.trim().toLowerCase()
+        if (entry !== null && typeof entry === 'object') {
+          const value = entry.id ?? entry.value ?? entry.canonical ?? entry.name
+          return typeof value === 'string' ? value.trim().toLowerCase() : ''
+        }
+        return ''
+      })
+      .filter(name => name !== '')
+    if (names.length > 0) return sortReasoningEfforts([...new Set(names)])
+  }
+  return undefined
+}
+
 /**
  * 发一次对话请求。
  *
@@ -314,6 +370,9 @@ const MAX_TOKENS_CAP = 64_000
  */
 export async function chat(credential, body, { signal, timeoutMs } = {}) {
   const wire = { ...body, stream: true }
+  if (typeof wire.reasoning_effort === 'string') {
+    wire.reasoning_effort = normalizeCodebuddyReasoningEffort(wire.reasoning_effort)
+  }
   wire.messages = prepareCodebuddyMessages(wire.messages)
   if (wire.prompt_cache_key === undefined) {
     wire.prompt_cache_key = randomKey()
@@ -496,6 +555,8 @@ export async function fetchModels(credential) {
       // 促销价优先：`displayMode: 'replace'` 表示直接替换，'strikethrough' 表示划线原价、实付折扣。
       // 两者对使用者都是「此刻实际要付的倍率」。
       const effectiveRate = promo?.discountedRate ?? baseRate
+      const supportsReasoning = model.supportsReasoning === true
+      const upstreamEfforts = parseCodebuddyReasoningEfforts(model)
       return {
         id: model.id,
         name: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
@@ -503,7 +564,10 @@ export async function fetchModels(credential) {
         maxOutputTokens: Number.isFinite(model.maxOutputTokens) ? model.maxOutputTokens : undefined,
         supportsImages: model.supportsImages === true,
         supportsToolCall: model.supportsToolCall !== false,
-        supportsReasoning: model.supportsReasoning === true,
+        supportsReasoning,
+        ...(supportsReasoning
+          ? { efforts: upstreamEfforts ?? [...CODEBUDDY_REASONING_EFFORTS] }
+          : {}),
         // 倍率三件套：基础价、此刻实付、以及促销标签（有促销时）
         creditsRate: baseRate,
         effectiveCreditsRate: effectiveRate,
