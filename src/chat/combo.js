@@ -49,17 +49,10 @@ function sessionRandom(seed) {
 }
 
 /**
- * 044：新会话的主通道排序（同步读缓存，不发网络请求）。
- * 免费且渠道内有可用账号 → 最快过期渠道 → 活跃会话占用少 → 同档按权重。
- * 老会话不走这里（它们由绑定直接排前）。
+ * 044/046：按「免费且有可用账号 → 最快过期渠道 → 活跃会话占用少 → 同档按权重」对成员排序（同步读缓存）。
  */
-export function orderPrimaryMembers(combo, catalog, pool, options = {}) {
+function orderMembersByPriority(members, catalog, pool, options = {}) {
   const { activeCounts = null, now = Date.now(), random = Math.random } = options
-  const members = (Array.isArray(combo?.members) ? combo.members : []).filter(m =>
-    m !== null && typeof m === 'object' && m.enabled !== false
-    && m.fallbackOnly !== true
-    && typeof m.provider === 'string' && m.provider !== ''
-    && typeof m.model === 'string' && m.model !== '')
   const catalogEntries = Array.isArray(catalog) ? catalog : []
   const rows = members.map(member => {
     const entry = catalogEntries.find(item =>
@@ -93,6 +86,32 @@ export function orderPrimaryMembers(combo, catalog, pool, options = {}) {
     i = j
   }
   return ordered
+}
+
+/**
+ * 044：新会话的主通道排序（同步读缓存，不发网络请求）。
+ * 免费且渠道内有可用账号 → 最快过期渠道 → 活跃会话占用少 → 同档按权重。
+ * 老会话不走这里（它们由绑定直接排前）。
+ */
+export function orderPrimaryMembers(combo, catalog, pool, options = {}) {
+  const members = (Array.isArray(combo?.members) ? combo.members : []).filter(m =>
+    m !== null && typeof m === 'object' && m.enabled !== false
+    && m.fallbackOnly !== true
+    && typeof m.provider === 'string' && m.provider !== ''
+    && typeof m.model === 'string' && m.model !== '')
+  return orderMembersByPriority(members, catalog, pool, options)
+}
+
+/**
+ * 046：兜底通道（fallbackOnly: true）同样按最快过期 → 活跃占用少 → 权重排序。
+ */
+export function orderBackupMembers(combo, catalog, pool, options = {}) {
+  const members = (Array.isArray(combo?.members) ? combo.members : []).filter(m =>
+    m !== null && typeof m === 'object' && m.enabled !== false
+    && m.fallbackOnly === true
+    && typeof m.provider === 'string' && m.provider !== ''
+    && typeof m.model === 'string' && m.model !== '')
+  return orderMembersByPriority(members, catalog, pool, options)
 }
 import {
   capacityLimited,
@@ -239,18 +258,23 @@ export async function handleComboChat(ctx, req, res, body, tenant, chatCtx) {
   const planRandom = sessionRandom(`${sessionKey ?? ''}:combo-plan`)
   const currentBinding = () => affinity?.preferredTarget?.(sessionKey) ?? tracker?.binding ?? null
   const buildPlan = (binding) => {
-    let planOptions = {}
+    const now = Date.now()
+    const activeCounts = affinity !== null
+      ? affinity.activeMemberCounts(name, now, sessionKey)
+      : null
+    const planOptions = {
+      backupOrder: orderBackupMembers(combo, catalog, pool, {
+        activeCounts,
+        now,
+        random: orderRandom,
+      }),
+    }
     if (binding === null) {
-      const activeCounts = affinity !== null
-        ? affinity.activeMemberCounts(name, Date.now(), sessionKey)
-        : null
-      planOptions = {
-        primaryOrder: orderPrimaryMembers(combo, catalog, pool, {
-          activeCounts,
-          now: Date.now(),
-          random: orderRandom,
-        }),
-      }
+      planOptions.primaryOrder = orderPrimaryMembers(combo, catalog, pool, {
+        activeCounts,
+        now,
+        random: orderRandom,
+      })
     }
     const built = planComboAttempts(combo, planRandom, planOptions)
     if (binding !== null) {

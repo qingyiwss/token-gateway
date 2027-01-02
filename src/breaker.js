@@ -16,6 +16,7 @@
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { atomicWriteFile } from './shared/atomic-write.js'
 
 /**
  * 高危错误判据。
@@ -137,11 +138,7 @@ export class ChannelStore {
       const draft = { channels: structuredClone(current.channels) }
       const next = await fn(draft)
       if (next === undefined) return current
-      await fs.mkdir(path.dirname(this.#file), { recursive: true })
-      const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-      await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: FILE_MODE })
-      await fs.rename(temporary, this.#file)
-      await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+      await atomicWriteFile(this.#file, `${JSON.stringify(next, null, 2)}\n`, { mode: FILE_MODE })
       this.#cache = next
       return next
     }

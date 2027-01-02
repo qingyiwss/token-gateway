@@ -7,9 +7,9 @@
  */
 
 import fs from 'node:fs/promises'
-import path from 'node:path'
 import crypto from 'node:crypto'
 import { SESSION_DEFAULTS } from './settings/session-schema.js'
+import { atomicWriteFile } from './shared/atomic-write.js'
 
 const FILE_MODE = 0o600
 
@@ -117,11 +117,7 @@ export class Config {
   }
 
   async #persist(data) {
-    await fs.mkdir(path.dirname(this.#file), { recursive: true })
-    const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: FILE_MODE })
-    await fs.rename(temporary, this.#file)
-    await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    await atomicWriteFile(this.#file, `${JSON.stringify(data, null, 2)}\n`, { mode: FILE_MODE })
     try { this.#mtimeMs = (await fs.stat(this.#file)).mtimeMs } catch { this.#mtimeMs = 0 }
   }
 

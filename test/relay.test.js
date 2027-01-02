@@ -163,3 +163,43 @@ test('036 流式：首帧前 abort → clientAborted、不写响应头、不抛'
   assert.equal(res.writableEnded, false)
   assert.equal(res.body(), '')
 })
+
+
+test('046 relay 流式：收到 [DONE] 后客户端立刻断开（signal.aborted），仍按正常完结记账，不记 client_aborted', async () => {
+  const controller = new AbortController()
+  const res = fakeRes()
+  const origWrite = res.write.bind(res)
+  res.write = (chunk) => {
+    const ok = origWrite(chunk)
+    // 模拟客户端看到 [DONE] 就抢在服务端 res.end() 前关闭连接
+    if (String(chunk).includes('[DONE]')) controller.abort()
+    return ok
+  }
+  const out = await relay(sse(okFrames('m1', 'complete')), res, true, 'm1', {
+    startedAt: Date.now() - 5,
+    signal: controller.signal,
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.clientAborted, undefined)
+  assert.equal(out.errorKind, null)
+  assert.equal(out.promptTokens, 3)
+  assert.equal(out.completionTokens, 2)
+})
+
+test('046 relay 流式：未收到 [DONE] 时客户端断开，仍记 client_aborted', async () => {
+  const controller = new AbortController()
+  const res = fakeRes()
+  const origWrite = res.write.bind(res)
+  res.write = (chunk) => {
+    const ok = origWrite(chunk)
+    controller.abort()
+    return ok
+  }
+  const out = await relay(sse(okFrames('m1', 'half'), { delays: [0, 30, 30] }), res, true, 'm1', {
+    startedAt: Date.now() - 5,
+    signal: controller.signal,
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.clientAborted, true)
+  assert.equal(out.errorKind, 'client_aborted')
+})

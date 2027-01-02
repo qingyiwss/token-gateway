@@ -15,6 +15,7 @@
 import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
+import { atomicWriteFile } from './shared/atomic-write.js'
 import { billItems } from './claim/raccoon.js'
 
 const FILE_MODE = 0o600
@@ -160,11 +161,7 @@ export class RaccoonLedgerStore {
   }
 
   async #persist(draft) {
-    await fs.mkdir(path.dirname(this.#file), { recursive: true })
-    const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(temporary, `${JSON.stringify({ accounts: draft }, null, 2)}\n`, { mode: FILE_MODE })
-    await fs.rename(temporary, this.#file)
-    await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    await atomicWriteFile(this.#file, `${JSON.stringify({ accounts: draft }, null, 2)}\n`, { mode: FILE_MODE })
     this.#cache = draft
   }
 

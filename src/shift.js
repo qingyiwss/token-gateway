@@ -15,6 +15,7 @@
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { atomicWriteFile } from './shared/atomic-write.js'
 
 const FILE_MODE = 0o600
 const FILE_NAME = 'raccoon-shift.json'
@@ -76,11 +77,7 @@ export class ShiftStore {
         until: 0,
         lastHolderId: entry?.lastHolderId ?? null,
       }
-      await fs.mkdir(path.dirname(this.#file), { recursive: true })
-      const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-      await fs.writeFile(temporary, `${JSON.stringify(draft, null, 2)}\n`, { mode: FILE_MODE })
-      await fs.rename(temporary, this.#file)
-      await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+      await atomicWriteFile(this.#file, `${JSON.stringify(draft, null, 2)}\n`, { mode: FILE_MODE })
       this.#cache = draft
       return draft
     }

@@ -15,8 +15,8 @@
  */
 
 import fs from 'node:fs/promises'
-import path from 'node:path'
 import crypto from 'node:crypto'
+import { atomicWriteFile } from './shared/atomic-write.js'
 
 const FILE_MODE = 0o600
 
@@ -113,13 +113,7 @@ export class Store {
   }
 
   async #persist(state) {
-    await fs.mkdir(path.dirname(this.#file), { recursive: true })
-    const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-    const text = `${JSON.stringify(state, null, 2)}\n`
-    await fs.writeFile(temporary, text, { mode: FILE_MODE })
-    await fs.rename(temporary, this.#file)
-    // rename 保留临时文件的权限；显式再设一次，防止 umask 干扰。
-    await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    await atomicWriteFile(this.#file, `${JSON.stringify(state, null, 2)}\n`, { mode: FILE_MODE })
   }
 
   /** 强制从磁盘重读（外部改文件后调用）。 */

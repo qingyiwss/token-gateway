@@ -132,7 +132,8 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
             chunkResult = await readSseChunk(reader, timeoutMs, timeoutCode, signal)
           } catch (readError) {
             if (isClientAbort(signal, readError)) {
-              clientAbortedFlag = true
+              // 046：已收到并转发 [DONE] 后客户端断开属于正常完结，不标 client_aborted。
+              if (!sawDone) clientAbortedFlag = true
               await reader.cancel().catch(() => {})
               break
             }
@@ -185,7 +186,12 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
       } catch (error) {
         if (abortedBeforeHeaders) throw error
         // 036：客户端主动断开不是上游失败——直接按 client_aborted 收尾。
+        // 046：若已收到并转发 [DONE]，客户端提前关闭连接视为正常完结。
         if (isClientAbort(signal, error)) {
+          if (sawDone) {
+            await reader.cancel().catch(() => {})
+            return { ok: true, ...captured, ttftMs, errorKind: null, errorMessage: null }
+          }
           clientAbortedFlag = true
           return await abortedStreamOut(error)
         }
@@ -209,7 +215,8 @@ export async function relay(response, res, wantsStream, model, opts = {}) {
         }
       }
       // 036：客户端在两次读之间断开（例如正在写上一块时对端关闭），循环正常 break 也会到这里。
-      if (clientAbortedFlag || clientAborted()) {
+      // 046：已收到 [DONE] 后客户端抢在 res.end() 前关连接属于正常完结，不误记 499 client_aborted。
+      if ((clientAbortedFlag || clientAborted()) && !sawDone) {
         return await abortedStreamOut(null)
       }
       const timedOut = failed !== null && (failed.code === 'first_token_timeout' || failed.code === 'chunk_timeout')

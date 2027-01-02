@@ -191,3 +191,26 @@ test('归一化组合：members 为空时给空数组而不是崩', () => {
   assert.deepEqual(c.members, [])
   assert.equal(c.name, 'x')
 })
+
+
+test('046 planComboAttempts：支持 backupOrder 对兜底通道排序', () => {
+  const combo = {
+    name: 'test',
+    members: [
+      { provider: 'p1', model: 'm1', weight: 1, enabled: true, fallbackOnly: false },
+      { provider: 'b-late', model: 'm2', weight: 1, enabled: true, fallbackOnly: true },
+      { provider: 'b-soon', model: 'm3', weight: 1, enabled: true, fallbackOnly: true },
+    ],
+  }
+  const plan = planComboAttempts(combo, () => 0.5, {
+    backupOrder: [
+      { provider: 'b-soon', model: 'm3' },
+      { provider: 'b-late', model: 'm2' },
+    ],
+  })
+  assert.deepEqual(plan, [
+    { provider: 'p1', model: 'm1' },
+    { provider: 'b-soon', model: 'm3' },
+    { provider: 'b-late', model: 'm2' },
+  ])
+})

@@ -9,7 +9,7 @@
  */
 
 import fs from 'node:fs/promises'
-import path from 'node:path'
+import { atomicWriteFile } from './shared/atomic-write.js'
 import crypto from 'node:crypto'
 
 const FILE_MODE = 0o600
@@ -56,11 +56,7 @@ export class ComboStore {
   }
 
   async #persist(state) {
-    await fs.mkdir(path.dirname(this.#file), { recursive: true })
-    const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: FILE_MODE })
-    await fs.rename(temporary, this.#file)
-    await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    await atomicWriteFile(this.#file, `${JSON.stringify(state, null, 2)}\n`, { mode: FILE_MODE })
   }
 
   invalidate() {

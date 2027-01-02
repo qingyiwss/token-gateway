@@ -18,7 +18,7 @@
  */
 
 import fs from 'node:fs/promises'
-import path from 'node:path'
+import { atomicWriteFile } from './shared/atomic-write.js'
 
 /** 北京时间相对 UTC 的偏移。 */
 const BEIJING_OFFSET_MS = 8 * 3600 * 1000
@@ -102,11 +102,7 @@ export class CheckinScheduler {
   }
 
   async #persist(next) {
-    await fs.mkdir(path.dirname(this.#file), { recursive: true })
-    const temporary = `${this.#file}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: FILE_MODE })
-    await fs.rename(temporary, this.#file)
-    await fs.chmod(this.#file, FILE_MODE).catch(() => {})
+    await atomicWriteFile(this.#file, `${JSON.stringify(next, null, 2)}\n`, { mode: FILE_MODE })
     this.#state = next
   }
 

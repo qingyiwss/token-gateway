@@ -78,7 +78,7 @@ function normalizeWeight(weight) {
  *
  * @param {object} combo 组合定义
  * @param {() => number} random 随机源
- * @param {{primaryOrder?: Array}} options 044：调用方已算好的主通道顺序（仍会过滤 disabled/备用）
+ * @param {{primaryOrder?: Array, backupOrder?: Array}} options 044/046：调用方已算好的主/兜底通道顺序
  * @returns {Array<{provider: string, model: string}>}
  */
 export function planComboAttempts(combo, random = Math.random, options = {}) {
@@ -119,9 +119,24 @@ export function planComboAttempts(combo, random = Math.random, options = {}) {
     }
   }
 
-  // 备用通道：全部失败后才轮到。备用之间也随机，避免总压最后一个。
+  // 备用通道：全部失败后才轮到。046：若调用方传入 backupOrder（如按最快过期排序），按序排列，其余随机补尾。
   if (backup.length > 0) {
-    ordered.push(...shuffle(backup, random))
+    if (Array.isArray(options?.backupOrder) && options.backupOrder.length > 0) {
+      const byKey = new Map(backup.map(m => [`${m.provider}\u0000${m.model}`, m]))
+      const seen = new Set()
+      for (const candidate of options.backupOrder) {
+        const key = `${candidate?.provider}\u0000${candidate?.model}`
+        const member = byKey.get(key)
+        if (member !== undefined && !seen.has(key)) {
+          seen.add(key)
+          ordered.push(member)
+        }
+      }
+      const rest = backup.filter(m => !seen.has(`${m.provider}\u0000${m.model}`))
+      if (rest.length > 0) ordered.push(...shuffle(rest, random))
+    } else {
+      ordered.push(...shuffle(backup, random))
+    }
   }
 
   return ordered.map(m => ({ provider: m.provider, model: m.model }))
