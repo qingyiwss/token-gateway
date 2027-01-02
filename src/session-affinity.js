@@ -14,6 +14,10 @@ function finiteNonNegative(value, fallback) {
   return Number.isFinite(number) && number >= 0 ? number : fallback
 }
 
+function sameTarget(a, b) {
+  return a.provider === b.provider && a.model === b.model && a.accountId === b.accountId
+}
+
 function textOfContent(content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -61,6 +65,9 @@ export function memberKeyOf(provider, model) {
 export class SessionAffinity {
   #bindings = new Map()
   #leases = new Map()
+  #bindingEpoch = new Map()
+  #bindingCommitted = new Map()
+  #nextEpoch = 0
   #nextLease = 0
   #config = { ...DEFAULTS }
 
@@ -77,7 +84,7 @@ export class SessionAffinity {
     if (options.maxSessions !== undefined) next.maxSessions = Math.max(1, Math.floor(finiteNonNegative(options.maxSessions, next.maxSessions)))
     this.#config = next
     for (const [key, entry] of this.#bindings) {
-      if (entry.lastSeenAt + this.#config.stickyTtlMs < Date.now()) this.#bindings.delete(key)
+      if (entry.lastSeenAt + this.#config.stickyTtlMs < Date.now()) this.#forgetBinding(key)
     }
     for (const [key, leases] of this.#leases) {
       for (const [token, lease] of leases) {
@@ -86,6 +93,12 @@ export class SessionAffinity {
       if (leases.size === 0) this.#leases.delete(key)
     }
     return this
+  }
+
+  #forgetBinding(key) {
+    this.#bindings.delete(key)
+    this.#bindingEpoch.delete(key)
+    this.#bindingCommitted.delete(key)
   }
 
   configureFromSettings(settings = {}) {
@@ -131,7 +144,7 @@ export class SessionAffinity {
     const entry = this.#bindings.get(key)
     if (entry !== undefined) {
       if (now - entry.lastSeenAt <= this.#config.stickyTtlMs) return entry
-      this.#bindings.delete(key)
+      this.#forgetBinding(key)
     }
     // 同一会话的首轮请求尚在等待上游时，用请求级租约视图保证并发的
     // 第二轮仍首选同一账号（满载时排队），而不是立刻跳到别的账号。
@@ -152,11 +165,16 @@ export class SessionAffinity {
     const delta = finiteNonNegative(creditDelta, 0)
     const target = { provider: String(provider ?? ''), model: String(model ?? ''), accountId: String(accountId ?? '') }
     const lease = token === null || token === undefined ? null : this.#leases.get(key)?.get(token) ?? null
-    const existing = this.get(key, now)
-    const same = existing !== null
-      && existing.provider === target.provider
-      && existing.model === target.model
-      && existing.accountId === target.accountId
+    let existing = this.#bindings.get(key)
+    if (existing !== undefined && now - existing.lastSeenAt > this.#config.stickyTtlMs) {
+      this.#forgetBinding(key)
+      existing = undefined
+    }
+    // 超限后的同号重绑属于新一代请求：计数从 1/0 重新开始，旧代在途请求也不能再记进来。
+    const same = existing !== undefined && sameTarget(existing, target) && !this.isOverLimit(existing)
+    const previousEpoch = this.#bindingEpoch.get(key)
+    const newEpoch = !same || previousEpoch === undefined
+    const epoch = newEpoch ? ++this.#nextEpoch : previousEpoch
     const previousMeta = lease?.meta ?? this.#latestLease(key, now)?.meta ?? null
     const entry = same
       ? { ...existing, lastSeenAt: now, requests: existing.requests + 1, spent: existing.spent + delta }
@@ -170,13 +188,17 @@ export class SessionAffinity {
         }
     this.#bindings.delete(key)
     this.#bindings.set(key, entry)
+    if (newEpoch) {
+      this.#bindingEpoch.set(key, epoch)
+      this.#bindingCommitted.set(key, 0)
+    }
     if (lease !== null) {
-      lease.bound = true
+      lease.epoch = epoch
       lease.at = now
     }
     while (this.#bindings.size > this.#config.maxSessions) {
       const oldest = this.#bindings.keys().next().value
-      this.#bindings.delete(oldest)
+      this.#forgetBinding(oldest)
     }
     return entry
   }
@@ -188,7 +210,7 @@ export class SessionAffinity {
       this.fail(key, token)
       return
     }
-    this.#bindings.delete(key)
+    this.#forgetBinding(key)
     this.#leases.delete(key)
   }
 
@@ -198,8 +220,16 @@ export class SessionAffinity {
    */
   dropBinding(key, now = Date.now()) {
     if (key === null || key === undefined) return
-    if (this.#latestLease(key, now) !== null) return
-    this.#bindings.delete(key)
+    const entry = this.#bindings.get(key)
+    if (entry === undefined) return
+    const epoch = this.#bindingEpoch.get(key)
+    const leases = this.#leases.get(key)
+    if (leases !== undefined) {
+      for (const lease of leases.values()) {
+        if (lease.epoch === epoch && sameTarget(lease, entry) && now - lease.at <= this.#config.stickyTtlMs) return
+      }
+    }
+    this.#forgetBinding(key)
   }
 
   /** 请求结束时补记真实消耗，不重复计一次请求轮数。 */
@@ -207,21 +237,21 @@ export class SessionAffinity {
     const entry = this.#bindings.get(key)
     if (entry === undefined) return null
     if (now - entry.lastSeenAt > this.#config.stickyTtlMs) {
-      this.#bindings.delete(key)
+      this.#forgetBinding(key)
       return null
     }
     // 同会话旧请求仍在途时可能已超限改绑到新账号；旧请求的消耗只记给实际服务它的账号。
     if (token !== null && token !== undefined) {
       const lease = this.#leases.get(key)?.get(token)
       if (lease === undefined
-        || lease.provider !== entry.provider
-        || lease.model !== entry.model
-        || lease.accountId !== entry.accountId) return entry
+        || lease.epoch !== this.#bindingEpoch.get(key)
+        || !sameTarget(lease, entry)) return entry
     }
     const delta = finiteNonNegative(creditDelta, 0)
     const next = { ...entry, spent: entry.spent + delta, lastSeenAt: now }
     this.#bindings.delete(key)
     this.#bindings.set(key, next)
+    this.#bindingCommitted.set(key, (this.#bindingCommitted.get(key) ?? 0) + 1)
     if (token !== null && token !== undefined) {
       const lease = this.#leases.get(key)?.get(token)
       if (lease !== undefined) lease.at = now
@@ -244,7 +274,7 @@ export class SessionAffinity {
       model: String(model ?? ''),
       at: now,
       meta: { tenantId: String(tenantId ?? ''), routeTarget: String(routeTarget ?? '') },
-      bound: false,
+      epoch: null,
     })
     return token
   }
@@ -263,8 +293,8 @@ export class SessionAffinity {
   }
 
   /**
-   * 单个请求失败：只清自己的租约；仅当没有同会话其它在途请求、且绑定仍是
-   * 该失败请求的目标时才清绑定（并发兄弟请求的粘性与记账不被抹掉）。
+   * 单个请求失败：只清自己的租约；当前代绑定有其他在途请求或已有成功贡献时保留，
+   * 否则把这条失败请求建立的绑定一并清掉。
    */
   fail(key, token) {
     if (key === null || key === undefined || token === null || token === undefined) return
@@ -277,10 +307,16 @@ export class SessionAffinity {
     const binding = this.#bindings.get(key)
     if (binding === undefined) return
     if (lease === null) return
-    if (binding.provider !== lease.provider || binding.model !== lease.model || binding.accountId !== lease.accountId) return
+    const epoch = this.#bindingEpoch.get(key)
+    if (lease.epoch !== epoch || !sameTarget(lease, binding)) return
     const remaining = this.#leases.get(key)
-    if (remaining !== undefined && remaining.size > 0) return
-    this.#bindings.delete(key)
+    if (remaining !== undefined) {
+      for (const other of remaining.values()) {
+        if (other.epoch === epoch && sameTarget(other, binding)) return
+      }
+    }
+    if ((this.#bindingCommitted.get(key) ?? 0) > 0) return
+    this.#forgetBinding(key)
   }
 
   #targetOf(key, entry, now) {
@@ -309,7 +345,7 @@ export class SessionAffinity {
     for (const key of keys) {
       let entry = this.#bindings.get(key)
       if (entry !== undefined && now - entry.lastSeenAt > this.#config.stickyTtlMs) {
-        this.#bindings.delete(key)
+        this.#forgetBinding(key)
         entry = undefined
       }
       if (entry !== undefined) {

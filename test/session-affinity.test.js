@@ -284,6 +284,41 @@ test('044 超限解绑：同一会话达到最大轮数后换新号并清零计�
   } finally { await ctx.close() }
 })
 
+test('044 超限解绑：仅按最大积分达到上限时也换新号并清零计数', async () => {
+  const ctx = await setup({
+    accounts: 3,
+    extraSettings: { sessionMaxSpend: 10 },
+    providerChat: async (credential, body) => {
+      ctx.calls.push({ token: credential.access_token, model: body.model })
+      return sseResponse(body.model, 'ok', 5)
+    },
+  })
+  try {
+    const first = await chat(ctx, { session: 's1' })
+    assert.equal(first.status, 200)
+    await first.text()
+    const second = await chat(ctx, { session: 's1' })
+    assert.equal(second.status, 200)
+    await second.text()
+    assert.equal(ctx.calls[0].token, ctx.calls[1].token)
+    for (let i = 0; i < 50 && (ctx.srv.affinity.get(keyOf('s1'))?.spent ?? 0) !== 10; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(ctx.srv.affinity.get(keyOf('s1')).spent, 10)
+    const third = await chat(ctx, { session: 's1' })
+    assert.equal(third.status, 200)
+    await third.text()
+    assert.notEqual(ctx.calls[2].token, ctx.calls[0].token, '达到最大积分后应换到其它账号')
+    for (let i = 0; i < 50 && (ctx.srv.affinity.get(keyOf('s1'))?.spent ?? 0) !== 5; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const entry = ctx.srv.affinity.get(keyOf('s1'))
+    assert.equal(entry.requests, 1)
+    assert.equal(entry.spent, 5, '新账号的积分从零开始累计')
+    assert.equal(entry.accountId, ctx.entries.find(e => e.credential.access_token === ctx.calls[2].token).id)
+  } finally { await ctx.close() }
+})
+
 test('044 失败改绑：绑定账号 429 后立刻换号并把新账号写回绑定', async () => {
   const ctx = await setup({
     accounts: 3,
@@ -384,14 +419,20 @@ test('044 Combo：3 个新会话都留在免费主通道并分落 A/B/C；老会
   })
   try {
     const responses = await Promise.all(['s1', 's2', 's3'].map(session => chat(ctx, { session, model: 'combo/mix' })))
-    for (const response of responses) assert.equal(response.status, 200)
+    for (const response of responses) {
+      assert.equal(response.status, 200)
+      await response.text()
+    }
     assert.ok(ctx.calls.slice(0, 3).every(c => c.model === 'flash'), '3 个新会话都留在免费主成员')
     const tokens = ctx.calls.slice(0, 3).map(c => c.token)
     assert.equal(new Set(tokens).size, 3, '主成员内 3 个会话分落不同账号')
+    const s1Binding = ctx.srv.affinity.get(keyOf('s1', 'combo/mix'))
+    const s1Token = ctx.entries.find(entry => entry.id === s1Binding.accountId)?.credential.access_token
+    assert.ok(s1Token, 's1 绑定账号可对应到实际 token')
     ctx.calls.length = 0
     assert.equal((await chat(ctx, { session: 's1', model: 'combo/mix' })).status, 200)
     assert.equal(ctx.calls[0].model, 'flash', '老会话不横跳到备用')
-    assert.equal(ctx.calls[0].token, tokens[0])
+    assert.equal(ctx.calls[0].token, s1Token)
   } finally { await ctx.close() }
 })
 
@@ -563,6 +604,72 @@ test('044 请求级租约：旧请求的消耗不记到兄弟超限改绑后的�
   assert.equal(stale.spent, 0, 'A 的在途请求完成不能把消耗记到新绑定的 B')
   assert.equal(affinity.addSpend(key, 5, 1040, t2).spent, 5, 'B 自己的消耗照常记')
   assert.equal(affinity.addSpend(key, 7, 1050, 'unknown-token').spent, 5, '已释放的旧 token 不再记账')
+})
+
+test('044 请求级租约：成功兄弟已结束，后失败的请求不清掉它的绑定与真实消耗', () => {
+  const affinity = new SessionAffinity({ stickyTtlMs: 5000 })
+  const key = 't|m|siblings'
+  const a = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const t1 = affinity.reserve(key, a, 1000)
+  const t2 = affinity.reserve(key, a, 1001)
+  affinity.bind(key, { ...a, token: t1 }, 1010)
+  affinity.bind(key, { ...a, token: t2 }, 1020)
+  assert.equal(affinity.addSpend(key, 42, 1030, t1).spent, 42)
+  affinity.release(key, t1)
+  affinity.fail(key, t2)
+  const kept = affinity.get(key, 1040)
+  assert.equal(kept.accountId, 'A')
+  assert.equal(kept.requests, 2)
+  assert.equal(kept.spent, 42, '失败请求只释放自己的租约，不抹掉成功兄弟已记下的消耗')
+})
+
+test('044 请求级租约：失败的新绑定不被异目标旧租约保护，也不会留下错误粘性', () => {
+  const affinity = new SessionAffinity({ stickyTtlMs: 5000 })
+  const key = 't|m|rebind'
+  const a = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const b = { provider: 'p', model: 'm', accountId: 'B', tenantId: 't', routeTarget: 'm' }
+  const t1 = affinity.reserve(key, a, 1000)
+  affinity.bind(key, { ...a, token: t1 }, 1010)
+  const t2 = affinity.reserve(key, b, 1020)
+  affinity.bind(key, { ...b, token: t2 }, 1030)
+  affinity.fail(key, t2)
+  const onlyLease = affinity.get(key, 1040)
+  assert.equal(onlyLease.accountId, 'A', '失败的 B 绑定被清掉，只剩 A 的 pending 租约视图')
+  assert.equal(onlyLease.requests, 0)
+  affinity.release(key, t1)
+  assert.equal(affinity.get(key, 1050), null)
+})
+
+test('044 上限后的同号重绑：计数重置到新代，旧代在途消耗不污染新代', () => {
+  const now = Date.now()
+  const affinity = new SessionAffinity({ stickyTtlMs: 5000, maxRequests: 1 })
+  const key = 't|m|single-account'
+  const a = { provider: 'p', model: 'm', accountId: 'A', tenantId: 't', routeTarget: 'm' }
+  const initial = affinity.reserve(key, a, now)
+  affinity.bind(key, { ...a, token: initial }, now)
+  affinity.addSpend(key, 0, now, initial)
+  affinity.release(key, initial)
+  const first = createSessionTracker(affinity, { sessionKey: key, tenantId: 't', routeTarget: 'm' })
+  assert.equal(first.avoidAccountId, 'A', '上一轮达到上限后避开旧号')
+  const opts1 = first.pickOptions({ provider: 'p' })
+  first.adopt({ sessionToken: opts1.onReserve(a) })
+  first.bind(a)
+  const second = createSessionTracker(affinity, { sessionKey: key, tenantId: 't', routeTarget: 'm' })
+  assert.equal(second.avoidAccountId, 'A')
+  const opts2 = second.pickOptions({ provider: 'p' })
+  second.adopt({ sessionToken: opts2.onReserve(a) })
+  second.bind(a)
+  const rebound = affinity.get(key, now + 10)
+  assert.equal(rebound.requests, 1, '只有旧号可用时，新请求重绑同号也开启新一代并重置 requests')
+  assert.equal(rebound.spent, 0)
+  second.succeed(0)
+  second.finish()
+  first.succeed(42)
+  first.finish()
+  const end = affinity.get(key, now + 20)
+  assert.equal(end.accountId, 'A')
+  assert.equal(end.requests, 1)
+  assert.equal(end.spent, 0, '旧代成功请求的消耗不能记到同号的新一代绑定')
 })
 
 test('044 并发同会话：旧流完成后不会把消耗记到超限改绑的新账号', async () => {
