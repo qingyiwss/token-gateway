@@ -1,3 +1,13 @@
+## [1.23.0] - 2027-01-02
+
+### Added / 新增
+
+- 总览页活跃会话显示账号昵称与 token 消耗（050）：会话粘性记录新增累计 `tokens`（`promptTokens + completionTokens`）并在 `GET /admin/api/sessions` 返回；总览页「活跃会话」表的绑定账号列改为展示 `渠道 · 账号昵称/尾号`（悬停保留原始 ID），「请求 / 消耗」列在有 token 消耗时同步展示千分位 token 数（如 `· 12,450 tok`）。 · Overview active sessions show account nicknames and token spend (050): session affinity now accumulates `tokens` (`promptTokens + completionTokens`) and exposes it via `GET /admin/api/sessions`; the Overview active-sessions table displays `provider · nickname` (with the raw account ID on hover) and appends formatted token usage (e.g. `· 12,450 tok`) alongside requests and credits.
+
+### Fixed / 修复
+
+- 节流等待唤醒边界竞态：修复 `pool.js` 在判定最小间隔节流与计算 `wakeAt` 之间若时钟已越过 `resetAt`、`entry.wakeAt > nowMs` 过滤将有限唤醒退化为 `Infinity`，导致请求误睡满整个排队超时（默认 30 秒）后返回 429 的问题；改为按是否存在有限唤醒时刻判断，已过点即 1ms 后立即重试。 · Throttle wake-up boundary race: fixed a race in `pool.js` where clock advancement past `resetAt` between throttle detection and `wakeAt` calculation dropped the finite wake timestamp to `Infinity`, causing queued requests to sleep the entire queue timeout before returning 429; now any positive `wakeAt` is preserved and retries immediately after 1ms if already elapsed.
+
 ## [1.22.0] - 2027-01-02
 
 ### Changed / 变更
