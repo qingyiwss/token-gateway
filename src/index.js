@@ -12,7 +12,7 @@ import { Store } from './store.js'
 import { ShiftStore } from './shift.js'
 import { RaccoonLedgerStore, grantLotsFromBills } from './raccoon-ledger.js'
 import { createBillingContext } from './billing.js'
-import { Pool } from './pool.js'
+import { Pool, autoRefreshEnabled } from './pool.js'
 import { createServer } from './server.js'
 import { openUsageDb, closeUsageDb, usageStats } from './usage.js'
 import { ensureDefaultTenant } from './tenant.js'
@@ -276,6 +276,9 @@ async function main() {
   log(`对外接口 <base>/v1/chat/completions （需要租户 key）`)
   log(`用量库 ${path.join(dataDir, 'usage.db')}，现有 ${stats.rows} 条记录`)
   log(`已注册渠道：${listProviders().map(p => `${p.id}(${p.displayName})`).join(', ')}`)
+  if (!autoRefreshEnabled()) {
+    log('[sweep] CBG_AUTO_REFRESH=0：本实例不自动续期，只响应手动续期')
+  }
 
   // 续期巡检：每 10 分钟挑**最临期**的账号提前续掉，避免请求路径上才发现要续。
   // 只续一个，是为了不让一次巡检把多个账号的 refresh_token 一起消耗掉
@@ -294,6 +297,7 @@ async function main() {
         }
       }
 
+      if (!autoRefreshEnabled()) return
       const due = await pool.mostExpiring()
       if (due === null) return
       const credential = await pool.forceRefresh(due.id)

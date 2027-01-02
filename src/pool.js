@@ -83,6 +83,17 @@ const HOURLY_WINDOW_MS = 60 * 60 * 1000
 const REFRESH_WINDOW_MS = 6 * 3600 * 1000
 
 /**
+ * 本实例是否允许自动续期（请求路径临期续期 + 定时巡检）。
+ *
+ * 多实例共用同一批账号时，只让主实例自动续期，其余实例设 CBG_AUTO_REFRESH=0，
+ * 避免两边拿同一个 refresh_token 互相把对方的续期作废。手动续期不受此开关影响。
+ */
+export function autoRefreshEnabled() {
+  const value = String(process.env.CBG_AUTO_REFRESH ?? '').trim().toLowerCase()
+  return value !== '0' && value !== 'false'
+}
+
+/**
  * 余额缓存时长。
  *
  * 60 秒是从插件照搬的值：余额变化只可能来自我们自己的调用（已记账）或
@@ -1215,10 +1226,16 @@ export class Pool {
    *
    * 返回 null 表示这个账号这次用不了，调用方应该换下一个。
    */
-  async #ensureFresh(account) {
+  async #ensureFresh(account, { manual = false } = {}) {
     const expiresAt = expiresAtFor(account)
     if (expiresAt !== undefined && !needsRenewalFor(account)) {
       return account.credential
+    }
+    if (!manual && !autoRefreshEnabled()) {
+      // 自动续期已关闭：未过期的旧凭据照常使用，过期的不自动续，也不标掉线
+      // （账号本身没有坏，只是本实例不负责续期）。
+      if (expiresAt === undefined || expiresAt > Date.now()) return account.credential
+      return null
     }
     if (!refreshableFor(account)) {
       // 没有 refresh_token 且已过期 → 只能重新登录。
@@ -1270,20 +1287,26 @@ export class Pool {
         return refreshed
       } catch (error) {
         const kind = error instanceof UpstreamError ? error.kind : (error?.kind ?? 'server')
-        if (kind === 'relogin') {
+        const now = Date.now()
+        const hasUsableToken = expiresAt !== undefined && expiresAt > now
+        if (kind === 'relogin' && !hasUsableToken) {
           await this.#markRelogin(account.id, error.message)
         } else {
           await this.#store.mutate(state => {
             const target = state.accounts.find(entry => entry.id === account.id)
             if (target === undefined) return state
             target.lastError = String(error?.message ?? error)
-            target.refreshFailedAt = Date.now()
+            target.refreshFailedAt = now
             return state
           })
-          this.#log(`[pool] 续期失败（可重试）${account.id}：${error?.message ?? error}`)
+          if (kind === 'relogin') {
+            this.#log(`[pool] 续期失败（凭证未过期，暂不标记掉线）${account.id}：${error?.message ?? error}`)
+          } else {
+            this.#log(`[pool] 续期失败（可重试）${account.id}：${error?.message ?? error}`)
+          }
         }
         // 续期失败但 token 还没真过期时，仍可先用着。
-        if (expiresAt !== undefined && expiresAt > Date.now()) return account.credential
+        if (hasUsableToken) return account.credential
         return null
       } finally {
         this.#refreshing.delete(account.id)
@@ -1299,6 +1322,7 @@ export class Pool {
       const target = state.accounts.find(entry => entry.id === accountId)
       if (target === undefined) return state
       target.needsRelogin = true
+      target.reloginUntil = Date.now() + RELOGIN_COOLDOWN_MS
       target.lastError = String(reason ?? '需要重新登录')
       return state
     })
@@ -1315,6 +1339,8 @@ export class Pool {
       provider = String(target.provider ?? 'buddy')
       target.lastUsedAt = Date.now()
       target.authFailures = 0
+      target.needsRelogin = false
+      target.reloginUntil = undefined
       target.lastError = null
       // 成功请求说明账号已恢复正常：清掉受限冷却与计数。
       const wasRestricted = Number(target.restrictedCount ?? 0) > 0 || Number(target.restrictedUntil ?? 0) > 0
@@ -1984,12 +2010,15 @@ export class Pool {
       })
     }
 
-    const refreshed = await this.#ensureFresh({
-      ...account,
-      refreshFailedAt: undefined,
-      // 把过期时间推到「已过期」，强制走续期分支（而不是「还很久才过期」的短路）。
-      credential: forceExpiredCredential(account),
-    })
+    const refreshed = await this.#ensureFresh(
+      {
+        ...account,
+        refreshFailedAt: undefined,
+        // 把过期时间推到「已过期」，强制走续期分支（而不是「还很久才过期」的短路）。
+        credential: forceExpiredCredential(account),
+      },
+      { manual: true },
+    )
 
     // #ensureFresh 在续期失败但旧 token 尚未真过期时会**返回旧凭据**。对自动
     // 路径这是合理的，对手动续期则是谎报成功——必须区分出来。

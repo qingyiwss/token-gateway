@@ -164,3 +164,148 @@ test('pool.list：CodeArts 账号（refreshToken 驼峰字段）必须显示为�
     __clearProviders()
   }
 })
+
+function buddyLikeCredential(over = {}) {
+  return {
+    access_token: 'AT_OLD',
+    refresh_token: 'RT_OLD',
+    expires_at: String(Date.now() + 3600_000),
+    ...over,
+  }
+}
+
+test('pool：报告成功后清除已到期的 needsRelogin 冷却标记', async () => {
+  const { store } = await tempStore()
+  const a = toAccountEntry(buddyLikeCredential(), { nickname: '甲' })
+  a.needsRelogin = true
+  a.reloginUntil = Date.now() - 1000
+  await store.mutate(state => ({ ...state, accounts: [a] }))
+
+  const pool = new Pool({ store })
+  const picked = await pool.pick('m')
+  assert.notEqual(picked, null, '冷却到期后应能重新参选')
+  await pool.reportSuccess(a.id, 'm')
+
+  const after = (await store.read()).accounts[0]
+  assert.equal(after.needsRelogin, false)
+  assert.equal(after.reloginUntil, undefined)
+})
+
+test('pool：续期返回 relogin 但 access_token 未过期时只告警，不标记掉线', async () => {
+  const { store } = await tempStore()
+  __clearProviders()
+  let refreshCalls = 0
+  registerProvider(fakeProvider('testwarn', {
+    needsRefresh: () => true,
+    refresh: async () => {
+      refreshCalls += 1
+      throw Object.assign(new Error('Session has been revoked'), { kind: 'relogin', status: 401, retryable: false })
+    },
+  }))
+  const entry = toAccountEntry(buddyLikeCredential(), { nickname: '甲', provider: 'testwarn' })
+  await store.mutate(state => ({ ...state, accounts: [entry] }))
+  const logs = []
+  const pool = new Pool({ store, log: line => logs.push(String(line)) })
+
+  try {
+    const picked = await pool.pick('m')
+    assert.equal(refreshCalls, 1)
+    assert.notEqual(picked, null, '旧 access_token 未过期时应继续可用')
+    assert.equal(picked.credential.access_token, 'AT_OLD')
+    const after = (await store.read()).accounts[0]
+    assert.notEqual(after.needsRelogin, true, '不能因 refresh_token 失败就立刻判掉线')
+    assert.equal(after.reloginUntil, undefined)
+    assert.ok(typeof after.refreshFailedAt === 'number')
+    assert.match(after.lastError, /Session has been revoked/)
+    assert.ok(logs.some(line => line.includes('暂不标记掉线')))
+  } finally {
+    __clearProviders()
+  }
+})
+
+test('pool：续期返回 relogin 且 access_token 已过期时仍标记掉线并写冷却时刻', async () => {
+  const { store } = await tempStore()
+  __clearProviders()
+  registerProvider(fakeProvider('testexpired', {
+    needsRefresh: () => true,
+    refresh: async () => {
+      throw Object.assign(new Error('Session has been revoked'), { kind: 'relogin', status: 401, retryable: false })
+    },
+  }))
+  const entry = toAccountEntry(buddyLikeCredential({ expires_at: String(Date.now() - 1000) }), { nickname: '甲', provider: 'testexpired' })
+  await store.mutate(state => ({ ...state, accounts: [entry] }))
+  const pool = new Pool({ store })
+
+  try {
+    assert.equal(await pool.pick('m'), null)
+    const after = (await store.read()).accounts[0]
+    assert.equal(after.needsRelogin, true)
+    assert.ok(after.reloginUntil > Date.now(), '标记掉线时必须带冷却时刻')
+  } finally {
+    __clearProviders()
+  }
+})
+
+test('pool：CBG_AUTO_REFRESH=0 时请求路径不自动续期，手动 forceRefresh 仍可用', async () => {
+  const { store } = await tempStore()
+  __clearProviders()
+  const previous = process.env.CBG_AUTO_REFRESH
+  process.env.CBG_AUTO_REFRESH = '0'
+  let refreshCalls = 0
+  registerProvider(fakeProvider('testoff', {
+    needsRefresh: () => true,
+    refresh: async credential => {
+      refreshCalls += 1
+      return { ...credential, access_token: 'AT_NEW' }
+    },
+  }))
+  const entry = toAccountEntry(buddyLikeCredential(), { nickname: '甲', provider: 'testoff' })
+  await store.mutate(state => ({ ...state, accounts: [entry] }))
+  const pool = new Pool({ store })
+
+  try {
+    const picked = await pool.pick('m')
+    assert.notEqual(picked, null)
+    assert.equal(picked.credential.access_token, 'AT_OLD')
+    assert.equal(refreshCalls, 0, '关闭自动续期后请求路径不能调续期接口')
+    assert.equal((await store.read()).accounts[0].refreshFailedAt, undefined)
+
+    const fresh = await pool.forceRefresh(entry.id)
+    assert.notEqual(fresh, null, '人工触发的续期应保留')
+    assert.equal(refreshCalls, 1)
+    assert.equal(fresh.access_token, 'AT_NEW')
+  } finally {
+    if (previous === undefined) delete process.env.CBG_AUTO_REFRESH
+    else process.env.CBG_AUTO_REFRESH = previous
+    __clearProviders()
+  }
+})
+
+test('pool：CBG_AUTO_REFRESH=0 且 token 已过期时不自动续期也不标记掉线', async () => {
+  const { store } = await tempStore()
+  __clearProviders()
+  const previous = process.env.CBG_AUTO_REFRESH
+  process.env.CBG_AUTO_REFRESH = '0'
+  let refreshCalls = 0
+  registerProvider(fakeProvider('testoffexpired', {
+    needsRefresh: () => true,
+    refresh: async credential => {
+      refreshCalls += 1
+      return { ...credential, access_token: 'AT_NEW' }
+    },
+  }))
+  const entry = toAccountEntry(buddyLikeCredential({ expires_at: String(Date.now() - 1000) }), { nickname: '甲', provider: 'testoffexpired' })
+  await store.mutate(state => ({ ...state, accounts: [entry] }))
+  const pool = new Pool({ store })
+
+  try {
+    assert.equal(await pool.pick('m'), null)
+    assert.equal(refreshCalls, 0)
+    const after = (await store.read()).accounts[0]
+    assert.notEqual(after.needsRelogin, true)
+  } finally {
+    if (previous === undefined) delete process.env.CBG_AUTO_REFRESH
+    else process.env.CBG_AUTO_REFRESH = previous
+    __clearProviders()
+  }
+})

@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed / 修复
+
+- CodeBuddy「掉线但能调」：`reportSuccess()` 成功后清掉 `needsRelogin` / `reloginUntil`；`#markRelogin()` 补写 30 分钟冷却时刻；续期被上游拒绝但旧 `access_token` 尚未过期时，只记 `refreshFailedAt` / `lastError` 并告警，不再立刻标记掉线（真正对话 401 或已过期才置位）。新增 `CBG_AUTO_REFRESH=0`（默认 `1`）关闭本实例的请求路径自动续期与定时巡检续期，手动续期仍可用，供多实例共用账号时只让主实例负责续期。 · CodeBuddy "marked offline while still serving": `reportSuccess()` now clears `needsRelogin` / `reloginUntil`; `#markRelogin()` records a 30-minute cooldown deadline; when a refresh is rejected but the old `access_token` has not expired yet, the account only records `refreshFailedAt` / `lastError` with a warning instead of being marked offline immediately (only a real chat 401 or an expired token marks it). Added `CBG_AUTO_REFRESH=0` (default `1`) to disable request-path and sweep auto-refresh on this instance while keeping manual refresh available, so only the primary instance refreshes shared accounts in multi-instance setups.
+
 ## [1.17.0] - 2027-01-02
 
 ### Added / 新增
